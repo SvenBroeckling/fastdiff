@@ -18,7 +18,7 @@ use gpui::{
     AppContext as _,
     App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Font, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, ScrollEvent, StatefulInteractiveElement as _, Styled, TextAlign,
+    Point, Render, ScrollEvent, Styled, TextAlign,
     TextRun, Window, canvas, div, fill, font, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{
@@ -66,16 +66,6 @@ impl DiffModel {
             _ => Alignment::default(),
         }
     }
-
-    pub fn changes(&self) -> u32 {
-        match (&self.diff2, &self.diff3) {
-            (Some(d), _) => d.stats.changes,
-            (_, Some(d)) => {
-                d.chunks.iter().filter(|c| c.kind != fastdiff_core::Chunk3Kind::Equal).count() as u32
-            }
-            _ => 0,
-        }
-    }
 }
 
 /// A run of display rows belonging to one change (for the overview map and navigation).
@@ -121,9 +111,7 @@ impl Selection {
 struct Metrics {
     bounds: Bounds<Pixels>,
     row_h: f32,
-    char_w: f32,
     pane_w: f32,
-    gutter_w: f32,
     panes: usize,
 }
 
@@ -228,14 +216,6 @@ impl FileDiffView {
         };
         this.reload(cx);
         this
-    }
-
-    pub fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    pub fn model(&self) -> Option<&Arc<DiffModel>> {
-        self.model.as_ref()
     }
 
     /// Reload files from disk/sources and recompute.
@@ -641,6 +621,20 @@ impl FileDiffView {
                         .child(div().text_color(cx.theme().red).child(format!("−{}", s.removed))),
                 )
             })
+            .when_some(self.model.as_ref(), |el, m| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "load {:.0} ms · diff {:.0} ms",
+                            m.load_time.as_secs_f64() * 1e3,
+                            m.diff_time.as_secs_f64() * 1e3
+                        )),
+                )
+            })
             .child(div().flex_1())
             .child(
                 Button::new("fold")
@@ -894,7 +888,7 @@ fn display_line(
     let mut runs: Vec<(usize, Hsla)> = Vec::new();
     let mut col = 0usize;
     let mut ci = 0usize;
-    let mut push = |text: &mut String, runs: &mut Vec<(usize, Hsla)>, ch: char, color: Hsla| {
+    let push = |text: &mut String, runs: &mut Vec<(usize, Hsla)>, ch: char, color: Hsla| {
         text.push(ch);
         let n = ch.len_utf8();
         match runs.last_mut() {
@@ -935,7 +929,7 @@ fn display_line(
         let mut ri = 0usize;
         let mut open: Option<usize> = None;
         let clamp = |c: usize| c.clamp(col_start, col_end) - col_start;
-        let mut close = |s: usize, e: usize, highlights: &mut Vec<Range<usize>>| {
+        let close = |s: usize, e: usize, highlights: &mut Vec<Range<usize>>| {
             let (s, e) = (clamp(s), clamp(e));
             if s < e {
                 highlights.push(s..e);
@@ -985,7 +979,7 @@ impl PaintState {
         let max_lines = model.files.iter().map(|f| f.line_count()).max().unwrap_or(0);
         let digits = (max_lines.max(1) as f32).log10().floor() as usize + 1;
         let gutter_w = (digits as f32 + 1.5) * char_w;
-        let metrics = Metrics { bounds, row_h, char_w, pane_w, gutter_w, panes };
+        let metrics = Metrics { bounds, row_h, pane_w, panes };
         self.metrics.set(metrics);
 
         let rows = &self.align.rows;

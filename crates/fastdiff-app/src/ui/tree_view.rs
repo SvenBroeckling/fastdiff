@@ -13,7 +13,7 @@ use fastdiff_tree::{
 use gpui::{
     AppContext as _,
     App, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
+    MouseButton, ParentElement, Render, ScrollStrategy, SharedString,
     Styled, Subscription, Task, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _,
     px, uniform_list,
 };

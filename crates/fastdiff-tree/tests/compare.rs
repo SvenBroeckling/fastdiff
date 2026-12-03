@@ -94,8 +94,13 @@ fn modified_added_removed() {
     let m = t.node(t.find("d/m.txt").unwrap());
     let lines = m.lines.expect("line stats");
     assert_eq!((lines.added, lines.removed), (1, 1));
-    assert_eq!(root.stats.lines_added, 2);
-    assert_eq!(root.stats.lines_removed, 2);
+    // Added and removed files count all their lines, like `git diff --stat`.
+    let added = t.node(t.find("new.txt").unwrap()).lines.expect("added line stats");
+    assert_eq!((added.added, added.removed), (1, 0));
+    let removed = t.node(t.find("gone.txt").unwrap()).lines.expect("removed line stats");
+    assert_eq!((removed.added, removed.removed), (0, 1));
+    assert_eq!(root.stats.lines_added, 3);
+    assert_eq!(root.stats.lines_removed, 3);
 }
 
 #[test]
