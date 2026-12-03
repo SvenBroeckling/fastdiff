@@ -127,7 +127,10 @@ pub fn open_manage(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &m
                             .min_w_0()
                             .gap_1()
                             .child(Input::new(input).small())
-                            .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(b.location())),
+                            .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(match b.mark {
+                                Some(m) => format!("mark '{m}  ·  {}", b.location()),
+                                None => b.location(),
+                            })),
                     )
                     .child(
                         Button::new(("go", ix)).label("Open").small().primary().on_click(move |_, window, cx| {

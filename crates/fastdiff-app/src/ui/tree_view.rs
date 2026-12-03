@@ -18,10 +18,13 @@ use gpui::{
     px, rems, uniform_list,
 };
 use gpui_component::{
+    Disableable as _,
     ActiveTheme as _, Icon, IconName, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    Selectable as _,
+    button::{Button, ButtonGroup},
     h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
     v_flex,
 };
@@ -45,6 +48,9 @@ pub struct TreeView {
     seen_version: u64,
     rows: Vec<TreeRow>,
     expanded: HashMap<NodeId, bool>,
+    /// Set by Expand all / Collapse all: overrides the automatic expansion for folders the
+    /// user has not toggled since (also for folders the running scan finds later).
+    expand_default: Option<bool>,
     flat: bool,
     show_same: bool,
     filter_input: Entity<InputState>,
@@ -55,8 +61,8 @@ pub struct TreeView {
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     origin: Option<Origin>,
-    /// A bookmark target to select once the scan has found it: (path, pane, line).
-    pending_reveal: Option<(String, usize, u32)>,
+    /// A file to select once the scan has found it, with the line to show (pane, line).
+    pending_reveal: Option<(String, Option<(usize, u32)>)>,
     _poll: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -120,6 +126,7 @@ impl TreeView {
             seen_version: u64::MAX,
             rows: Vec::new(),
             expanded: HashMap::new(),
+            expand_default: None,
             flat: settings.flat_list,
             show_same: settings.show_identical,
             filter_input,
@@ -184,14 +191,37 @@ impl TreeView {
         cx.notify();
     }
 
-    /// Select `path` and show `line` of `pane` (a bookmark), as soon as the scan has found it.
-    pub fn reveal(&mut self, path: String, pane: usize, line: u32, cx: &mut Context<Self>) {
-        self.pending_reveal = Some((path, pane, line));
+    /// Select `path` and show `line` (pane, line) if given, as soon as the scan has found it.
+    pub fn reveal(&mut self, path: String, line: Option<(usize, u32)>, cx: &mut Context<Self>) {
+        self.pending_reveal = Some((path, line));
         self.try_reveal(cx);
     }
 
+    /// Every file of the comparison (for Ctrl+P), in tree order.
+    pub fn file_entries(&self) -> Vec<super::goto_file::FileEntry> {
+        let tree = self.session.tree();
+        let mut out = Vec::new();
+        let mut stack = vec![CompareTree::ROOT];
+        while let Some(id) = stack.pop() {
+            let n = tree.node(id);
+            if id == CompareTree::ROOT || n.is_dir() {
+                stack.extend(n.children.iter().rev().copied());
+            } else if n.status != Status::RenamedAway {
+                out.push(super::goto_file::FileEntry { path: n.path.clone(), status: n.status });
+            }
+        }
+        out
+    }
+
+    /// Move the keyboard focus to the file comparison, if one is open.
+    pub fn focus_file(&self, window: &mut Window, cx: &mut App) {
+        if let Some(fv) = &self.file_view {
+            window.focus(&fv.focus_handle(cx), cx);
+        }
+    }
+
     fn try_reveal(&mut self, cx: &mut Context<Self>) {
-        let Some((path, pane, line)) = self.pending_reveal.clone() else { return };
+        let Some((path, line)) = self.pending_reveal.clone() else { return };
         let tree = self.session.tree();
         let found = tree.find(&path);
         // Open the folders on the way; identical folders are only listed when opened.
@@ -227,7 +257,7 @@ impl TreeView {
                 }
                 self.rebuild_rows();
                 self.select(id, true, cx);
-                if let Some(fv) = &self.file_view {
+                if let (Some(fv), Some((pane, line))) = (&self.file_view, line) {
                     fv.update(cx, |fv, cx| fv.goto_line(pane, line, cx));
                 }
             }
@@ -243,8 +273,33 @@ impl TreeView {
             return e;
         }
         let n = tree.node(id);
-        // Auto-expand directories that exist on all sides and contain differences.
-        n.status == Status::Modified || n.status == Status::Pending
+        match self.expand_default {
+            // Unloaded folders (lazy git trees) stay closed: opening them all could load the
+            // whole repository.
+            Some(open) => open && !n.lazy,
+            // Auto-expand directories that exist on all sides and contain differences.
+            None => n.status == Status::Modified || n.status == Status::Pending,
+        }
+    }
+
+    /// Expand or collapse every folder, keeping the selection in view.
+    fn set_all_expanded(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.expanded.clear();
+        self.expand_default = Some(open);
+        if !open && let Some(sel) = self.selected {
+            // Keep the folders above the selected file open, so it stays visible.
+            let tree = self.session.tree();
+            let mut p = tree.node(sel).parent;
+            while let Some(id) = p.filter(|&id| id != CompareTree::ROOT) {
+                self.expanded.insert(id, true);
+                p = tree.node(id).parent;
+            }
+        }
+        self.rebuild_rows();
+        if let Some(i) = self.selected.and_then(|id| self.rows.iter().position(|r| r.id == id)) {
+            self.scroll.scroll_to_item(i, gpui::ScrollStrategy::Center);
+        }
+        cx.notify();
     }
 
     fn visible(&self, n: &fastdiff_tree::Node) -> bool {
@@ -531,7 +586,8 @@ impl TreeView {
                     .child(
                         h_flex()
                             .flex_1()
-                            .min_w_0()
+                            // Names stay readable in a narrow sidebar (the columns overflow instead).
+                            .min_w(rems(6.0))
                             .gap_2()
                             .overflow_hidden()
                             .child(
@@ -599,40 +655,81 @@ impl TreeView {
             .child(div().text_color(theme.muted_foreground).child(state))
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let level = match self.opts.level {
-            CompareLevel::Content => "Compare: content",
-            CompareLevel::SizeMtime { .. } => "Compare: size+time",
-            CompareLevel::Size => "Compare: size",
+    fn set_level(&mut self, level: CompareLevel, cx: &mut Context<Self>) {
+        if self.opts.level != level {
+            self.opts.level = level;
+            self.refresh(cx);
+        }
+    }
+
+    fn toggle_text_opts(&mut self, cx: &mut Context<Self>) {
+        self.opts.text = match self.opts.text {
+            Some(_) => None,
+            None => Some(DiffOptions {
+                ignore_eol: true,
+                whitespace: fastdiff_core::WhitespaceMode::Change,
+                ..Default::default()
+            }),
         };
+        self.refresh(cx);
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit_assets::IconName as K;
+        let level = match self.opts.level {
+            CompareLevel::Content => "Content",
+            CompareLevel::SizeMtime { .. } => "Size + time",
+            CompareLevel::Size => "Size",
+        };
+        let current = self.opts.level;
+        let this = cx.entity().downgrade();
         v_flex()
-            .gap_1()
+            .gap_1p5()
             .px_2()
-            .py_1()
+            .py_1p5()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(Input::new(&self.filter_input).small())
+            .child(Input::new(&self.filter_input).small().prefix(Icon::new(IconName::Search).small()))
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap_2()
                     .flex_wrap()
+                    .justify_end()
+                    // Layout: tree or flat list.
                     .child(
-                        Button::new("flat")
-                            .label(if self.flat { "Flat" } else { "Tree" })
-                            .ghost()
+                        ButtonGroup::new("layout")
+                            .outline()
                             .xsmall()
-                            .tooltip("Tree or flat list (Ctrl+Shift+L)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.flat = !this.flat;
-                                this.rebuild_rows();
-                                cx.notify();
+                            .child(Button::new("tree").icon(Icon::new(K::ListTree)).tooltip("Tree (Ctrl+Shift+L)").selected(!self.flat))
+                            .child(Button::new("flat").icon(Icon::new(K::List)).tooltip("Flat list (Ctrl+Shift+L)").selected(self.flat))
+                            .on_click(cx.listener(|this, ixs: &Vec<usize>, _, cx| {
+                                let flat = ixs.first() == Some(&1);
+                                if flat != this.flat {
+                                    this.flat = flat;
+                                    this.rebuild_rows();
+                                    cx.notify();
+                                }
                             })),
                     )
                     .child(
-                        Button::new("same")
-                            .label(if self.show_same { "All files" } else { "Changed only" })
-                            .ghost()
+                        ButtonGroup::new("expand")
+                            .outline()
                             .xsmall()
+                            .disabled(self.flat)
+                            .child(Button::new("expand-all").icon(Icon::new(K::ChevronsUpDown)).tooltip("Expand all (Ctrl+Shift+])"))
+                            .child(Button::new("collapse-all").icon(Icon::new(K::ChevronsDownUp)).tooltip("Collapse all (Ctrl+Shift+[)"))
+                            .on_click(cx.listener(|this, ixs: &Vec<usize>, _, cx| {
+                                this.set_all_expanded(ixs.first() != Some(&1), cx);
+                            })),
+                    )
+                    // Which files are listed.
+                    .child(
+                        Button::new("same")
+                            .icon(Icon::new(if self.show_same { K::Eye } else { K::EyeOff }))
+                            .label("Identical")
+                            .outline()
+                            .xsmall()
+                            .selected(self.show_same)
                             .tooltip("Show identical files (Ctrl+Shift+S)")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_same = !this.show_same;
@@ -640,45 +737,49 @@ impl TreeView {
                                 cx.notify();
                             })),
                     )
+                    // How files are compared.
                     .child(
-                        Button::new("level")
-                            .label(level)
-                            .ghost()
-                            .xsmall()
-                            .tooltip("How files are compared")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.opts.level = match this.opts.level {
-                                    CompareLevel::Content => CompareLevel::SizeMtime { tolerance_ns: 0 },
-                                    CompareLevel::SizeMtime { .. } => CompareLevel::Size,
-                                    CompareLevel::Size => CompareLevel::Content,
-                                };
-                                this.refresh(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("textopts")
-                            .label("Ignore EOL+ws")
-                            .ghost()
-                            .xsmall()
-                            .toggled(self.opts.text.is_some())
-                            .tooltip("Treat files that differ only in line endings or whitespace as equal")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.opts.text = match this.opts.text {
-                                    Some(_) => None,
-                                    None => Some(DiffOptions {
-                                        ignore_eol: true,
-                                        whitespace: fastdiff_core::WhitespaceMode::Change,
-                                        ..Default::default()
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("level")
+                                    .icon(Icon::new(K::Scale))
+                                    .label(level)
+                                    .dropdown_caret(true)
+                                    .outline()
+                                    .xsmall()
+                                    .tooltip("How files are compared")
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let item = |menu: PopupMenu, label: &'static str, l: CompareLevel| {
+                                            let this = this.clone();
+                                            menu.item(
+                                                PopupMenuItem::new(label)
+                                                    .checked(std::mem::discriminant(&current) == std::mem::discriminant(&l))
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = this.update(cx, |t, cx| t.set_level(l, cx));
+                                                    }),
+                                            )
+                                        };
+                                        let menu = item(menu, "Content", CompareLevel::Content);
+                                        let menu = item(menu, "Size and modification time", CompareLevel::SizeMtime { tolerance_ns: 0 });
+                                        item(menu, "Size only", CompareLevel::Size)
                                     }),
-                                };
-                                this.refresh(cx);
-                            })),
+                            )
+                            .child(
+                                Button::new("textopts")
+                                    .icon(Icon::new(K::Pilcrow))
+                                    .label("Ignore EOL + space")
+                                    .outline()
+                                    .xsmall()
+                                    .selected(self.opts.text.is_some())
+                                    .tooltip("Treat files that differ only in line endings or whitespace as equal")
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_text_opts(cx))),
+                            ),
                     )
-                    .child(div().flex_1())
                     .child(
                         Button::new("refresh")
-                            .icon(IconName::Redo)
-                            .ghost()
+                            .icon(Icon::new(K::RefreshCw))
+                            .outline()
                             .xsmall()
                             .tooltip("Refresh (F5)")
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
@@ -754,7 +855,7 @@ fn line_bar(lines: (u64, u64), green: Hsla, red: Hsla) -> impl IntoElement {
         })
 }
 
-fn status_style(s: Status, theme: &gpui_component::Theme) -> (&'static str, Hsla) {
+pub(super) fn status_style(s: Status, theme: &gpui_component::Theme) -> (&'static str, Hsla) {
     match s {
         Status::Modified => ("M", theme.blue),
         Status::Added => ("A", theme.green),
@@ -791,12 +892,20 @@ impl Render for TreeView {
             .min_h_0();
         let left = v_flex()
             .id("tree-panel")
-            .key_context("TreeCompare")
+            .key_context(if state::settings(cx).vim_mode { "TreeCompare vim" } else { "TreeCompare" })
             .track_focus(&self.focus)
             .size_full()
             .overflow_hidden()
             .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.move_selection(1, cx)))
             .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.move_selection(-1, cx)))
+            .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.move_selection(isize::MIN / 2, cx)))
+            .on_action(cx.listener(|this, _: &ExpandAll, _, cx| this.set_all_expanded(true, cx)))
+            .on_action(cx.listener(|this, _: &CollapseAll, _, cx| this.set_all_expanded(false, cx)))
+            .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.move_selection(isize::MAX / 2, cx)))
+            .on_action(cx.listener(|this, _: &FocusList, window, cx| {
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &Collapse, _, cx| {
                 if let Some(id) = this.selected {
                     let tree = this.session.tree();
@@ -871,5 +980,63 @@ impl Render for TreeView {
         h_resizable("tree-split")
             .child(resizable_panel().size(px(460.0)).size_range(px(240.0)..px(1400.0)).child(left))
             .child(resizable_panel().child(right))
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn expand_and_collapse_all(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("fastdiff-tree-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (side, text) in [("a", "one\n"), ("b", "two\n")] {
+            for f in ["x/y/f.txt", "z/g.txt"] {
+                let p = dir.join(side).join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, text).unwrap();
+            }
+        }
+        crate::ui::test_app(cx, |_| {});
+        let spec = TreeSpec {
+            sources: vec![Arc::new(fastdiff_tree::FsSource::new(dir.join("a"))), Arc::new(fastdiff_tree::FsSource::new(dir.join("b")))],
+            repo: None,
+            title: "test".into(),
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| TreeView::new(spec, None, false, DiffOptions::default(), window, cx));
+        let names = |view: &Entity<TreeView>, cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                view.update(cx, |v, _| {
+                    v.session.wait();
+                    v.rebuild_rows();
+                    let tree = v.session.tree();
+                    v.rows.iter().map(|r| tree.node(r.id).path.clone()).collect::<Vec<_>>()
+                })
+            })
+        };
+        let all = vec!["x", "x/y", "x/y/f.txt", "z", "z/g.txt"];
+        assert_eq!(names(&view, cx), all, "changed folders open by default");
+        cx.update(|window, cx| {
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            view.update(cx, |v, _| v.selected = None);
+        });
+        cx.simulate_keystrokes("ctrl-shift-[");
+        assert_eq!(names(&view, cx), vec!["x", "z"]);
+        cx.simulate_keystrokes("ctrl-shift-]");
+        assert_eq!(names(&view, cx), all);
+        // Collapsing keeps the selected file visible.
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                let id = v.session.tree().find("x/y/f.txt").unwrap();
+                v.selected = Some(id);
+            })
+        });
+        cx.simulate_keystrokes("ctrl-shift-[");
+        assert_eq!(names(&view, cx), vec!["x", "x/y", "x/y/f.txt", "z"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

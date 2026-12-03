@@ -28,6 +28,8 @@ actions!(
         OpenSelected,
         FocusFilter,
         ToggleFlat,
+        ExpandAll,
+        CollapseAll,
         ToggleShowSame,
         CycleWhitespace,
         ToggleIgnoreEol,
@@ -52,8 +54,59 @@ actions!(
         ManageBookmarks,
         ShowShortcuts,
         About,
+        ToggleWrap,
+        ToggleVim,
+        GotoFile,
+        FindText,
+        FindNext,
+        FindPrev,
+        CursorDown,
+        CursorUp,
+        HalfPageDown,
+        HalfPageUp,
+        CursorPageDown,
+        CursorPageUp,
+        CursorTop,
+        CursorBottom,
+        CenterCursor,
+        ToggleVisual,
+        ExitVisual,
+        Yank,
+        CursorLeft,
+        CursorRight,
+        LineStart,
+        LineFirstChar,
+        LineEnd,
+        WordNext,
+        WordPrev,
+        WordEnd,
+        SearchWordForward,
+        SearchWordBackward,
+        FindForward,
+        FindBackward,
+        CloseFindBar,
+        ExtendDown,
+        ExtendUp,
+        ExtendPageDown,
+        ExtendPageUp,
+        PaneLeft,
+        PaneRight,
+        PaneNext,
+        SelectFirst,
+        SelectLast,
+        FocusList,
     ]
 );
+
+/// Vim `m{a-z}`: put mark `.0` (a bookmark) on the cursor line.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fastdiff, no_json)]
+pub struct SetMark(pub char);
+
+/// Vim `'{a-z}`: jump to mark `.0`.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fastdiff, no_json)]
+pub struct JumpMark(pub char);
 
 /// Jump to bookmark number `.0` (index into the bookmark list).
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -76,12 +129,27 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("alt-up", PrevChange, fd),
         KeyBinding::new("ctrl-e", PrevChange, fd),
         KeyBinding::new("shift-f7", PrevChange, fd),
-        KeyBinding::new("down", LineDown, fd),
-        KeyBinding::new("up", LineUp, fd),
-        KeyBinding::new("pagedown", PageDown, fd),
-        KeyBinding::new("pageup", PageUp, fd),
-        KeyBinding::new("ctrl-home", Top, fd),
-        KeyBinding::new("ctrl-end", Bottom, fd),
+        // The cursor: arrows, Home/End, Page Up/Down; Shift extends the line selection,
+        // Ctrl+↑/↓ scrolls without moving it.
+        KeyBinding::new("down", CursorDown, fd),
+        KeyBinding::new("up", CursorUp, fd),
+        KeyBinding::new("left", CursorLeft, fd),
+        KeyBinding::new("right", CursorRight, fd),
+        KeyBinding::new("ctrl-left", WordPrev, fd),
+        KeyBinding::new("ctrl-right", WordNext, fd),
+        KeyBinding::new("home", LineFirstChar, fd),
+        KeyBinding::new("end", LineEnd, fd),
+        KeyBinding::new("pagedown", CursorPageDown, fd),
+        KeyBinding::new("pageup", CursorPageUp, fd),
+        KeyBinding::new("ctrl-home", CursorTop, fd),
+        KeyBinding::new("ctrl-end", CursorBottom, fd),
+        KeyBinding::new("shift-down", ExtendDown, fd),
+        KeyBinding::new("shift-up", ExtendUp, fd),
+        KeyBinding::new("shift-pagedown", ExtendPageDown, fd),
+        KeyBinding::new("shift-pageup", ExtendPageUp, fd),
+        KeyBinding::new("escape", ExitVisual, fd),
+        KeyBinding::new("ctrl-down", LineDown, fd),
+        KeyBinding::new("ctrl-up", LineUp, fd),
         KeyBinding::new("ctrl-c", CopySelection, fd),
         KeyBinding::new("ctrl-shift-z", ToggleFold, fd),
         KeyBinding::new("ctrl-shift-w", CycleWhitespace, fd),
@@ -93,6 +161,10 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("enter", OpenSelected, tc),
         KeyBinding::new("ctrl-f", FocusFilter, tc),
         KeyBinding::new("ctrl-shift-l", ToggleFlat, tc),
+        KeyBinding::new("ctrl-shift-]", ExpandAll, tc),
+        KeyBinding::new("ctrl-}", ExpandAll, tc),
+        KeyBinding::new("ctrl-shift-[", CollapseAll, tc),
+        KeyBinding::new("ctrl-{", CollapseAll, tc),
         KeyBinding::new("ctrl-shift-s", ToggleShowSame, tc),
         KeyBinding::new("alt-shift-down", NextFile, ws),
         KeyBinding::new("ctrl-shift-d", NextFile, ws),
@@ -119,7 +191,94 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-b", AddBookmark, ws),
         KeyBinding::new("ctrl-shift-b", ManageBookmarks, ws),
         KeyBinding::new("f1", ShowShortcuts, ws),
+        KeyBinding::new("alt-z", ToggleWrap, ws),
+        KeyBinding::new("ctrl-p", GotoFile, ws),
+        KeyBinding::new("ctrl-shift-f", FindText, ws),
+        KeyBinding::new("ctrl-f", FindText, fd),
+        KeyBinding::new("f3", FindNext, fd),
+        KeyBinding::new("shift-f3", FindPrev, fd),
+        KeyBinding::new("escape", FocusList, Some("TreeCompare > Input")),
+        KeyBinding::new("escape", CloseFindBar, Some("FindBar > Input")),
     ]);
+    bind_vim(cx);
+}
+
+/// Vim keys, active while the vim setting is on (the views then add `vim` to their key
+/// context) and never while a text field has focus.
+fn bind_vim(cx: &mut App) {
+    let fd = Some("FileDiff && vim && !Input");
+    let tc = Some("TreeCompare && vim && !Input");
+    let mut b = vec![
+        KeyBinding::new("j", CursorDown, fd),
+        KeyBinding::new("down", CursorDown, fd),
+        KeyBinding::new("k", CursorUp, fd),
+        KeyBinding::new("up", CursorUp, fd),
+        KeyBinding::new("ctrl-d", HalfPageDown, fd),
+        KeyBinding::new("ctrl-u", HalfPageUp, fd),
+        KeyBinding::new("ctrl-f", CursorPageDown, fd),
+        KeyBinding::new("pagedown", CursorPageDown, fd),
+        KeyBinding::new("ctrl-b", CursorPageUp, fd),
+        KeyBinding::new("pageup", CursorPageUp, fd),
+        KeyBinding::new("g g", CursorTop, fd),
+        KeyBinding::new("shift-g", CursorBottom, fd),
+        KeyBinding::new("z z", CenterCursor, fd),
+        KeyBinding::new("] c", NextChange, fd),
+        KeyBinding::new("[ c", PrevChange, fd),
+        KeyBinding::new("z a", ToggleFold, fd),
+        KeyBinding::new("shift-v", ToggleVisual, fd),
+        KeyBinding::new("escape", ExitVisual, fd),
+        KeyBinding::new("y", Yank, fd),
+        KeyBinding::new("h", CursorLeft, fd),
+        KeyBinding::new("left", CursorLeft, fd),
+        KeyBinding::new("l", CursorRight, fd),
+        KeyBinding::new("right", CursorRight, fd),
+        KeyBinding::new("0", LineStart, fd),
+        KeyBinding::new("^", LineFirstChar, fd),
+        KeyBinding::new("shift-6", LineFirstChar, fd),
+        KeyBinding::new("$", LineEnd, fd),
+        KeyBinding::new("shift-4", LineEnd, fd),
+        KeyBinding::new("w", WordNext, fd),
+        KeyBinding::new("b", WordPrev, fd),
+        KeyBinding::new("e", WordEnd, fd),
+        KeyBinding::new("*", SearchWordForward, fd),
+        KeyBinding::new("shift-8", SearchWordForward, fd),
+        KeyBinding::new("#", SearchWordBackward, fd),
+        KeyBinding::new("shift-3", SearchWordBackward, fd),
+        KeyBinding::new("?", FindBackward, fd),
+        KeyBinding::new("shift-/", FindBackward, fd),
+        KeyBinding::new("ctrl-w h", PaneLeft, fd),
+        KeyBinding::new("ctrl-w l", PaneRight, fd),
+        KeyBinding::new("ctrl-w w", PaneNext, fd),
+        KeyBinding::new("/", FindForward, fd),
+        KeyBinding::new("n", FindNext, fd),
+        KeyBinding::new("shift-n", FindPrev, fd),
+        KeyBinding::new("j", SelectDown, tc),
+        KeyBinding::new("k", SelectUp, tc),
+        KeyBinding::new("h", Collapse, tc),
+        KeyBinding::new("l", Expand, tc),
+        KeyBinding::new("o", OpenSelected, tc),
+        KeyBinding::new("g g", SelectFirst, tc),
+        KeyBinding::new("shift-g", SelectLast, tc),
+        KeyBinding::new("/", FocusFilter, tc),
+        KeyBinding::new("z shift-r", ExpandAll, tc),
+        KeyBinding::new("z R", ExpandAll, tc),
+        KeyBinding::new("z shift-m", CollapseAll, tc),
+        KeyBinding::new("z M", CollapseAll, tc),
+        KeyBinding::new("] c", NextFile, tc),
+        KeyBinding::new("[ c", PrevFile, tc),
+    ];
+    for ctx in [fd, tc] {
+        b.push(KeyBinding::new("g t", NextTab, ctx));
+        b.push(KeyBinding::new("g shift-t", PrevTab, ctx));
+        // Key bindings take static strings; these few are built once at startup.
+        let keys = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        for c in 'a'..='z' {
+            b.push(KeyBinding::new(keys(format!("m {c}")), SetMark(c), ctx));
+            b.push(KeyBinding::new(keys(format!("' {c}")), JumpMark(c), ctx));
+            b.push(KeyBinding::new(keys(format!("` {c}")), JumpMark(c), ctx));
+        }
+    }
+    cx.bind_keys(b);
 }
 
 /// Shortcut table for the help dialog: (keys, description).
@@ -127,12 +286,19 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Alt+↓ / Alt+↑, Ctrl+D / Ctrl+E, F7", "Next / previous change"),
     ("Alt+Shift+↓ / Alt+Shift+↑", "Next / previous changed file"),
     ("↑ ↓ ← → Enter", "Move, collapse, expand, open (file list)"),
+    ("↑ ↓ ← →, Home / End, Ctrl+← / →", "Move the cursor (file comparison)"),
+    ("Shift+↑ / ↓, Shift+Page Up / Down", "Select lines (Ctrl+C copies them)"),
+    ("Ctrl+↑ / ↓", "Scroll without moving the cursor"),
     ("Ctrl+F", "Filter files"),
     ("Ctrl+Shift+L", "Tree / flat list"),
+    ("Ctrl+Shift+] / Ctrl+Shift+[", "Expand / collapse all folders (vim: zR / zM)"),
     ("Ctrl+Shift+S", "Show identical files"),
     ("Ctrl+Shift+Z", "Fold unchanged regions"),
     ("Ctrl+Shift+W", "Cycle whitespace handling"),
     ("Ctrl+Shift+I", "Side by side / inline view"),
+    ("Alt+Z", "Wrap long lines"),
+    ("Ctrl+P", "Go to file"),
+    ("Ctrl+F, F3 / Shift+F3", "Find text, next / previous match"),
     ("Ctrl+C", "Copy selected lines"),
     ("Ctrl+B / Ctrl+Shift+B", "Add bookmark / manage bookmarks"),
     ("Ctrl+N, Ctrl+O, Ctrl+Shift+O", "New comparison, open files, open folders"),
@@ -141,5 +307,11 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("F5 / Ctrl+R", "Refresh"),
     ("Ctrl+W, Ctrl+Tab", "Close tab, next tab"),
     ("Ctrl+Q", "Quit"),
+    ("Vim mode: j k h l, gg G, Ctrl+D/U", "Move the cursor line, scroll"),
+    ("Vim mode: ]c [c, za, zz", "Next / previous change, fold, center"),
+    ("Vim mode: V, y, m{a-z}, '{a-z}", "Select lines, copy, set mark, jump to mark"),
+    ("Vim mode: w b e, 0 ^ $", "Word and line motions"),
+    ("Vim mode: / ?, n N, * #", "Find forward / backward, next / previous, word under cursor"),
+    ("Vim mode: gt gT, Ctrl+W h/l", "Next / previous tab, switch pane"),
 ];
 

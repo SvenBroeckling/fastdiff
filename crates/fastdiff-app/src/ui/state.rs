@@ -112,6 +112,9 @@ pub fn theme_names(cx: &App, dark: bool) -> Vec<String> {
         .collect()
 }
 
+/// Alpha of panels and bars over the translucent window background.
+const SURFACE_TINT: f32 = 0.35;
+
 /// Apply theme, fonts, sizes and translucency from the settings to the global theme and all
 /// windows.
 pub fn apply_appearance(cx: &mut App) {
@@ -153,9 +156,12 @@ pub fn apply_appearance(cx: &mut App) {
         t.font_size = px(s.ui_font_size);
         t.mono_font_size = px(s.diff_font_size);
         if opacity < 1.0 {
+            // Only the window background (painted once, by the root view) carries the opacity.
+            // Surfaces drawn on top of it become light tints; at full alpha each of them would
+            // stack on the background and the window would end up opaque again.
             let c = &mut t.colors;
+            c.background.a *= opacity;
             for color in [
-                &mut c.background,
                 &mut c.title_bar,
                 &mut c.tab_bar,
                 &mut c.tab,
@@ -168,9 +174,9 @@ pub fn apply_appearance(cx: &mut App) {
                 &mut c.table_head,
                 &mut c.status_bar,
             ] {
-                color.a *= opacity;
+                color.a *= SURFACE_TINT;
             }
-            c.tab_active.a *= opacity.sqrt();
+            c.tab_active.a *= 0.5;
         }
     });
     let appearance = if s.blur { WindowBackgroundAppearance::Blurred } else { WindowBackgroundAppearance::Opaque };

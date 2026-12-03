@@ -4,7 +4,9 @@ mod actions;
 mod bookmarks;
 mod colors;
 mod file_view;
+mod goto_file;
 mod menus;
+mod search;
 mod settings_dialog;
 mod start;
 pub mod state;
@@ -36,8 +38,30 @@ use file_view::FileDiffView;
 use start::{StartEvent, StartView};
 use tree_view::TreeView;
 
+// Icons beyond gpui-kit's default set (the full Lucide catalog would add 7 MB).
+gpui_kit_assets::icon_assets!(ExtraIcons, [BetweenHorizontalStart, Columns2, FoldVertical, Pilcrow, Rows2, Space, TextWrap, ListTree, List, Eye, EyeOff, ChevronsUpDown, ChevronsDownUp, Scale, RefreshCw, CaseSensitive, Search]);
+
+struct AppAssets;
+
+impl gpui::AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Ok(Some(bytes)) = ExtraIcons.load(path) {
+            return Ok(Some(bytes));
+        }
+        gpui_kit_assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<gpui::SharedString>> {
+        let mut paths = gpui_kit_assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
 pub fn run(request: Request, origin: Option<Origin>, args: Args) {
-    let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    let app = gpui_platform::application().with_assets(AppAssets);
     app.run(move |cx: &mut App| {
         gpui_component::init(cx);
         state::init(cx);
@@ -111,8 +135,8 @@ pub struct Workspace {
     active: usize,
     args: Args,
     menu_bar: Entity<AppMenuBar>,
-    /// What the menus were last built from (lists version, theme mode, blur).
-    menu_key: (u64, config::ThemeMode, bool),
+    /// What the menus were last built from (lists version, theme mode, blur, wrap, vim).
+    menu_key: (u64, config::ThemeMode, bool, bool, bool),
     /// Fractional Ctrl+wheel distance not yet turned into a zoom step.
     zoom_acc: f32,
     _subs: Vec<gpui::Subscription>,
@@ -133,7 +157,7 @@ impl Workspace {
         let state_sub = cx.observe_global::<state::AppState>(|this, cx| this.sync_menus(cx));
         let menu_bar = AppMenuBar::new(cx);
         let s = state::settings(cx);
-        let menu_key = (state::lists_version(cx), s.theme_mode, s.blur);
+        let menu_key = (state::lists_version(cx), s.theme_mode, s.blur, s.wrap_lines, s.vim_mode);
         let mut this = Self {
             tabs: Vec::new(),
             active: 0,
@@ -168,7 +192,7 @@ impl Workspace {
 
     fn sync_menus(&mut self, cx: &mut Context<Self>) {
         let s = state::settings(cx);
-        let key = (state::lists_version(cx), s.theme_mode, s.blur);
+        let key = (state::lists_version(cx), s.theme_mode, s.blur, s.wrap_lines, s.vim_mode);
         if key != self.menu_key {
             self.menu_key = key;
             menus::install(cx);
@@ -362,6 +386,43 @@ impl Workspace {
         }
     }
 
+    /// Vim `m{a-z}`: a bookmark named after the letter on the cursor line (replacing the
+    /// letter's previous one).
+    fn set_mark(&mut self, mark: char, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut b) = self.active_file_view(cx).and_then(|f| f.read(cx).bookmark_draft()) else {
+            window.push_notification("Marks need a file comparison.", cx);
+            return;
+        };
+        b.mark = Some(mark);
+        let name = b.name.clone();
+        state::update_bookmarks(cx, |list| {
+            list.retain(|x| x.mark != Some(mark));
+            list.push(b);
+        });
+        window.push_notification(format!("Mark '{mark} set at {name}"), cx);
+    }
+
+    fn jump_mark(&mut self, mark: char, window: &mut Window, cx: &mut Context<Self>) {
+        match state::bookmarks(cx).iter().find(|b| b.mark == Some(mark)).cloned() {
+            Some(b) => self.goto_bookmark(&b, window, cx),
+            None => window.push_notification(format!("Mark '{mark} is not set"), cx),
+        }
+    }
+
+    fn goto_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.get(self.active).map(|t| &t.view) {
+            Some(TabView::Tree(t)) => goto_file::open(t.clone(), window, cx),
+            _ => window.push_notification("Go to File works in folder and git comparisons.", cx),
+        }
+    }
+
+    fn find_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_file_view(cx) {
+            Some(f) => search::open(f, window, cx),
+            None => window.push_notification("Open a file comparison to search it.", cx),
+        }
+    }
+
     pub fn goto_bookmark(&mut self, b: &Bookmark, window: &mut Window, cx: &mut Context<Self>) {
         if !self.open_origin(b.origin.clone(), window, cx) {
             return;
@@ -374,7 +435,7 @@ impl Workspace {
             Some(TabView::Tree(t)) => {
                 if let Some(file) = &b.file {
                     let (file, pane, line) = (file.clone(), b.pane, b.line);
-                    t.update(cx, |t, cx| t.reveal(file, pane, line, cx));
+                    t.update(cx, |t, cx| t.reveal(file, Some((pane, line)), cx));
                 }
             }
             _ => {}
@@ -536,7 +597,8 @@ impl Render for Workspace {
             .key_context("Workspace")
             .relative()
             .size_full()
-            .bg(cx.theme().background)
+            // No background here: gpui-component's Root already paints it, and painting it
+            // twice would make a translucent window opaque.
             .text_color(cx.theme().foreground)
             .font_family(cx.theme().font_family.clone())
             .on_action(cx.listener(|this, _: &NextFile, _, cx| this.step_file(true, cx)))
@@ -588,6 +650,12 @@ impl Render for Workspace {
                 state::update_settings(cx, |s| s.theme_mode = config::ThemeMode::Dark)
             }))
             .on_action(cx.listener(|_, _: &ToggleBlur, _, cx| state::update_settings(cx, |s| s.blur = !s.blur)))
+            .on_action(cx.listener(|_, _: &ToggleWrap, _, cx| state::update_settings(cx, |s| s.wrap_lines = !s.wrap_lines)))
+            .on_action(cx.listener(|_, _: &ToggleVim, _, cx| state::update_settings(cx, |s| s.vim_mode = !s.vim_mode)))
+            .on_action(cx.listener(|this, _: &GotoFile, window, cx| this.goto_file(window, cx)))
+            .on_action(cx.listener(|this, _: &FindText, window, cx| this.find_text(window, cx)))
+            .on_action(cx.listener(|this, a: &SetMark, window, cx| this.set_mark(a.0, window, cx)))
+            .on_action(cx.listener(|this, a: &JumpMark, window, cx| this.jump_mark(a.0, window, cx)))
             .on_action(cx.listener(|_, _: &ShowShortcuts, window, cx| show_shortcuts(window, cx)))
             .on_action(cx.listener(|_, _: &About, window, cx| show_about(window, cx)))
             .child(self.render_title_bar(cx))
@@ -595,4 +663,23 @@ impl Render for Workspace {
             .child(div().flex_1().min_h_0().children(content))
             .child(self.zoom_listener(cx))
     }
+}
+
+/// Set up the app globals for a UI test: settings from an empty config directory (shared by
+/// all tests of the process), changed by `settings`.
+#[cfg(test)]
+pub(crate) fn test_app(cx: &mut gpui::TestAppContext, settings: impl FnOnce(&mut config::Settings)) {
+    static CONFIG: std::sync::Once = std::sync::Once::new();
+    CONFIG.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("fastdiff-test-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: set once, before any test reads it.
+        unsafe { std::env::set_var("FASTDIFF_CONFIG_DIR", &dir) };
+    });
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        state::init(cx);
+        actions::bind(cx);
+        gpui::BorrowAppContext::update_global::<state::AppState, _>(cx, |s, _| settings(&mut s.settings));
+    });
 }

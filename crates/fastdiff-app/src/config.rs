@@ -121,6 +121,12 @@ pub struct Settings {
     pub syntax_highlighting: bool,
     pub inline_highlighting: bool,
     pub reload_on_focus: bool,
+    /// Soft-wrap long lines instead of scrolling horizontally.
+    pub wrap_lines: bool,
+
+    // Keyboard
+    /// Vim-style keys: hjkl, gg/G, Ctrl+D/U, ]c/[c, m{a-z} / '{a-z} marks, / search.
+    pub vim_mode: bool,
 
     // Folder comparison
     pub compare_by: CompareBy,
@@ -156,6 +162,8 @@ impl Default for Settings {
             syntax_highlighting: true,
             inline_highlighting: true,
             reload_on_focus: true,
+            wrap_lines: false,
+            vim_mode: false,
             compare_by: CompareBy::Content,
             detect_renames: true,
             folder_ignore_eol_ws: false,
@@ -266,6 +274,9 @@ pub struct Bookmark {
     pub pane: usize,
     /// 0-based line in `pane`.
     pub line: u32,
+    /// Vim mark letter (`m{a-z}`), if the bookmark was set as one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<char>,
 }
 
 impl Bookmark {
@@ -275,6 +286,14 @@ impl Bookmark {
             None => self.origin.describe(),
         };
         format!("{place}, line {}", self.line + 1)
+    }
+
+    /// Name as shown in lists: `'a  name` for vim marks.
+    pub fn display_name(&self) -> String {
+        match self.mark {
+            Some(m) => format!("'{m}  {}", self.name),
+            None => self.name.clone(),
+        }
     }
 }
 

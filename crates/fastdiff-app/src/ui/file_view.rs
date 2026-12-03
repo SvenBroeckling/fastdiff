@@ -16,16 +16,20 @@ use fastdiff_core::{
 };
 use gpui::{
     AppContext as _,
-    App, Bounds, ClipboardItem, Context, FocusHandle, Focusable, Font, Hsla, InteractiveElement,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, Font, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, ScrollEvent, Styled, TextAlign,
+    Point, Render, ScrollEvent, Styled, Subscription, TextAlign,
     TextRun, Window, canvas, div, fill, font, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
+    button::{Button, ButtonGroup},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    v_flex,
 };
+use super::search::{self, Match, Pattern, Search};
 
 use super::actions::*;
 use super::colors::DiffColors;
@@ -139,11 +143,14 @@ fn unify(base: &Alignment) -> (Alignment, Vec<u32>, Vec<Option<u32>>) {
     (a, src, partners)
 }
 
+/// The selected rows of one pane; `head` is also the (vim) cursor row, `col` the cursor's
+/// char index in that row's line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Selection {
     pane: usize,
     anchor: u32,
     head: u32,
+    col: u32,
 }
 
 impl Selection {
@@ -159,11 +166,17 @@ struct Metrics {
     row_h: f32,
     pane_w: f32,
     panes: usize,
+    char_w: f32,
+    gutter_w: f32,
 }
 
 impl Metrics {
     fn visible_rows(&self) -> f32 {
         if self.row_h <= 0.0 { 40.0 } else { f32::from(self.bounds.size.height) / self.row_h }
+    }
+    /// Text columns that fit in a pane (the wrap width).
+    fn text_cols(&self) -> usize {
+        if self.char_w <= 0.0 { 0 } else { ((self.pane_w - self.gutter_w) / self.char_w).floor().max(8.0) as usize }
     }
     fn pane_x(&self, pane: usize) -> f32 {
         f32::from(self.bounds.origin.x) + pane as f32 * (self.pane_w + LINK_W)
@@ -171,16 +184,134 @@ impl Metrics {
     fn overview_x(&self) -> f32 {
         f32::from(self.bounds.origin.x) + f32::from(self.bounds.size.width) - OVERVIEW_W
     }
-    /// (pane, row) under a point, if inside a pane's text or gutter.
-    fn hit(&self, p: Point<Pixels>, scroll_y: f32) -> Option<(usize, f32)> {
+    /// (pane, visual line, x inside the pane's text) under a point, if inside a pane.
+    fn hit(&self, p: Point<Pixels>, scroll_y: f32) -> Option<(usize, f32, f32)> {
         let x = f32::from(p.x);
         let y = f32::from(p.y) - f32::from(self.bounds.origin.y);
         if y < 0.0 || self.row_h <= 0.0 {
             return None;
         }
-        let row = scroll_y + y / self.row_h;
-        (0..self.panes).find(|&i| x >= self.pane_x(i) && x < self.pane_x(i) + self.pane_w).map(|i| (i, row))
+        let v = scroll_y + y / self.row_h;
+        (0..self.panes)
+            .find(|&i| x >= self.pane_x(i) && x < self.pane_x(i) + self.pane_w)
+            .map(|i| (i, v, x - self.pane_x(i) - self.gutter_w))
     }
+}
+
+/// Soft-wrap layout: the visual line each display row starts at.
+struct Wrap {
+    cols: usize,
+    tab: usize,
+    /// The alignment this layout belongs to (pointer identity).
+    align: usize,
+    /// `rows + 1` entries; row `r` covers visual lines `offsets[r]..offsets[r + 1]`.
+    offsets: Vec<u32>,
+}
+
+/// The vim find bar (`/` and `?`) while it is open.
+struct FindBar {
+    input: Entity<InputState>,
+    backward: bool,
+    /// Cursor and scroll position to return to on Escape.
+    origin: (Option<Selection>, f32),
+    _sub: Subscription,
+}
+
+/// Lines and rows the cursor keeps between itself and the window edge.
+const SCROLL_OFF: f32 = 3.0;
+
+/// Display width of a line in columns (tabs expanded).
+fn line_width(line: &str, tab: usize) -> u32 {
+    if !line.contains('\t') {
+        return line.chars().count() as u32;
+    }
+    let mut col = 0usize;
+    for ch in line.chars() {
+        col += if ch == '\t' { tab - col % tab } else { 1 };
+    }
+    col as u32
+}
+
+/// Display column of char `idx` of `line`.
+fn char_to_col(line: &str, idx: usize, tab: usize) -> usize {
+    let mut col = 0usize;
+    for ch in line.chars().take(idx) {
+        col += if ch == '\t' { tab - col % tab } else { 1 };
+    }
+    col
+}
+
+/// Char index at display column `col` of `line` (clamped to the last char).
+fn col_to_char(line: &str, col: usize, tab: usize) -> usize {
+    let mut c = 0usize;
+    let mut n = 0usize;
+    for ch in line.chars() {
+        let w = if ch == '\t' { tab - c % tab } else { 1 };
+        if c + w > col {
+            return n;
+        }
+        c += w;
+        n += 1;
+    }
+    n.saturating_sub(1)
+}
+
+/// Vim character classes for word motions: 0 blank, 1 punctuation, 2 word characters.
+fn char_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        2
+    } else {
+        1
+    }
+}
+
+/// Start of the word before char `col` (vim `b`), None at the line start.
+fn word_start_before(chars: &[char], col: usize) -> Option<usize> {
+    let mut i = col;
+    while i > 0 && char_class(chars[i - 1]) == 0 {
+        i -= 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    let class = char_class(chars[i - 1]);
+    while i > 0 && char_class(chars[i - 1]) == class {
+        i -= 1;
+    }
+    Some(i)
+}
+
+/// Start of the next word after char `col` (vim `w`), None at the line end.
+fn word_start_after(chars: &[char], col: usize) -> Option<usize> {
+    let mut i = col;
+    if let Some(&c) = chars.get(i) {
+        let class = char_class(c);
+        while i < chars.len() && char_class(chars[i]) == class {
+            i += 1;
+        }
+    }
+    while i < chars.len() && char_class(chars[i]) == 0 {
+        i += 1;
+    }
+    (i < chars.len()).then_some(i)
+}
+
+/// End of the word at or after char `col + 1` (vim `e`), None at the line end.
+fn word_end_after(chars: &[char], col: usize) -> Option<usize> {
+    let mut i = col + 1;
+    while i < chars.len() && char_class(chars[i]) == 0 {
+        i += 1;
+    }
+    if i >= chars.len() {
+        return None;
+    }
+    let class = char_class(chars[i]);
+    while i + 1 < chars.len() && char_class(chars[i + 1]) == class {
+        i += 1;
+    }
+    Some(i)
 }
 
 pub enum FileViewEvent {
@@ -225,6 +356,19 @@ pub struct FileDiffView {
     bookmark_key: Option<(Origin, Option<String>)>,
     /// Line to show once the files are loaded.
     pending_line: Option<(usize, u32)>,
+    /// Soft wrap as the settings ask for it, and the layout for the current width.
+    wrap_on: bool,
+    wrap: Option<Arc<Wrap>>,
+    /// Display width of every line per pane (for wrapping), and the tab width they used.
+    widths: Option<(usize, Vec<Arc<Vec<u32>>>)>,
+    tab_width: usize,
+    vim: bool,
+    /// Vim visual line mode: the selection grows from `anchor` as the cursor moves.
+    visual: bool,
+    /// Set while Shift+arrow extends the selection (without vim, other moves clear it).
+    extend: bool,
+    search: Option<Search>,
+    find_bar: Option<FindBar>,
 }
 
 /// Size and mtime of the local files behind `specs` (None for non-local sides).
@@ -277,6 +421,15 @@ impl FileDiffView {
             partners: Arc::new(Vec::new()),
             bookmark_key: None,
             pending_line: None,
+            wrap_on: state::settings(cx).wrap_lines,
+            wrap: None,
+            widths: None,
+            tab_width: state::settings(cx).tab_width as usize,
+            vim: state::settings(cx).vim_mode,
+            visual: false,
+            extend: false,
+            search: None,
+            find_bar: None,
         };
         this.unified = state::settings(cx).inline_view && this.specs.len() == 2;
         this.reload(cx);
@@ -402,6 +555,7 @@ impl FileDiffView {
 
     fn set_model(&mut self, model: Arc<DiffModel>) {
         self.model = Some(model);
+        self.widths = None;
         self.realign();
         if let Some(y) = self.restore_scroll.take() {
             self.current = None;
@@ -440,6 +594,112 @@ impl FileDiffView {
             self.partners = Arc::new(Vec::new());
         }
         self.spans = Arc::new(change_spans(&self.align));
+        self.update_wrap();
+    }
+
+    // --- Vertical layout. `scroll_y` counts visual lines; without wrapping a row is one line.
+
+    /// The wrap layout, if wrapping and it belongs to the current alignment.
+    fn wrap(&self) -> Option<&Wrap> {
+        self.wrap.as_deref().filter(|w| w.align == Arc::as_ptr(&self.align) as usize)
+    }
+
+    /// Visual line row `r` starts at.
+    fn row_top(&self, r: usize) -> f32 {
+        match self.wrap() {
+            Some(w) => w.offsets[r.min(w.offsets.len() - 1)] as f32,
+            None => r as f32,
+        }
+    }
+
+    /// Row shown at visual line `v`.
+    fn row_at(&self, v: f32) -> usize {
+        let n = self.align.rows.len();
+        if n == 0 {
+            return 0;
+        }
+        let v = v.max(0.0);
+        match self.wrap() {
+            Some(w) => w.offsets.partition_point(|&o| o as f32 <= v).saturating_sub(1).min(n - 1),
+            None => (v as usize).min(n - 1),
+        }
+    }
+
+    /// Total number of visual lines.
+    fn vtotal(&self) -> f32 {
+        match self.wrap() {
+            Some(w) => *w.offsets.last().unwrap_or(&0) as f32,
+            None => self.align.rows.len() as f32,
+        }
+    }
+
+    /// Pane whose text a row shows in the inline view (removed lines from the left file,
+    /// everything else from the right).
+    fn unified_side(row: &fastdiff_core::AlignedRow) -> usize {
+        if row.kind == RowKind::Delete || row.lines[1].is_none() { 0 } else { 1 }
+    }
+
+    /// Recompute the wrap layout if wrapping is on and the width, tab width or alignment
+    /// changed. The row at the top of the view stays there.
+    fn update_wrap(&mut self) {
+        let cols = self.metrics.get().text_cols();
+        let Some(model) = self.model.clone() else {
+            self.wrap = None;
+            return;
+        };
+        let align_ptr = Arc::as_ptr(&self.align) as usize;
+        if !self.wrap_on || cols == 0 {
+            if self.wrap.is_some() {
+                let top = self.row_at(self.scroll_y);
+                self.wrap = None;
+                self.scroll_y = top as f32;
+            }
+            return;
+        }
+        let tab = self.tab_width;
+        if self.wrap.as_ref().is_some_and(|w| w.cols == cols && w.tab == tab && w.align == align_ptr) {
+            return;
+        }
+        // Keep the top row when only the width changed (after a new alignment the caller
+        // positions the view itself).
+        let anchor = (self.wrap.is_none() || self.wrap().is_some()).then(|| {
+            let top = self.row_at(self.scroll_y);
+            (top, self.scroll_y - self.row_top(top))
+        });
+        if self.widths.as_ref().is_none_or(|(t, _)| *t != tab) {
+            let widths = model
+                .files
+                .iter()
+                .map(|f| Arc::new((0..f.line_count()).map(|l| line_width(f.line(l), tab)).collect::<Vec<u32>>()))
+                .collect();
+            self.widths = Some((tab, widths));
+        }
+        let widths = &self.widths.as_ref().unwrap().1;
+        let unified = self.is_unified();
+        let lines_of = |pane: usize, l: u32| -> u32 {
+            let w = widths[pane].get(l as usize).copied().unwrap_or(0) as usize;
+            w.div_ceil(cols).max(1) as u32
+        };
+        let rows = &self.align.rows;
+        let mut offsets = Vec::with_capacity(rows.len() + 1);
+        let mut acc = 0u32;
+        offsets.push(0);
+        for row in rows.iter() {
+            let h = match row.kind {
+                RowKind::Fold(_) => 1,
+                _ if unified => {
+                    let side = Self::unified_side(row);
+                    row.lines[side].map_or(1, |l| lines_of(side, l))
+                }
+                _ => row.lines.iter().enumerate().filter_map(|(p, l)| l.map(|l| lines_of(p, l))).max().unwrap_or(1),
+            };
+            acc += h;
+            offsets.push(acc);
+        }
+        self.wrap = Some(Arc::new(Wrap { cols, tab, align: align_ptr, offsets }));
+        if let Some((top, frac)) = anchor {
+            self.scroll_y = self.row_top(top) + frac.min(self.row_top(top + 1) - self.row_top(top));
+        }
     }
 
     fn is_unified(&self) -> bool {
@@ -454,11 +714,12 @@ impl FileDiffView {
         self.unified = !self.unified;
         self.derive_display();
         if let Some((pane, line)) = top {
-            self.scroll_y = self.display_row_for_line(pane, line) as f32;
+            self.scroll_y = self.row_top(self.display_row_for_line(pane, line));
         }
         self.set_scroll(self.scroll_y);
         self.current = None;
         self.selection = None;
+        self.visual = false;
         cx.notify();
     }
 
@@ -483,7 +744,7 @@ impl FileDiffView {
 
     /// First (pane, line) visible at the top of the viewport.
     fn top_line(&self) -> Option<(usize, u32)> {
-        let row = self.align.rows.get(self.scroll_y as usize)?;
+        let row = self.align.rows.get(self.row_at(self.scroll_y))?;
         row.lines.iter().enumerate().find_map(|(i, l)| l.map(|l| (i, l)))
     }
 
@@ -501,8 +762,8 @@ impl FileDiffView {
             let pane = if self.is_unified() { None } else { Some(sel.pane) };
             return row_line(sel.head, pane);
         }
-        let probe = (self.scroll_y + self.metrics.get().visible_rows() / 3.0) as u32;
-        row_line(probe.min(self.align.rows.len().saturating_sub(1) as u32), None)
+        let probe = self.row_at(self.scroll_y + self.metrics.get().visible_rows() / 3.0) as u32;
+        row_line(probe, None)
     }
 
     pub fn set_bookmark_key(&mut self, origin: Option<Origin>, file: Option<String>) {
@@ -515,7 +776,7 @@ impl FileDiffView {
         let (pane, line) = self.bookmark_target()?;
         let shown = file.clone().unwrap_or_else(|| self.labels.get(pane).cloned().unwrap_or_default());
         let short = shown.rsplit(['/', '\\']).next().unwrap_or(&shown).to_string();
-        Some(Bookmark { id: crate::config::new_id(), name: format!("{short}:{}", line + 1), origin, file, pane, line })
+        Some(Bookmark { id: crate::config::new_id(), name: format!("{short}:{}", line + 1), origin, file, pane, line, mark: None })
     }
 
     /// Lines of this view that carry a bookmark, per pane.
@@ -548,13 +809,14 @@ impl FileDiffView {
         let row = self.display_row_for_line(pane, line) as u32;
         let vis = self.metrics.get().visible_rows();
         self.current = None;
-        self.selection = Some(Selection { pane: if self.is_unified() { 0 } else { pane }, anchor: row, head: row });
-        self.set_scroll(row as f32 - vis / 3.0);
+        self.visual = false;
+        self.selection = Some(Selection { pane: if self.is_unified() { 0 } else { pane }, anchor: row, head: row, col: 0 });
+        self.set_scroll(self.row_top(row as usize) - vis / 3.0);
     }
 
     fn max_scroll(&self) -> f32 {
         let m = self.metrics.get();
-        (self.align.rows.len() as f32 - m.visible_rows() + 2.0).max(0.0)
+        (self.vtotal() - m.visible_rows() + 2.0).max(0.0)
     }
 
     fn set_scroll(&mut self, y: f32) {
@@ -565,15 +827,20 @@ impl FileDiffView {
         let Some(span) = self.spans.get(idx).copied() else { return };
         self.current = Some(idx);
         let vis = self.metrics.get().visible_rows();
-        let len = (span.end - span.start) as f32;
+        let (start, end) = (self.row_top(span.start as usize), self.row_top(span.end as usize));
+        let len = end - start;
         // Center the change, but keep its start visible.
-        let target = span.start as f32 - ((vis - len) / 2.0).max(vis * 0.2).max(0.0).min(vis / 2.0);
+        let target = start - ((vis - len) / 2.0).max(vis * 0.2).max(0.0).min(vis / 2.0);
         self.set_scroll(target);
+        // The cursor follows: the arrow keys (or j/k) go on from the change.
+        let pane = self.cursor_pane();
+        self.visual = false;
+        self.selection = Some(Selection { pane, anchor: span.start, head: span.start, col: 0 });
     }
 
     fn current_from_scroll(&self) -> usize {
         // The first change at or after the top third of the viewport.
-        let probe = (self.scroll_y + self.metrics.get().visible_rows() / 3.0) as u32;
+        let probe = self.row_at(self.scroll_y + self.metrics.get().visible_rows() / 3.0) as u32;
         self.spans.partition_point(|s| s.end <= probe)
     }
 
@@ -608,20 +875,22 @@ impl FileDiffView {
     fn span_visible(&self, idx: usize) -> bool {
         let Some(s) = self.spans.get(idx) else { return false };
         let vis = self.metrics.get().visible_rows();
-        (s.end as f32) > self.scroll_y && (s.start as f32) < self.scroll_y + vis
+        self.row_top(s.end as usize) > self.scroll_y && self.row_top(s.start as usize) < self.scroll_y + vis
     }
 
     fn toggle_fold(&mut self, cx: &mut Context<Self>) {
         // Keep the line at the top of the viewport in place.
-        let top = self.align.rows.get(self.scroll_y as usize).copied();
+        let top = self.align.rows.get(self.row_at(self.scroll_y)).copied();
         self.fold = !self.fold;
         self.realign();
         if let Some(top) = top
             && let Some((pane, line)) = top.lines.iter().enumerate().find_map(|(i, l)| l.map(|l| (i, l))) {
-                self.scroll_y = self.display_row_for_line(pane, line) as f32;
+                self.scroll_y = self.row_top(self.display_row_for_line(pane, line));
             }
         self.set_scroll(self.scroll_y);
         self.current = None;
+        self.selection = None;
+        self.visual = false;
         cx.notify();
     }
 
@@ -646,6 +915,392 @@ impl FileDiffView {
     fn toggle_option(&mut self, f: impl FnOnce(&mut DiffOptions), cx: &mut Context<Self>) {
         f(&mut self.opts);
         self.rediff(cx);
+        cx.notify();
+    }
+
+    // --- Cursor (vim mode) -----------------------------------------------------------------
+
+    /// Pane the cursor is in (side-by-side), or a sensible default without one.
+    fn cursor_pane(&self) -> usize {
+        if self.is_unified() {
+            return 0;
+        }
+        self.selection
+            .map(|s| s.pane)
+            .unwrap_or(if self.specs.len() == 3 { 1 } else { self.specs.len().saturating_sub(1) })
+    }
+
+    /// File pane and line shown in `row` for selection pane `pane` (inline: the side shown).
+    fn line_at(&self, row: u32, pane: usize) -> Option<(usize, u32)> {
+        let r = self.align.rows.get(row as usize)?;
+        if matches!(r.kind, RowKind::Fold(_)) {
+            return None;
+        }
+        if self.is_unified() {
+            let side = Self::unified_side(r);
+            return r.lines[side].map(|l| (side, l));
+        }
+        r.lines.get(pane).copied().flatten().map(|l| (pane, l))
+    }
+
+    fn line_text(&self, pane: usize, line: u32) -> Option<&str> {
+        let f = self.model.as_ref()?.files.get(pane)?;
+        (line < f.line_count()).then(|| f.line(line))
+    }
+
+    /// Text of the cursor line, if the cursor row has a line in its pane.
+    fn cursor_text(&self) -> Option<&str> {
+        let sel = self.selection?;
+        let (p, l) = self.line_at(sel.head, sel.pane)?;
+        self.line_text(p, l)
+    }
+
+    fn cursor_row(&self) -> u32 {
+        match self.selection {
+            Some(s) => s.head,
+            None => {
+                let first = self.row_at(self.scroll_y);
+                (if self.row_top(first) < self.scroll_y { first + 1 } else { first }).min(self.align.rows.len().saturating_sub(1)) as u32
+            }
+        }
+    }
+
+    /// Put the cursor on `row` (clamped) and `col` (or keep the column), scrolling as needed.
+    fn set_cursor(&mut self, row: i64, col: Option<u32>, cx: &mut Context<Self>) {
+        let n = self.align.rows.len();
+        if n == 0 {
+            return;
+        }
+        let row = row.clamp(0, n as i64 - 1) as u32;
+        let pane = self.cursor_pane();
+        let col = col.unwrap_or_else(|| self.selection.map_or(0, |s| s.col));
+        if !self.vim && !self.extend {
+            self.visual = false;
+        }
+        let anchor = match self.selection {
+            Some(s) if self.visual => s.anchor,
+            _ => row,
+        };
+        self.selection = Some(Selection { pane, anchor, head: row, col });
+        self.current = None;
+        self.ensure_visible(row as usize);
+        cx.notify();
+    }
+
+    fn ensure_visible(&mut self, row: usize) {
+        let vis = self.metrics.get().visible_rows();
+        let so = SCROLL_OFF.min((vis / 2.0 - 1.0).max(0.0));
+        let (top, bottom) = (self.row_top(row), self.row_top(row + 1));
+        if top < self.scroll_y + so {
+            self.set_scroll(top - so);
+        } else if bottom > self.scroll_y + vis - so {
+            self.set_scroll(bottom - vis + so);
+        }
+        // Horizontally (without wrapping): keep the cursor column in view.
+        if self.wrap().is_none()
+            && let (Some(sel), Some(text)) = (self.selection, self.cursor_text())
+        {
+            let m = self.metrics.get();
+            let dcol = char_to_col(text, sel.col as usize, self.tab_width) as f32;
+            let cols = m.text_cols() as f32;
+            let first = self.scroll_x / m.char_w.max(1.0);
+            if dcol < first {
+                self.scroll_x = ((dcol - 4.0).max(0.0) * m.char_w).max(0.0);
+            } else if dcol + 1.0 > first + cols {
+                self.scroll_x = (dcol + 5.0 - cols).max(0.0) * m.char_w;
+            }
+        }
+    }
+
+    /// j/k: move the cursor by `delta` rows (the first press only shows it).
+    fn move_cursor(&mut self, delta: i64, cx: &mut Context<Self>) {
+        let r = self.cursor_row() as i64;
+        let delta = if self.selection.is_none() { 0 } else { delta };
+        self.set_cursor(r + delta, None, cx);
+    }
+
+    /// Ctrl+D/U, Ctrl+F/B: scroll by `lines` visual lines and move the cursor along.
+    fn scroll_cursor(&mut self, lines: f32, cx: &mut Context<Self>) {
+        let r = self.cursor_row() as usize;
+        let target = self.row_at(self.row_top(r) + lines);
+        self.set_scroll(self.scroll_y + lines);
+        self.set_cursor(target as i64, None, cx);
+    }
+
+    fn center_cursor(&mut self, cx: &mut Context<Self>) {
+        let r = self.cursor_row() as usize;
+        let vis = self.metrics.get().visible_rows();
+        self.set_scroll(self.row_top(r) - vis / 2.0 + 0.5);
+        cx.notify();
+    }
+
+    /// Move the cursor column with `f(chars, col) -> col`; `None` moves to another row
+    /// (w past the end, b before the start).
+    fn move_col(&mut self, f: impl FnOnce(&[char], usize) -> Option<usize>, forward: bool, cx: &mut Context<Self>) {
+        if self.selection.is_none() {
+            self.move_cursor(0, cx);
+        }
+        let Some(sel) = self.selection else { return };
+        let chars: Vec<char> = self.cursor_text().unwrap_or("").chars().collect();
+        match f(&chars, (sel.col as usize).min(chars.len().saturating_sub(1))) {
+            Some(c) => self.set_cursor(sel.head as i64, Some(c as u32), cx),
+            None => {
+                // Next/previous row that has a line in this pane: first word / last word.
+                let n = self.align.rows.len() as i64;
+                let mut r = sel.head as i64;
+                loop {
+                    r += if forward { 1 } else { -1 };
+                    if r < 0 || r >= n {
+                        return;
+                    }
+                    if let Some((p, l)) = self.line_at(r as u32, sel.pane) {
+                        let chars: Vec<char> = self.line_text(p, l).unwrap_or("").chars().collect();
+                        let col = if forward {
+                            chars.iter().position(|c| !c.is_whitespace()).unwrap_or(0)
+                        } else {
+                            word_start_before(&chars, chars.len()).unwrap_or(0)
+                        };
+                        self.set_cursor(r, Some(col as u32), cx);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Shift+↑/↓ and friends: move the cursor and extend the line selection.
+    fn extend_selection(&mut self, f: impl FnOnce(&mut Self, &mut Context<Self>), cx: &mut Context<Self>) {
+        if self.selection.is_none() {
+            self.move_cursor(0, cx);
+        }
+        self.visual = true;
+        self.extend = true;
+        f(self, cx);
+        self.extend = false;
+    }
+
+    fn toggle_visual(&mut self, cx: &mut Context<Self>) {
+        if self.selection.is_none() {
+            self.move_cursor(0, cx);
+        }
+        self.visual = !self.visual;
+        if let Some(sel) = &mut self.selection
+            && !self.visual {
+                sel.anchor = sel.head;
+            }
+        cx.notify();
+    }
+
+    fn exit_visual(&mut self, cx: &mut Context<Self>) {
+        self.visual = false;
+        if let Some(sel) = &mut self.selection {
+            sel.anchor = sel.head;
+        }
+        cx.notify();
+    }
+
+    fn switch_pane(&mut self, to: impl FnOnce(usize, usize) -> usize, cx: &mut Context<Self>) {
+        if self.is_unified() {
+            return;
+        }
+        let panes = self.specs.len();
+        if self.selection.is_none() {
+            self.move_cursor(0, cx);
+        }
+        if let Some(sel) = &mut self.selection {
+            sel.pane = to(sel.pane, panes).min(panes - 1);
+        }
+        cx.notify();
+    }
+
+    pub fn focus_view(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus, cx);
+    }
+
+    // --- Search -------------------------------------------------------------------------------
+
+    /// Files, short pane names and the current query, for the find dialog.
+    pub fn search_seed(&self) -> Option<(Vec<Arc<TextFile>>, Vec<String>, String)> {
+        let model = self.model.as_ref()?;
+        let names: Vec<String> = match self.specs.len() {
+            3 => vec!["left".into(), "base".into(), "right".into()],
+            _ => vec!["left".into(), "right".into()],
+        };
+        Some((model.files.clone(), names, self.search.as_ref().map(|s| s.query.clone()).unwrap_or_default()))
+    }
+
+    /// Show `matches` (found for `query`) as the current search.
+    pub fn set_search_results(&mut self, query: &str, pattern: Pattern, matches: Arc<Vec<Match>>, cx: &mut Context<Self>) {
+        self.search = search::compile(query, pattern).map(|_| Search { query: query.to_string(), matches, backward: false });
+        cx.notify();
+    }
+
+    /// Put the cursor on match `m` (opening a fold that hides it) and scroll it into view.
+    pub fn goto_match(&mut self, m: &Match, cx: &mut Context<Self>) {
+        let mut row = self.display_row_for_line(m.pane, m.line);
+        if matches!(self.align.rows.get(row).map(|r| r.kind), Some(RowKind::Fold(_))) {
+            self.expand_fold_row(row);
+            row = self.display_row_for_line(m.pane, m.line);
+        }
+        let col = self.line_text(m.pane, m.line).map_or(0, |t| t[..m.range.start.min(t.len())].chars().count());
+        let pane = if self.is_unified() { 0 } else { m.pane };
+        self.visual = false;
+        self.current = None;
+        self.selection = Some(Selection { pane, anchor: row as u32, head: row as u32, col: col as u32 });
+        let vis = self.metrics.get().visible_rows();
+        let top = self.row_top(row);
+        if top < self.scroll_y || top + 1.0 > self.scroll_y + vis {
+            self.set_scroll(top - vis / 3.0);
+        }
+        self.ensure_visible(row);
+        cx.notify();
+    }
+
+    /// The panes and line ranges row `r` shows (a fold row covers several lines).
+    fn row_lines(&self, r: usize) -> Vec<(usize, Range<u32>)> {
+        let Some(row) = self.align.rows.get(r) else { return Vec::new() };
+        let n = match row.kind {
+            RowKind::Fold(n) => n,
+            _ => 1,
+        };
+        let panes: Vec<usize> = if self.is_unified() {
+            vec![if matches!(row.kind, RowKind::Fold(_)) { 1 } else { Self::unified_side(row) }]
+        } else {
+            (0..self.specs.len()).collect()
+        };
+        panes.into_iter().filter_map(|p| row.lines[p].map(|l| (p, l..l + n))).collect()
+    }
+
+    /// The next match from the cursor (wrapping around the end), in display order. Side by
+    /// side, only the cursor's pane is searched (like a vim buffer).
+    /// `inclusive`: a match right at the cursor counts (incremental search).
+    fn find_from_cursor(&self, backward: bool, inclusive: bool) -> Option<Match> {
+        let only_pane = (!self.is_unified()).then(|| self.cursor_pane());
+        let search = self.search.as_ref()?;
+        let matches = &search.matches;
+        if matches.is_empty() {
+            return None;
+        }
+        let n = self.align.rows.len();
+        let start = self.cursor_row() as usize;
+        let (cpane, cbyte) = match self.selection {
+            Some(sel) => {
+                let (p, l) = self.line_at(sel.head, sel.pane).unwrap_or((sel.pane, 0));
+                let byte = self.line_text(p, l).map_or(0, |t| t.char_indices().nth(sel.col as usize).map_or(t.len(), |(b, _)| b));
+                (p, byte)
+            }
+            None => (0, 0),
+        };
+        for step in 0..=n {
+            let r = if backward { (start + n * 2 - step) % n } else { (start + step) % n };
+            let mut cands: Vec<&Match> = Vec::new();
+            for (p, lines) in self.row_lines(r) {
+                if only_pane.is_some_and(|op| op != p) {
+                    continue;
+                }
+                let lo = matches.partition_point(|m| (m.pane, m.line) < (p, lines.start));
+                let hi = matches.partition_point(|m| (m.pane, m.line) < (p, lines.end));
+                cands.extend(&matches[lo..hi]);
+            }
+            if step == 0 {
+                cands.retain(|m| {
+                    let key = (m.pane, m.range.start);
+                    match (backward, inclusive) {
+                        (false, true) => key >= (cpane, cbyte),
+                        (false, false) => key > (cpane, cbyte),
+                        (true, _) => key < (cpane, cbyte),
+                    }
+                });
+            }
+            let pick = if backward { cands.into_iter().max() } else { cands.into_iter().min() };
+            if let Some(m) = pick {
+                return Some(m.clone());
+            }
+        }
+        None
+    }
+
+    /// n / N, F3 / Shift+F3: next match in the search direction (or against it).
+    fn find_next(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(search) = &self.search else {
+            window.dispatch_action(Box::new(FindText), cx);
+            return;
+        };
+        let backward = search.backward != reverse;
+        if let Some(m) = self.find_from_cursor(backward, false) {
+            self.goto_match(&m, cx);
+        }
+    }
+
+    /// * / #: search the word under the cursor.
+    fn search_word(&mut self, backward: bool, cx: &mut Context<Self>) {
+        if self.selection.is_none() {
+            self.move_cursor(0, cx);
+        }
+        let Some(sel) = self.selection else { return };
+        let chars: Vec<char> = self.cursor_text().unwrap_or("").chars().collect();
+        // The word at the cursor, or the next word on the line (like vim).
+        let Some(at) = (sel.col as usize..chars.len()).find(|&i| char_class(chars[i]) == 2) else { return };
+        let mut a = at;
+        while a > 0 && char_class(chars[a - 1]) == 2 {
+            a -= 1;
+        }
+        let mut b = at;
+        while b < chars.len() && char_class(chars[b]) == 2 {
+            b += 1;
+        }
+        let word: String = chars[a..b].iter().collect();
+        let Some(model) = self.model.clone() else { return };
+        self.search = Search::new(&word, Pattern::Word, &model.files, backward);
+        if let Some(sel) = &mut self.selection {
+            sel.col = a as u32;
+        }
+        if let Some(m) = self.find_from_cursor(backward, false) {
+            self.goto_match(&m, cx);
+        }
+        cx.notify();
+    }
+
+    /// `/` or `?`: open the find bar at the bottom of the view.
+    fn open_find_bar(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.is_none() {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(if backward { "Find backwards (regex)" } else { "Find (regex)" }));
+        let sub = cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Change => {
+                let q = input.read(cx).value().to_string();
+                this.incremental_search(&q, cx);
+            }
+            InputEvent::PressEnter { .. } => this.close_find_bar(true, window, cx),
+            _ => {}
+        });
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.find_bar = Some(FindBar { input, backward, origin: (self.selection, self.scroll_y), _sub: sub });
+        cx.notify();
+    }
+
+    fn incremental_search(&mut self, query: &str, cx: &mut Context<Self>) {
+        let Some(bar) = &self.find_bar else { return };
+        let (backward, (sel, scroll)) = (bar.backward, bar.origin);
+        self.selection = sel;
+        self.scroll_y = scroll;
+        let Some(model) = self.model.clone() else { return };
+        self.search = Search::new(query, Pattern::Regex, &model.files, backward);
+        if let Some(m) = self.find_from_cursor(backward, !backward) {
+            self.goto_match(&m, cx);
+        }
+        cx.notify();
+    }
+
+    /// Close the find bar; `keep`: stay at the match (Enter), else go back (Escape).
+    fn close_find_bar(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(bar) = self.find_bar.take()
+            && !keep {
+                (self.selection, self.scroll_y) = bar.origin;
+                self.search = None;
+            }
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -705,7 +1360,7 @@ impl FileDiffView {
         } else {
             self.set_scroll(self.scroll_y - dy / m.row_h.max(1.0));
         }
-        if dx != 0.0 {
+        if dx != 0.0 && self.wrap().is_none() {
             self.scroll_x = (self.scroll_x - dx).max(0.0);
         }
         cx.notify();
@@ -719,21 +1374,35 @@ impl FileDiffView {
             self.scroll_to_overview(ev.position.y, cx);
             return;
         }
-        if let Some((pane, row)) = m.hit(ev.position, self.scroll_y) {
-            let row = row as u32;
-            if let Some(r) = self.align.rows.get(row as usize)
+        if let Some((pane, v, x)) = m.hit(ev.position, self.scroll_y) {
+            if v >= self.vtotal() {
+                self.selection = None;
+                self.visual = false;
+                cx.notify();
+                return;
+            }
+            let ri = self.row_at(v);
+            let row = ri as u32;
+            if let Some(r) = self.align.rows.get(ri)
                 && matches!(r.kind, RowKind::Fold(_)) {
-                    self.expand_fold(row as usize, cx);
+                    self.expand_fold(ri, cx);
                     return;
                 }
-            if row as usize >= self.align.rows.len() {
-                self.selection = None;
-            } else if ev.modifiers.shift {
+            // Cursor column from the click: wrapped segment and x position.
+            let seg = (v - self.row_top(ri)).floor().max(0.0) as usize;
+            let dcol = match self.wrap() {
+                Some(w) => seg * w.cols + (x / m.char_w.max(1.0)).max(0.0) as usize,
+                None => ((x + self.scroll_x) / m.char_w.max(1.0)).max(0.0) as usize,
+            };
+            let col = self.line_at(row, pane).map_or(0, |(fp, l)| self.line_text(fp, l).map_or(0, |t| col_to_char(t, dcol, self.tab_width) as u32));
+            if ev.modifiers.shift {
                 if let Some(sel) = &mut self.selection {
                     sel.head = row;
+                    sel.col = col;
                 }
             } else {
-                self.selection = Some(Selection { pane, anchor: row, head: row });
+                self.visual = false;
+                self.selection = Some(Selection { pane, anchor: row, head: row, col });
                 self.selecting = true;
             }
             cx.notify();
@@ -751,8 +1420,7 @@ impl FileDiffView {
         } else if self.selecting {
             let m = self.metrics.get();
             let y = f32::from(ev.position.y) - f32::from(m.bounds.origin.y);
-            let row = (self.scroll_y + y / m.row_h.max(1.0)).max(0.0) as u32;
-            let row = row.min(self.align.rows.len().saturating_sub(1) as u32);
+            let row = self.row_at(self.scroll_y + y / m.row_h.max(1.0)) as u32;
             if let Some(sel) = &mut self.selection
                 && sel.head != row {
                     sel.head = row;
@@ -770,51 +1438,59 @@ impl FileDiffView {
         let m = self.metrics.get();
         let h = f32::from(m.bounds.size.height).max(1.0);
         let frac = ((f32::from(y) - f32::from(m.bounds.origin.y)) / h).clamp(0.0, 1.0);
-        let target = frac * self.align.rows.len() as f32 - m.visible_rows() / 2.0;
+        let target = frac * self.vtotal() - m.visible_rows() / 2.0;
         self.set_scroll(target);
         cx.notify();
     }
 
+    fn set_whitespace(&mut self, ws: WhitespaceMode, cx: &mut Context<Self>) {
+        if self.opts.whitespace != ws {
+            self.opts.whitespace = ws;
+            self.rediff(cx);
+            cx.notify();
+        }
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit_assets::IconName as K;
         let changes = self.spans.len();
         let pos = match self.current {
             Some(c) => format!("{}/{}", c + 1, changes),
             None => format!("{changes}"),
         };
-        let ws_label = match self.opts.whitespace {
-            WhitespaceMode::Exact => "Whitespace: exact",
-            WhitespaceMode::Trailing => "Whitespace: ignore trailing",
-            WhitespaceMode::Change => "Whitespace: ignore changes",
-            WhitespaceMode::All => "Whitespace: ignore all",
+        let ws = self.opts.whitespace;
+        let ws_label = match ws {
+            WhitespaceMode::Exact => "Exact",
+            WhitespaceMode::Trailing => "Trailing",
+            WhitespaceMode::Change => "Amount",
+            WhitespaceMode::All => "All",
         };
         let stats = self.model.as_ref().and_then(|m| m.diff2.as_ref().map(|d| d.stats));
+        let this = cx.entity().downgrade();
+        let theme = cx.theme();
+        let group_label = |text: &'static str| div().text_xs().text_color(theme.muted_foreground).child(text);
         h_flex()
+            .flex_wrap()
             .gap_1()
             .px_2()
             .py_1()
-            .overflow_hidden()
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(theme.border)
+            // Navigation and statistics.
             .child(
-                Button::new("prev")
-                    .icon(gpui_component::IconName::ArrowUp)
-                    .ghost()
-                    .small()
-                    .tooltip("Previous change (Alt+↑)")
+                ButtonGroup::new("nav")
+                    .outline()
+                    .xsmall()
                     .disabled(changes == 0)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.prev_change(cx);
-                    })),
-            )
-            .child(
-                Button::new("next")
-                    .icon(gpui_component::IconName::ArrowDown)
-                    .ghost()
-                    .small()
-                    .tooltip("Next change (Alt+↓)")
-                    .disabled(changes == 0)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.next_change(cx);
+                    .child(Button::new("prev").icon(Icon::new(K::ArrowUp)).tooltip("Previous change (Alt+↑)"))
+                    .child(Button::new("next").icon(Icon::new(K::ArrowDown)).tooltip("Next change (Alt+↓)"))
+                    .on_click(cx.listener(|this, ixs: &Vec<usize>, _, cx| {
+                        // Not a toggle: the group reports the clicked button as selected.
+                        if ixs.contains(&0) {
+                            this.prev_change(cx);
+                        } else {
+                            this.next_change(cx);
+                        }
                     })),
             )
             .child(
@@ -822,29 +1498,26 @@ impl FileDiffView {
                     .text_sm()
                     .flex_none()
                     .whitespace_nowrap()
-                    .min_w(px(70.))
-                    .child(if changes == 0 && !self.loading {
-                        "no changes".to_string()
-                    } else {
-                        format!("{pos} changes")
-                    }),
+                    .ml_1()
+                    .child(if changes == 0 && !self.loading { "no changes".to_string() } else { format!("{pos} changes") }),
             )
             .when_some(stats, |el, s| {
                 el.child(
                     h_flex()
                         .gap_1()
+                        .flex_none()
                         .text_sm()
-                        .child(div().text_color(cx.theme().green).child(format!("+{}", s.added)))
-                        .child(div().text_color(cx.theme().red).child(format!("−{}", s.removed))),
+                        .child(div().text_color(theme.green).child(format!("+{}", s.added)))
+                        .child(div().text_color(theme.red).child(format!("−{}", s.removed))),
                 )
             })
             .when_some(self.model.as_ref(), |el, m| {
                 el.child(
                     div()
                         .text_xs()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_color(cx.theme().muted_foreground)
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
                         .child(format!(
                             "load {:.0} ms · diff {:.0} ms",
                             m.load_time.as_secs_f64() * 1e3,
@@ -853,64 +1526,135 @@ impl FileDiffView {
                 )
             })
             .child(div().flex_1())
-            .when(self.specs.len() == 2, |el| {
-                el.child(
-                    Button::new("layout")
-                        .label(if self.unified { "Inline" } else { "Side by side" })
-                        .icon(if self.unified { gpui_component::IconName::Menu } else { gpui_component::IconName::PanelLeft })
-                        .ghost()
-                        .small()
-                        .tooltip("Side by side or inline view (Ctrl+Shift+I)")
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_unified(cx))),
-                )
-            })
+            // View.
             .child(
-                Button::new("fold")
-                    .label(if self.fold { "Show all" } else { "Changes only" })
-                    .ghost()
-                    .small()
-                    .toggled(self.fold)
-                    .tooltip("Fold unchanged regions (Ctrl+Shift+Z)")
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_fold(cx))),
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .when(self.specs.len() == 2, |el| {
+                        el.child(
+                            ButtonGroup::new("layout")
+                                .outline()
+                                .xsmall()
+                                .child(Button::new("sbs").icon(Icon::new(K::Columns2)).tooltip("Side by side (Ctrl+Shift+I)").selected(!self.unified))
+                                .child(Button::new("inline").icon(Icon::new(K::Rows2)).tooltip("Inline (Ctrl+Shift+I)").selected(self.unified))
+                                .on_click(cx.listener(|this, ixs: &Vec<usize>, _, cx| {
+                                    if (ixs.first() == Some(&1)) != this.unified {
+                                        this.toggle_unified(cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("fold")
+                            .icon(Icon::new(K::FoldVertical))
+                            .label("Changes only")
+                            .outline()
+                            .xsmall()
+                            .selected(self.fold)
+                            .tooltip("Fold unchanged regions (Ctrl+Shift+Z)")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_fold(cx))),
+                    )
+                    .child(
+                        Button::new("wrap")
+                            .icon(Icon::new(K::TextWrap))
+                            .label("Wrap")
+                            .outline()
+                            .xsmall()
+                            .selected(self.wrap_on)
+                            .tooltip("Wrap long lines (Alt+Z)")
+                            .on_click(|_, _, cx| state::update_settings(cx, |s| s.wrap_lines = !s.wrap_lines)),
+                    ),
+            )
+            // What counts as a difference.
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_1()
+                    .ml_2()
+                    .child(group_label("Ignore"))
+                    .child(
+                        Button::new("ws")
+                            .icon(Icon::new(K::Space))
+                            .label(ws_label)
+                            .dropdown_caret(true)
+                            .outline()
+                            .xsmall()
+                            .tooltip("Whitespace (Ctrl+Shift+W cycles)")
+                            .dropdown_menu(move |menu, _, _| {
+                                let item = |menu: PopupMenu, label: &'static str, mode: WhitespaceMode| {
+                                    let this = this.clone();
+                                    menu.item(PopupMenuItem::new(label).checked(ws == mode).on_click(move |_, _, cx| {
+                                        let _ = this.update(cx, |v, cx| v.set_whitespace(mode, cx));
+                                    }))
+                                };
+                                let menu = item(menu, "Compare whitespace exactly", WhitespaceMode::Exact);
+                                let menu = item(menu, "Ignore trailing whitespace", WhitespaceMode::Trailing);
+                                let menu = item(menu, "Ignore changes in amount", WhitespaceMode::Change);
+                                item(menu, "Ignore all whitespace", WhitespaceMode::All)
+                            }),
+                    )
+                    .child(
+                        ButtonGroup::new("ignore")
+                            .outline()
+                            .xsmall()
+                            .multiple(true)
+                            .child(Button::new("eol").icon(Icon::new(K::Pilcrow)).label("EOL").tooltip("Ignore line endings").selected(self.opts.ignore_eol))
+                            .child(Button::new("case").icon(Icon::new(K::CaseSensitive)).label("Case").tooltip("Ignore case").selected(self.opts.ignore_case))
+                            .child(
+                                Button::new("blank")
+                                    .icon(Icon::new(K::BetweenHorizontalStart))
+                                    .label("Blank lines")
+                                    .tooltip("Ignore blank lines")
+                                    .selected(self.opts.ignore_blank_lines),
+                            )
+                            .on_click(cx.listener(|this, ixs: &Vec<usize>, _, cx| {
+                                let (e, c, b) = (ixs.contains(&0), ixs.contains(&1), ixs.contains(&2));
+                                this.toggle_option(
+                                    |o| {
+                                        o.ignore_eol = e;
+                                        o.ignore_case = c;
+                                        o.ignore_blank_lines = b;
+                                    },
+                                    cx,
+                                );
+                            })),
+                    ),
             )
             .child(
-                Button::new("ws")
-                    .label(ws_label)
-                    .ghost()
-                    .small()
-                    .tooltip("Cycle whitespace handling (Ctrl+Shift+W)")
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_whitespace(cx))),
+                Button::new("find")
+                    .icon(Icon::new(K::Search))
+                    .outline()
+                    .xsmall()
+                    .ml_2()
+                    .tooltip("Find (Ctrl+F)")
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(FindText), cx)),
             )
-            .child(
-                Button::new("eol")
-                    .label("Ignore EOL")
-                    .ghost()
-                    .small()
-                    .toggled(self.opts.ignore_eol)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_option(|o| o.ignore_eol = !o.ignore_eol, cx)
-                    })),
-            )
-            .child(
-                Button::new("case")
-                    .label("Ignore case")
-                    .ghost()
-                    .small()
-                    .toggled(self.opts.ignore_case)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_option(|o| o.ignore_case = !o.ignore_case, cx)
-                    })),
-            )
-            .child(
-                Button::new("blank")
-                    .label("Ignore blank lines")
-                    .ghost()
-                    .small()
-                    .toggled(self.opts.ignore_blank_lines)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_option(|o| o.ignore_blank_lines = !o.ignore_blank_lines, cx)
-                    })),
-            )
+    }
+
+    fn render_find_bar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let bar = self.find_bar.as_ref()?;
+        let theme = cx.theme();
+        let count = self.search.as_ref().map(|s| s.matches.len());
+        Some(
+            h_flex()
+                .key_context("FindBar")
+                .gap_2()
+                .px_2()
+                .py_1()
+                .border_t_1()
+                .border_color(theme.border)
+                .bg(theme.title_bar)
+                .child(div().font_family(theme.mono_font_family.clone()).child(if bar.backward { "?" } else { "/" }))
+                .child(div().flex_1().child(Input::new(&bar.input).small()))
+                .child(div().text_xs().text_color(theme.muted_foreground).child(match count {
+                    None => "Enter: go · Esc: back".to_string(),
+                    Some(0) => "no matches".to_string(),
+                    Some(n) if n >= search::MAX_MATCHES => "100 000+ matches".to_string(),
+                    Some(n) => format!("{n} matches"),
+                }))
+                .into_any_element(),
+        )
     }
 
     fn render_headers(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -973,11 +1717,33 @@ impl Render for FileDiffView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = DiffColors::get(cx);
         let settings = state::settings(cx).clone();
+        self.vim = settings.vim_mode;
+        self.tab_width = settings.tab_width as usize;
+        self.wrap_on = settings.wrap_lines;
+        self.update_wrap();
+        if self.wrap().is_some() {
+            self.scroll_x = 0.0;
+        }
         let marks = self.bookmarked_lines(cx);
+        let cursor = self.selection.map(|s| (s.head, s.pane, s.col));
+        let cursor_match = match self.selection {
+            Some(sel) => self.line_at(sel.head, sel.pane).map(|(p, l)| {
+                let byte = self.line_text(p, l).map_or(0, |t| t.char_indices().nth(sel.col as usize).map_or(t.len(), |(b, _)| b));
+                (p, l, byte)
+            }),
+            _ => None,
+        };
+        let wrap_snapshot = self.wrap().map(|_| self.wrap.clone().unwrap());
         let theme = cx.theme();
         let font_family = theme.mono_font_family.clone();
         let font_size = theme.mono_font_size;
         let snapshot = PaintState {
+            wrap: wrap_snapshot,
+            wrap_wanted: self.wrap_on,
+            cursor,
+            cursor_match,
+            matches: self.search.as_ref().map(|s| s.matches.clone()),
+            focused: self.focus.is_focused(window),
             unified: self.is_unified(),
             partners: self.partners.clone(),
             marks,
@@ -1037,11 +1803,11 @@ impl Render for FileDiffView {
                 )
                 .into_any_element()
         };
-        let _ = window;
 
+        let find_bar = self.render_find_bar(cx);
         v_flex()
             .id("file-diff")
-            .key_context("FileDiff")
+            .key_context(if self.vim { "FileDiff vim" } else { "FileDiff" })
             .track_focus(&self.focus)
             .size_full()
             .on_action(cx.listener(|this, _: &NextChange, _, cx| {
@@ -1085,14 +1851,84 @@ impl Render for FileDiffView {
                 this.toggle_option(|o| o.ignore_blank_lines = !o.ignore_blank_lines, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleInline, _, cx| this.toggle_unified(cx)))
+            // Vim mode.
+            .on_action(cx.listener(|this, _: &CursorDown, _, cx| this.move_cursor(1, cx)))
+            .on_action(cx.listener(|this, _: &CursorUp, _, cx| this.move_cursor(-1, cx)))
+            .on_action(cx.listener(|this, _: &HalfPageDown, _, cx| {
+                let v = (this.metrics.get().visible_rows() / 2.0).floor();
+                this.scroll_cursor(v, cx)
+            }))
+            .on_action(cx.listener(|this, _: &HalfPageUp, _, cx| {
+                let v = (this.metrics.get().visible_rows() / 2.0).floor();
+                this.scroll_cursor(-v, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CursorPageDown, _, cx| {
+                let v = (this.metrics.get().visible_rows() - 2.0).max(1.0).floor();
+                this.scroll_cursor(v, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CursorPageUp, _, cx| {
+                let v = (this.metrics.get().visible_rows() - 2.0).max(1.0).floor();
+                this.scroll_cursor(-v, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CursorTop, _, cx| this.set_cursor(0, None, cx)))
+            .on_action(cx.listener(|this, _: &CursorBottom, _, cx| this.set_cursor(i64::MAX / 2, None, cx)))
+            .on_action(cx.listener(|this, _: &CenterCursor, _, cx| this.center_cursor(cx)))
+            .on_action(cx.listener(|this, _: &ToggleVisual, _, cx| this.toggle_visual(cx)))
+            .on_action(cx.listener(|this, _: &ExtendDown, _, cx| this.extend_selection(|t, cx| t.move_cursor(1, cx), cx)))
+            .on_action(cx.listener(|this, _: &ExtendUp, _, cx| this.extend_selection(|t, cx| t.move_cursor(-1, cx), cx)))
+            .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| {
+                let v = (this.metrics.get().visible_rows() - 2.0).max(1.0).floor();
+                this.extend_selection(|t, cx| t.scroll_cursor(v, cx), cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExtendPageUp, _, cx| {
+                let v = (this.metrics.get().visible_rows() - 2.0).max(1.0).floor();
+                this.extend_selection(|t, cx| t.scroll_cursor(-v, cx), cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExitVisual, _, cx| this.exit_visual(cx)))
+            .on_action(cx.listener(|this, _: &Yank, _, cx| {
+                this.copy_selection(cx);
+                this.exit_visual(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CursorLeft, _, cx| this.move_col(|_, i| Some(i.saturating_sub(1)), false, cx)))
+            .on_action(cx.listener(|this, _: &CursorRight, _, cx| {
+                this.move_col(|c, i| Some((i + 1).min(c.len().saturating_sub(1))), true, cx)
+            }))
+            .on_action(cx.listener(|this, _: &LineStart, _, cx| this.move_col(|_, _| Some(0), false, cx)))
+            .on_action(cx.listener(|this, _: &LineFirstChar, _, cx| {
+                this.move_col(|c, _| Some(c.iter().position(|ch| !ch.is_whitespace()).unwrap_or(0)), false, cx)
+            }))
+            .on_action(cx.listener(|this, _: &LineEnd, _, cx| this.move_col(|c, _| Some(c.len().saturating_sub(1)), true, cx)))
+            .on_action(cx.listener(|this, _: &WordNext, _, cx| this.move_col(word_start_after, true, cx)))
+            .on_action(cx.listener(|this, _: &WordPrev, _, cx| this.move_col(word_start_before, false, cx)))
+            .on_action(cx.listener(|this, _: &WordEnd, _, cx| this.move_col(word_end_after, true, cx)))
+            .on_action(cx.listener(|this, _: &PaneLeft, _, cx| this.switch_pane(|p, _| p.saturating_sub(1), cx)))
+            .on_action(cx.listener(|this, _: &PaneRight, _, cx| this.switch_pane(|p, _| p + 1, cx)))
+            .on_action(cx.listener(|this, _: &PaneNext, _, cx| this.switch_pane(|p, n| (p + 1) % n, cx)))
+            .on_action(cx.listener(|this, _: &SearchWordForward, _, cx| this.search_word(false, cx)))
+            .on_action(cx.listener(|this, _: &SearchWordBackward, _, cx| this.search_word(true, cx)))
+            .on_action(cx.listener(|this, _: &FindForward, window, cx| this.open_find_bar(false, window, cx)))
+            .on_action(cx.listener(|this, _: &FindBackward, window, cx| this.open_find_bar(true, window, cx)))
+            .on_action(cx.listener(|this, _: &FindNext, window, cx| this.find_next(false, window, cx)))
+            .on_action(cx.listener(|this, _: &FindPrev, window, cx| this.find_next(true, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseFindBar, window, cx| this.close_find_bar(false, window, cx)))
             .child(self.render_toolbar(cx))
             .child(self.render_headers(cx))
             .child(body)
+            .children(find_bar)
     }
 }
 
 /// Everything the painter needs, captured at render time.
 struct PaintState {
+    wrap: Option<Arc<Wrap>>,
+    /// Wrapping is on (repaint once the text width is known).
+    wrap_wanted: bool,
+    /// Vim cursor: row, pane, char column.
+    cursor: Option<(u32, usize, u32)>,
+    /// The match under the cursor (pane, line, byte), drawn stronger.
+    cursor_match: Option<(usize, u32, usize)>,
+    matches: Option<Arc<Vec<Match>>>,
+    focused: bool,
     unified: bool,
     partners: Arc<Vec<Option<u32>>>,
     /// Bookmarked lines per pane.
@@ -1117,6 +1953,18 @@ struct PaintState {
     highlight_theme: Arc<HighlightTheme>,
 }
 
+/// Where text goes in a pane: row height, character width, visible width and the column
+/// window (`wrap_cols`: wrapping, the window moves per visual line).
+struct TextGeom {
+    row_h: f32,
+    char_w: f32,
+    text_w: f32,
+    col_start: usize,
+    cols: usize,
+    x_shift: f32,
+    wrap_cols: Option<usize>,
+}
+
 /// A line prepared for display: tabs expanded, cut to the visible column window.
 struct DisplayLine {
     text: String,
@@ -1139,7 +1987,6 @@ fn display_line(
 ) -> DisplayLine {
     let col_end = col_start + cols;
     let mut text = String::with_capacity(cols.min(line.len()) + 8);
-    let mut highlights: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
     let mut runs: Vec<(usize, Hsla)> = Vec::new();
     let mut col = 0usize;
     let mut ci = 0usize;
@@ -1178,45 +2025,69 @@ fn display_line(
         }
         col += w;
     }
-    if !ranges.is_empty() {
-        // Map byte ranges to columns with a second, cheap pass over the line prefix.
-        let mut col = 0usize;
-        let mut ri = 0usize;
-        let mut open: Option<usize> = None;
-        let clamp = |c: usize| c.clamp(col_start, col_end) - col_start;
-        let close = |s: usize, e: usize, highlights: &mut Vec<Range<usize>>| {
-            let (s, e) = (clamp(s), clamp(e));
-            if s < e {
-                highlights.push(s..e);
-            }
-        };
-        for (bi, ch) in line.char_indices().chain(std::iter::once((line.len(), '\0'))) {
-            while ri < ranges.len() {
-                if open.is_none() && ranges[ri].start <= bi {
-                    open = Some(col);
-                }
-                if let Some(s) = open
-                    && ranges[ri].end <= bi {
-                        close(s, col, &mut highlights);
-                        open = None;
-                        ri += 1;
-                        continue;
-                    }
-                break;
-            }
-            if ri >= ranges.len() || col >= col_end {
-                if let Some(s) = open.take() {
-                    close(s, col, &mut highlights);
-                }
-                break;
-            }
-            col += if ch == '\t' { tab_width - col % tab_width } else { 1 };
-        }
-    }
+    let highlights = col_ranges(line, ranges, col_start, cols, tab_width);
     DisplayLine { text, highlights, runs }
 }
 
+/// Map sorted byte ranges of `line` to display columns relative to `col_start`, clipped to
+/// `[col_start, col_start + cols)`.
+fn col_ranges(line: &str, ranges: &[Range<usize>], col_start: usize, cols: usize, tab_width: usize) -> Vec<Range<usize>> {
+    let mut highlights = Vec::with_capacity(ranges.len());
+    if ranges.is_empty() {
+        return highlights;
+    }
+    let col_end = col_start + cols;
+    let mut col = 0usize;
+    let mut ri = 0usize;
+    let mut open: Option<usize> = None;
+    let clamp = |c: usize| c.clamp(col_start, col_end) - col_start;
+    let close = |s: usize, e: usize, highlights: &mut Vec<Range<usize>>| {
+        let (s, e) = (clamp(s), clamp(e));
+        if s < e {
+            highlights.push(s..e);
+        }
+    };
+    for (bi, ch) in line.char_indices().chain(std::iter::once((line.len(), '\0'))) {
+        while ri < ranges.len() {
+            if open.is_none() && ranges[ri].start <= bi {
+                open = Some(col);
+            }
+            if let Some(s) = open
+                && ranges[ri].end <= bi {
+                    close(s, col, &mut highlights);
+                    open = None;
+                    ri += 1;
+                    continue;
+                }
+            break;
+        }
+        if ri >= ranges.len() || col >= col_end {
+            if let Some(s) = open.take() {
+                close(s, col, &mut highlights);
+            }
+            break;
+        }
+        col += if ch == '\t' { tab_width - col % tab_width } else { 1 };
+    }
+    highlights
+}
+
 impl PaintState {
+    /// Visual line row `r` starts at.
+    fn vtop(&self, r: usize) -> f32 {
+        match &self.wrap {
+            Some(w) => w.offsets[r.min(w.offsets.len() - 1)] as f32,
+            None => r as f32,
+        }
+    }
+
+    fn vtotal(&self) -> f32 {
+        match &self.wrap {
+            Some(w) => *w.offsets.last().unwrap_or(&0) as f32,
+            None => self.align.rows.len() as f32,
+        }
+    }
+
     fn paint(self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let Some(model) = self.model.clone() else { return };
         let c = self.colors;
@@ -1236,19 +2107,29 @@ impl PaintState {
         // Line numbers sit right-aligned with room on both sides, like an IDE gutter.
         let num_w = (digits as f32 + 2.0) * char_w;
         let gutter_w = if unified { 2.0 * num_w + 2.0 * char_w } else { num_w + char_w };
-        let metrics = Metrics { bounds, row_h, pane_w, panes };
+        let metrics = Metrics { bounds, row_h, pane_w, panes, char_w, gutter_w };
+        // The wrap width follows the pane width: lay out again when it changed.
+        if self.wrap_wanted && self.wrap.as_ref().is_none_or(|w| w.cols != metrics.text_cols()) && metrics.text_cols() > 0 {
+            window.request_animation_frame();
+        }
         self.metrics.set(metrics);
 
         let rows = &self.align.rows;
         let top = f32::from(bounds.origin.y);
-        let first = self.scroll_y.floor().max(0.0) as usize;
-        let frac = self.scroll_y - first as f32;
-        let visible = (f32::from(bounds.size.height) / row_h).ceil() as usize + 1;
-        let last = (first + visible).min(rows.len());
+        let bottom = top + f32::from(bounds.size.height);
         let text_w = (pane_w - gutter_w).max(0.0);
-        let col_start = (self.scroll_x / char_w).floor() as usize;
-        let cols = (text_w / char_w).ceil() as usize + 2;
-        let x_shift = -(self.scroll_x - col_start as f32 * char_w);
+        let wrap_cols = self.wrap.as_ref().map(|w| w.cols);
+        let (col_start, cols, x_shift) = match wrap_cols {
+            Some(wc) => (0, wc, 0.0),
+            None => {
+                let col_start = (self.scroll_x / char_w).floor() as usize;
+                (col_start, (text_w / char_w).ceil() as usize + 2, -(self.scroll_x - col_start as f32 * char_w))
+            }
+        };
+        let first = match &self.wrap {
+            Some(w) => w.offsets.partition_point(|&o| o as f32 <= self.scroll_y).saturating_sub(1),
+            None => self.scroll_y.floor().max(0.0) as usize,
+        };
 
         let run = |len: usize, color: Hsla| TextRun {
             len,
@@ -1265,19 +2146,30 @@ impl PaintState {
             let _ = shaped.paint(point(px(x), px(y)), px(row_h), TextAlign::Left, None, window, cx);
         };
         let marked = |pane: usize, line: u32| self.marks.get(pane).is_some_and(|m| m.contains(&line));
+        let text = TextGeom { row_h, char_w, text_w, col_start, cols, x_shift, wrap_cols };
 
-        for (vi, ri) in (first..last).enumerate() {
+        let mut ri = first;
+        while ri < rows.len() {
             let row = rows[ri];
-            let y = top + (vi as f32 - frac) * row_h;
-            let row_bounds = |x: f32, w: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(row_h)));
+            let y = top + (self.vtop(ri) - self.scroll_y) * row_h;
+            if y >= bottom {
+                break;
+            }
+            let h = (self.vtop(ri + 1) - self.vtop(ri)) * row_h;
+            let row_bounds = |x: f32, w: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+            let cursor_here = self.cursor.filter(|c| c.0 as usize == ri);
 
             if let RowKind::Fold(n) = row.kind {
                 let b = row_bounds(f32::from(bounds.origin.x), width - OVERVIEW_W);
                 window.paint_quad(fill(b, c.fold_bg));
+                if cursor_here.is_some() {
+                    window.paint_quad(fill(b, c.selection));
+                }
                 let label = format!("⋯  {n} unchanged lines  ⋯");
                 let shaped = text_system.shape_line(label.clone().into(), self.font_size, &[run(label.len(), c.muted_fg)], None);
                 let lx = f32::from(bounds.origin.x) + (width - OVERVIEW_W) / 2.0 - f32::from(shaped.width) / 2.0;
                 let _ = shaped.paint(point(px(lx), px(y)), px(row_h), TextAlign::Left, None, window, cx);
+                ri += 1;
                 continue;
             }
 
@@ -1285,7 +2177,10 @@ impl PaintState {
                 // One column: old and new line numbers, a +/− sign, then the text of the side
                 // the row shows (removed lines from the left file, everything else from the right).
                 let side = if row.kind == RowKind::Delete || row.lines[1].is_none() { 0 } else { 1 };
-                let Some(line) = row.lines[side] else { continue };
+                let Some(line) = row.lines[side] else {
+                    ri += 1;
+                    continue;
+                };
                 let x0 = metrics.pane_x(0);
                 if let Some(bg) = c.cell_bg(row.kind, true, side, 2) {
                     window.paint_quad(fill(row_bounds(x0, pane_w), bg));
@@ -1324,7 +2219,9 @@ impl PaintState {
                     }
                     _ => Vec::new(),
                 };
-                self.paint_text(&model, side, line, &ranges, x0 + gutter_w, y, text_w, row_h, char_w, col_start, cols, x_shift, c.strong_for(row.kind, side, 2), window, cx);
+                let cursor_col = cursor_here.map(|c| c.2);
+                self.paint_text(&model, side, line, &ranges, x0 + gutter_w, y, &text, cursor_col, c.strong_for(row.kind, side, 2), window, cx);
+                ri += 1;
                 continue;
             }
 
@@ -1341,14 +2238,20 @@ impl PaintState {
                     && sel.pane == pane && sel.rows().contains(&(ri as u32)) {
                         window.paint_quad(fill(row_bounds(px0, pane_w), c.selection));
                     }
-                let Some(line) = line else { continue };
+                let cursor_col = cursor_here.filter(|c| c.1 == pane).map(|c| c.2);
+                let Some(line) = line else {
+                    if cursor_col.is_some() {
+                        self.paint_cursor(px0 + gutter_w, y, &text, 0, window);
+                    }
+                    continue;
+                };
                 let is_marked = marked(pane, line);
                 if is_marked {
                     window.paint_quad(fill(row_bounds(px0, 3.0), c.accent));
                 }
                 paint_num(window, cx, line, px0 + num_w - char_w, y, if is_marked { c.accent } else { c.muted_fg });
                 let ranges: &[Range<usize>] = inline.as_ref().map(|r| r[pane].as_slice()).unwrap_or(&[]);
-                self.paint_text(&model, pane, line, ranges, px0 + gutter_w, y, text_w, row_h, char_w, col_start, cols, x_shift, c.strong_for(row.kind, pane, panes), window, cx);
+                self.paint_text(&model, pane, line, ranges, px0 + gutter_w, y, &text, cursor_col, c.strong_for(row.kind, pane, panes), window, cx);
             }
 
             // Link strips between panes.
@@ -1366,12 +2269,13 @@ impl PaintState {
                     }
                 }
             }
+            ri += 1;
         }
 
         // Current change outline.
         if let Some(span) = self.current {
-            let y0 = top + (span.start as f32 - self.scroll_y) * row_h;
-            let y1 = top + (span.end as f32 - self.scroll_y) * row_h;
+            let y0 = top + (self.vtop(span.start as usize) - self.scroll_y) * row_h;
+            let y1 = top + (self.vtop(span.end as usize) - self.scroll_y) * row_h;
             let w = width - OVERVIEW_W;
             let x0 = f32::from(bounds.origin.x);
             window.paint_quad(fill(Bounds::new(point(px(x0), px(y0 - 1.0)), size(px(w), px(1.5))), c.accent));
@@ -1392,8 +2296,24 @@ impl PaintState {
         self.paint_overview(bounds, row_h, window);
     }
 
-    /// Paint one line of `pane` with syntax colors and intra-line highlights, clipped to the
-    /// text column.
+    /// The vim cursor: a block at display column `dcol` of a row starting at `y`.
+    fn paint_cursor(&self, tx: f32, y: f32, g: &TextGeom, dcol: usize, window: &mut Window) {
+        let (seg, col) = match g.wrap_cols {
+            Some(wc) => (dcol / wc, dcol % wc),
+            None if dcol < g.col_start => return,
+            None => (0, dcol - g.col_start),
+        };
+        let x = tx + g.x_shift + col as f32 * g.char_w;
+        if x > tx + g.text_w {
+            return;
+        }
+        let y = y + seg as f32 * g.row_h;
+        let color = if self.focused { self.colors.accent.opacity(0.55) } else { self.colors.accent.opacity(0.25) };
+        window.paint_quad(fill(Bounds::new(point(px(x), px(y)), size(px(g.char_w.max(2.0)), px(g.row_h))), color));
+    }
+
+    /// Paint one line of `pane` with syntax colors, intra-line and search highlights and the
+    /// cursor, clipped to the text column; wrapped over several visual lines when wrapping.
     #[allow(clippy::too_many_arguments)]
     fn paint_text(
         &self,
@@ -1403,47 +2323,71 @@ impl PaintState {
         ranges: &[Range<usize>],
         tx: f32,
         y: f32,
-        text_w: f32,
-        row_h: f32,
-        char_w: f32,
-        col_start: usize,
-        cols: usize,
-        x_shift: f32,
+        g: &TextGeom,
+        cursor_col: Option<u32>,
         strong: Hsla,
         window: &mut Window,
         cx: &mut App,
     ) {
         let file = &model.files[pane];
+        let text = file.line(line);
         let colors = match (self.syntax, self.highlighters.get(pane)) {
             (true, Some(Some(h))) => syntax::line_colors(h, file.line_range(line), &self.highlight_theme),
             _ => Vec::new(),
         };
-        let dl = display_line(file.line(line), col_start, cols, ranges, &colors, self.colors.fg, self.tab_width);
-        let clip = Bounds::new(point(px(tx), px(y)), size(px(text_w), px(row_h)));
+        let found: &[Match] = self.matches.as_deref().map(|m| search::on_line(m, pane, line)).unwrap_or(&[]);
+        let segments = match g.wrap_cols {
+            Some(wc) => (line_width(text, self.tab_width) as usize).div_ceil(wc).max(1),
+            None => 1,
+        };
         let text_system = window.text_system().clone();
-        window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
-            for h in &dl.highlights {
-                let hx = tx + x_shift + h.start as f32 * char_w;
-                let hw = (h.end - h.start) as f32 * char_w;
-                window.paint_quad(fill(Bounds::new(point(px(hx), px(y)), size(px(hw), px(row_h))), strong));
-            }
-            if !dl.text.is_empty() {
-                let runs: Vec<TextRun> = dl
-                    .runs
-                    .iter()
-                    .map(|&(len, color)| TextRun {
-                        len,
-                        font: self.font.clone(),
-                        color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    })
-                    .collect();
-                let shaped = text_system.shape_line(dl.text.into(), self.font_size, &runs, None);
-                let _ = shaped.paint(point(px(tx + x_shift), px(y)), px(row_h), TextAlign::Left, None, window, cx);
-            }
-        });
+        let found_color = self.colors.conflict_strong.opacity(0.45);
+        let current_color = self.colors.accent.opacity(0.45);
+        for seg in 0..segments {
+            let (col_start, cols) = match g.wrap_cols {
+                Some(wc) => (seg * wc, wc),
+                None => (g.col_start, g.cols),
+            };
+            let sy = y + seg as f32 * g.row_h;
+            let dl = display_line(text, col_start, cols, ranges, &colors, self.colors.fg, self.tab_width);
+            let clip = Bounds::new(point(px(tx), px(sy)), size(px(g.text_w), px(g.row_h)));
+            window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+                let quad = |window: &mut Window, r: &Range<usize>, color: Hsla| {
+                    let hx = tx + g.x_shift + r.start as f32 * g.char_w;
+                    let hw = (r.end - r.start) as f32 * g.char_w;
+                    window.paint_quad(fill(Bounds::new(point(px(hx), px(sy)), size(px(hw), px(g.row_h))), color));
+                };
+                for h in &dl.highlights {
+                    quad(window, h, strong);
+                }
+                for m in found {
+                    let current = self.cursor_match == Some((pane, line, m.range.start));
+                    for r in col_ranges(text, std::slice::from_ref(&m.range), col_start, cols, self.tab_width) {
+                        quad(window, &r, if current { current_color } else { found_color });
+                    }
+                }
+                if !dl.text.is_empty() {
+                    let runs: Vec<TextRun> = dl
+                        .runs
+                        .iter()
+                        .map(|&(len, color)| TextRun {
+                            len,
+                            font: self.font.clone(),
+                            color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        })
+                        .collect();
+                    let shaped = text_system.shape_line(dl.text.into(), self.font_size, &runs, None);
+                    let _ = shaped.paint(point(px(tx + g.x_shift), px(sy)), px(g.row_h), TextAlign::Left, None, window, cx);
+                }
+            });
+        }
+        if let Some(col) = cursor_col {
+            let col = (col as usize).min(text.chars().count().saturating_sub(1));
+            self.paint_cursor(tx, y, g, char_to_col(text, col, self.tab_width), window);
+        }
     }
 
     fn inline_ranges(&self, model: &DiffModel, row: fastdiff_core::AlignedRow) -> Option<[Vec<Range<usize>>; 3]> {
@@ -1490,7 +2434,7 @@ impl PaintState {
 
     fn paint_overview(&self, bounds: Bounds<Pixels>, row_h: f32, window: &mut Window) {
         let c = self.colors;
-        let total = self.align.rows.len().max(1) as f32;
+        let total = self.vtotal().max(1.0);
         let x = f32::from(bounds.origin.x) + f32::from(bounds.size.width) - OVERVIEW_W;
         let top = f32::from(bounds.origin.y);
         let h = f32::from(bounds.size.height);
@@ -1500,8 +2444,9 @@ impl PaintState {
         ));
         let scale = h / total;
         for span in self.spans.iter() {
-            let y0 = top + span.start as f32 * scale;
-            let hh = ((span.end - span.start) as f32 * scale).max(2.0);
+            let (vs, ve) = (self.vtop(span.start as usize), self.vtop(span.end as usize));
+            let y0 = top + vs * scale;
+            let hh = ((ve - vs) * scale).max(2.0);
             window.paint_quad(fill(
                 Bounds::new(point(px(x + 2.0), px(y0)), size(px(OVERVIEW_W - 4.0), px(hh))),
                 c.marker(span.kind),
@@ -1511,5 +2456,116 @@ impl PaintState {
         let vy = top + self.scroll_y * scale;
         let vh = (vis * scale).max(6.0).min(h);
         window.paint_quad(fill(Bounds::new(point(px(x), px(vy)), size(px(OVERVIEW_W), px(vh))), c.viewport));
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    const LEFT: &str = "alpha beta\nfoo bar\nbaz foo\n";
+    const RIGHT: &str = "alpha beta\nfoo BAR\nbaz foo\nqux foo\n";
+
+    fn setup(cx: &mut TestAppContext) -> (Entity<FileDiffView>, &mut gpui::VisualTestContext) {
+        setup_with(cx, true)
+    }
+
+    fn setup_with(cx: &mut TestAppContext, vim: bool) -> (Entity<FileDiffView>, &mut gpui::VisualTestContext) {
+        let dir = std::env::temp_dir().join(format!("fastdiff-ui-test-{}-{vim}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("left.txt"), dir.join("right.txt"));
+        std::fs::write(&a, LEFT).unwrap();
+        std::fs::write(&b, RIGHT).unwrap();
+        crate::ui::test_app(cx, move |s| {
+            s.vim_mode = vim;
+            s.fold_unchanged = false;
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            FileDiffView::new(vec![FileSpec::Path(a), FileSpec::Path(b)], Vec::new(), DiffOptions::default(), cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn cursor(view: &Entity<FileDiffView>, cx: &mut gpui::VisualTestContext) -> (usize, u32, u32) {
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let s = view.read(cx).selection.expect("cursor");
+            (s.pane, s.head, s.col)
+        })
+    }
+
+    #[gpui::test]
+    fn vim_motions_and_search(cx: &mut TestAppContext) {
+        let (view, cx) = setup(cx);
+        assert!(cx.update(|_, cx| view.read(cx).vim));
+        assert_eq!(cursor(&view, cx), (1, 1, 0), "loading jumps to the first change");
+        cx.simulate_keystrokes("j w");
+        assert_eq!(cursor(&view, cx), (1, 2, 4), "row 2, on 'foo'");
+        cx.simulate_keystrokes("*");
+        assert_eq!(cursor(&view, cx), (1, 3, 4), "* finds the next 'foo' in the same pane");
+        cx.simulate_keystrokes("n");
+        assert_eq!(cursor(&view, cx), (1, 1, 0), "n wraps around");
+        cx.simulate_keystrokes("shift-n");
+        assert_eq!(cursor(&view, cx), (1, 3, 4), "N goes back");
+        cx.simulate_keystrokes("#");
+        assert_eq!(cursor(&view, cx), (1, 2, 4), "# searches backwards");
+        cx.simulate_keystrokes("n");
+        assert_eq!(cursor(&view, cx), (1, 1, 0), "n follows the direction of #");
+        cx.simulate_keystrokes("$");
+        assert_eq!(cursor(&view, cx), (1, 1, 6));
+        cx.simulate_keystrokes("0 e");
+        assert_eq!(cursor(&view, cx), (1, 1, 2));
+        cx.simulate_keystrokes("b ctrl-w h");
+        assert_eq!(cursor(&view, cx), (0, 1, 0));
+        cx.simulate_keystrokes("shift-g");
+        assert_eq!(cursor(&view, cx).1, 3);
+        cx.simulate_keystrokes("g g");
+        assert_eq!(cursor(&view, cx).1, 0);
+    }
+
+    #[gpui::test]
+    fn cursor_without_vim(cx: &mut TestAppContext) {
+        let (view, cx) = setup_with(cx, false);
+        assert!(!cx.update(|_, cx| view.read(cx).vim));
+        assert_eq!(cursor(&view, cx), (1, 1, 0), "the cursor starts on the first change");
+        cx.simulate_keystrokes("down ctrl-right");
+        assert_eq!(cursor(&view, cx), (1, 2, 4));
+        cx.simulate_keystrokes("end");
+        assert_eq!(cursor(&view, cx), (1, 2, 6));
+        // Letters are not vim keys here.
+        cx.simulate_keystrokes("j");
+        assert_eq!(cursor(&view, cx), (1, 2, 6));
+        cx.simulate_keystrokes("shift-up shift-up");
+        let sel = cx.update(|_, cx| view.read(cx).selection.unwrap());
+        assert_eq!((sel.anchor, sel.head), (2, 0), "Shift+↑ selects lines");
+        cx.simulate_keystrokes("down");
+        let sel = cx.update(|_, cx| view.read(cx).selection.unwrap());
+        assert_eq!((sel.anchor, sel.head), (1, 1), "a plain move drops the selection");
+    }
+
+    #[gpui::test]
+    fn vim_find_bar(cx: &mut TestAppContext) {
+        let (view, cx) = setup(cx);
+        cx.simulate_keystrokes("j l");
+        cx.simulate_keystrokes("/");
+        assert!(cx.update(|_, cx| view.read(cx).find_bar.is_some()));
+        cx.simulate_input("ba");
+        assert_eq!(cursor(&view, cx), (1, 1, 4), "incremental, smart case: 'BAR' on row 1");
+        cx.simulate_keystrokes("enter");
+        assert!(cx.update(|_, cx| view.read(cx).find_bar.is_none()));
+        cx.simulate_keystrokes("n");
+        assert_eq!(cursor(&view, cx), (1, 2, 0), "smart case: 'ba' matches 'baz'");
+        cx.simulate_keystrokes("?");
+        cx.simulate_input("qux");
+        cx.simulate_keystrokes("escape");
+        assert!(cx.update(|_, cx| view.read(cx).find_bar.is_none()));
+        assert_eq!(cursor(&view, cx), (1, 2, 0), "escape goes back");
     }
 }

@@ -79,6 +79,12 @@ directories.
   Tokyo Night, Gruvbox, Solarized, Everforest, Ayu and more. Light and dark themes are picked
   separately and follow the desktop's mode.
 - Zoom with Ctrl+mouse wheel or Ctrl+= / Ctrl+- / Ctrl+0.
+- Go to file (Ctrl+P) with fuzzy search in folder and git comparisons, find in both files
+  (Ctrl+F, F3) with highlighted matches.
+- Optional line wrapping (Alt+Z).
+- Optional vim keys (Settings › Keyboard): `hjkl`, `w b e`, `0 ^ $`, `gg G`, Ctrl+D/U/F/B,
+  `]c [c` for changes, `/ ?` with `n N`, `* #`, `V` and `y`, `m{a-z}` marks (saved as
+  bookmarks) and `'{a-z}` to jump back, `gt gT`, Ctrl+W h/l.
 - Translucent, blurred window background like Zed, on compositors that support
   `ext-background-effect` or KDE blur (niri, KDE, Hyprland) and on Windows 11.
 
@@ -100,8 +106,15 @@ The bundled themes and their licenses are listed in
 | Alt+↓ / Alt+↑, Ctrl+D / Ctrl+E, F7 / Shift+F7 | next / previous change |
 | Alt+Shift+↓ / Alt+Shift+↑ | next / previous changed file |
 | ↑ ↓ ← → Enter | move, collapse, expand, open in the file tree |
-| Ctrl+F | filter files |
+| ↑ ↓ ← →, Home / End, Ctrl+← / → | move the cursor in a file comparison |
+| Shift+↑ / ↓, Shift+Page Up / Down | select lines (Ctrl+C copies them) |
+| Ctrl+↑ / ↓ | scroll without moving the cursor |
+| Ctrl+P | go to file |
+| Ctrl+F, F3 / Shift+F3 | find in the file comparison, next / previous match |
+| Ctrl+F (file list) | filter files |
+| Alt+Z | wrap long lines |
 | Ctrl+Shift+L | tree / flat list |
+| Ctrl+Shift+] / Ctrl+Shift+[ | expand / collapse all folders |
 | Ctrl+Shift+S | show identical files |
 | Ctrl+Shift+Z | fold unchanged regions |
 | Ctrl+Shift+W | cycle whitespace handling |

@@ -13,6 +13,7 @@ pub fn build(cx: &App) -> Vec<Menu> {
     let s = state::settings(cx);
     let mode = s.theme_mode;
     let blur = s.blur;
+    let (wrap, vim) = (s.wrap_lines, s.vim_mode);
 
     let mut recent_items: Vec<MenuItem> = state::recent(cx)
         .iter()
@@ -35,7 +36,7 @@ pub fn build(cx: &App) -> Vec<Menu> {
                 .iter()
                 .take(MENU_BOOKMARKS)
                 .enumerate()
-                .map(|(i, b)| MenuItem::action(b.name.clone(), OpenBookmark(i))),
+                .map(|(i, b)| MenuItem::action(b.display_name(), OpenBookmark(i))),
         );
     }
 
@@ -57,7 +58,15 @@ pub fn build(cx: &App) -> Vec<Menu> {
         ]),
         Menu::new("Edit").items([
             MenuItem::action("Copy Lines", CopySelection),
+            MenuItem::separator(),
+            MenuItem::action("Find…", FindText),
+            MenuItem::action("Find Next", FindNext),
+            MenuItem::action("Find Previous", FindPrev),
+            MenuItem::separator(),
+            MenuItem::action("Go to File…", GotoFile),
             MenuItem::action("Filter Files", FocusFilter),
+            MenuItem::separator(),
+            MenuItem::action("Vim Mode", ToggleVim).checked(vim),
         ]),
         Menu::new("View").items([
             MenuItem::action("Next Change", NextChange),
@@ -67,12 +76,15 @@ pub fn build(cx: &App) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Side by Side / Inline", ToggleInline),
             MenuItem::action("Fold Unchanged Regions", ToggleFold),
+            MenuItem::action("Wrap Long Lines", ToggleWrap).checked(wrap),
             MenuItem::action("Cycle Whitespace Handling", CycleWhitespace),
             MenuItem::action("Ignore Line Endings", ToggleIgnoreEol),
             MenuItem::action("Ignore Case", ToggleIgnoreCase),
             MenuItem::action("Ignore Blank Lines", ToggleIgnoreBlank),
             MenuItem::separator(),
             MenuItem::action("Tree / Flat List", ToggleFlat),
+            MenuItem::action("Expand All Folders", ExpandAll),
+            MenuItem::action("Collapse All Folders", CollapseAll),
             MenuItem::action("Show Identical Files", ToggleShowSame),
             MenuItem::separator(),
             MenuItem::submenu(Menu::new("Theme").items([

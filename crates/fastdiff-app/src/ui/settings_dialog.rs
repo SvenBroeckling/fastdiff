@@ -174,8 +174,19 @@ fn pages(fonts: &[String], cx: &App) -> Vec<SettingPage> {
                 switch(|s| s.reload_on_focus, |s, v| s.reload_on_focus = v),
             )
             .description("Check the files when the window gets focus and reload those that changed on disk."),
+            SettingItem::new("Wrap long lines", switch(|s| s.wrap_lines, |s, v| s.wrap_lines = v))
+                .description("Instead of scrolling sideways. Alt+Z switches in a view."),
         ]),
     ]);
+
+    let keyboard = SettingPage::new("Keyboard").groups([SettingGroup::new().title("Vim mode").items([
+        SettingItem::new("Vim keys", switch(|s| s.vim_mode, |s, v| s.vim_mode = v)).description(
+            "Cursor: h j k l, w b e, 0 ^ $, gg G, Ctrl+D/U, Ctrl+F/B, zz. Changes: ]c [c, za folds. \
+             V selects lines, y copies. m{a-z} sets a mark (a bookmark), '{a-z} jumps to it. \
+             / and ? find, n N repeat, * # find the word under the cursor. gt gT switch tabs, \
+             Ctrl+W h/l panes. In the file list: j k, h l, gg G, o, /.",
+        ),
+    ])]);
 
     let folders = SettingPage::new("Folder Comparison").groups([
         SettingGroup::new().title("Comparing").items([
@@ -224,7 +235,7 @@ fn pages(fonts: &[String], cx: &App) -> Vec<SettingPage> {
         ]),
     ]);
 
-    vec![appearance, files, folders]
+    vec![appearance, files, folders, keyboard]
 }
 
 pub fn open(window: &mut Window, cx: &mut App) {
