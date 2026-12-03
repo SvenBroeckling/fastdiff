@@ -3,6 +3,7 @@
 mod actions;
 mod bookmarks;
 mod colors;
+mod definitions;
 mod file_view;
 mod goto_file;
 mod menus;
@@ -10,7 +11,7 @@ mod search;
 mod settings_dialog;
 mod start;
 pub mod state;
-mod syntax;
+pub(crate) mod syntax;
 mod tree_view;
 
 use std::path::PathBuf;

@@ -82,6 +82,11 @@ directories.
 - Go to file (Ctrl+P) with fuzzy search in folder and git comparisons, find in both files
   (Ctrl+F, F3) with highlighted matches.
 - Optional line wrapping (Alt+Z).
+- Go to definition without a language server (F12, Ctrl+click, vim `gd`; back with Alt+← or
+  Ctrl+O): tree-sitter finds local variables in scope and the definitions in the file, then in
+  the other files of the same side of a folder or git comparison. Rust, Python, Go,
+  JavaScript, TypeScript, C, C++, C#, Java, Ruby, PHP, Lua, Swift and Elixir. It matches by
+  name, so a method name can have several hits; a list lets you pick one.
 - Optional vim keys (Settings › Keyboard): `hjkl`, `w b e`, `0 ^ $`, `gg G`, Ctrl+D/U/F/B,
   `]c [c` for changes, `/ ?` with `n N`, `* #`, `V` and `y`, `m{a-z}` marks (saved as
   bookmarks) and `'{a-z}` to jump back, `gt gT`, Ctrl+W h/l/w (also between the file list and the comparison).
@@ -107,6 +112,8 @@ The bundled themes and their licenses are listed in
 | Alt+Shift+↓ / Alt+Shift+↑ | next / previous changed file |
 | ↑ ↓ ← → Enter | move, collapse, expand, open in the file tree |
 | Alt+1 | file list ↔ comparison |
+| F12, Ctrl+click | go to definition |
+| Alt+← / Alt+→ | back / forward after go to definition |
 | Middle click (file list) | open the file in a new tab |
 | ↑ ↓ ← →, Home / End, Ctrl+← / → | move the cursor in a file comparison |
 | Shift+↑ / ↓, Shift+Page Up / Down | select lines (Ctrl+C copies them) |

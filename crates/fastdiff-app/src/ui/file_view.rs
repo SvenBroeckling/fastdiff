@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use fastdiff_core::{
@@ -30,6 +31,8 @@ use gpui_component::{
     v_flex,
 };
 use super::search::{self, Match, Pattern, Search};
+use crate::definition::{self, Definition};
+use gpui_component::WindowExt as _;
 
 use super::actions::*;
 use super::colors::DiffColors;
@@ -369,6 +372,11 @@ pub struct FileDiffView {
     extend: bool,
     search: Option<Search>,
     find_bar: Option<FindBar>,
+    /// Go to definition: positions to go back / forward to (file pane, line, char column).
+    jumps_back: Vec<(usize, u32, u32)>,
+    jumps_fwd: Vec<(usize, u32, u32)>,
+    /// The running lookup; set to cancel it when a new one starts.
+    lookup_cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Size and mtime of the local files behind `specs` (None for non-local sides).
@@ -430,6 +438,9 @@ impl FileDiffView {
             extend: false,
             search: None,
             find_bar: None,
+            jumps_back: Vec::new(),
+            jumps_fwd: Vec::new(),
+            lookup_cancel: None,
         };
         this.unified = state::settings(cx).inline_view && this.specs.len() == 2;
         this.reload(cx);
@@ -1123,6 +1134,109 @@ impl FileDiffView {
         window.focus(&self.focus, cx);
     }
 
+    // --- Go to definition -------------------------------------------------------------------
+
+    /// The cursor as a file position: file pane, line and char column.
+    pub fn cursor_location(&self) -> Option<(usize, u32, u32)> {
+        let sel = self.selection?;
+        let (p, l) = self.line_at(sel.head, sel.pane)?;
+        Some((p, l, sel.col))
+    }
+
+    /// Put the cursor on `line` (char column `col`) of file pane `pane`.
+    fn jump_to(&mut self, pane: usize, line: u32, col: u32, cx: &mut Context<Self>) {
+        let Some(text) = self.line_text(pane, line) else { return };
+        let byte = text.char_indices().nth(col as usize).map_or(text.len(), |(b, _)| b);
+        self.goto_match(&Match { pane, line, range: byte..byte }, cx);
+    }
+
+    /// gd, F12, Ctrl+click: look up the name under the cursor, in this file first, then in the
+    /// other files of the same side (folder and git comparisons).
+    fn goto_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some((pane, line, col)), Some(model)) = (self.cursor_location(), self.model.clone()) else { return };
+        let Some(file) = model.files.get(pane).cloned() else { return };
+        let spec = &self.specs[pane];
+        let Some(lang) = syntax::language_for(&spec.label()) else {
+            window.push_notification("Go to definition: no grammar for this file type.", cx);
+            return;
+        };
+        let range = file.line_range(line);
+        let at = range.start + file.line(line).char_indices().nth(col as usize).map_or(file.line(line).len(), |(b, _)| b);
+        let side = match spec {
+            FileSpec::Source { src, path } => Some((src.clone(), path.clone())),
+            _ => None,
+        };
+        if let Some(c) = self.lookup_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.lookup_cancel = Some(cancel.clone());
+        let task = cx.background_spawn(async move {
+            let found = definition::in_file(lang, file.text(), at)?;
+            let word = found.word.clone();
+            if let Some(local) = found.local {
+                return Some((word, vec![local]));
+            }
+            if !found.tags.is_empty() {
+                return Some((word, found.tags));
+            }
+            let (src, path) = side?;
+            let mut defs = definition::in_source(&*src, &word, definition::language_group(lang), Some(&path), &cancel);
+            definition::rank(&mut defs, &path);
+            Some((word, defs))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                None => window.push_notification("No name under the cursor.", cx),
+                Some((word, defs)) => match defs.len() {
+                    0 => window.push_notification(format!("No definition found for `{word}`."), cx),
+                    1 => this.go_definition(&defs[0], pane, window, cx),
+                    _ => super::definitions::open(cx.entity(), word, pane, defs, window, cx),
+                },
+            });
+        })
+        .detach();
+    }
+
+    /// Jump to `def`, found from file pane `pane`: in this file, or (another file) through the
+    /// folder or git comparison around this view.
+    pub fn go_definition(&mut self, def: &Definition, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(line_text) = (match &def.path {
+            None => self.line_text(pane, def.line).map(str::to_string),
+            Some(_) => Some(def.snippet.clone()),
+        }) else {
+            return;
+        };
+        match &def.path {
+            None => {
+                if let Some(here) = self.cursor_location() {
+                    self.jumps_back.push(here);
+                    self.jumps_fwd.clear();
+                }
+                let col = line_text.get(..def.col as usize).map_or(0, |t| t.chars().count()) as u32;
+                self.jump_to(pane, def.line, col, cx);
+            }
+            Some(path) => window.dispatch_action(
+                Box::new(RevealDefinition { path: path.clone(), pane, line: def.line }),
+                cx,
+            ),
+        }
+    }
+
+    /// Ctrl+O / Alt+←: back to where go to definition started (this file); without an entry
+    /// here, the folder or git comparison goes back to the previous file.
+    fn jump_back(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let here = self.cursor_location();
+        let (from, to) = if forward { (&mut self.jumps_fwd, &mut self.jumps_back) } else { (&mut self.jumps_back, &mut self.jumps_fwd) };
+        let Some(target) = from.pop() else {
+            cx.propagate();
+            return;
+        };
+        to.extend(here);
+        self.jump_to(target.0, target.1, target.2, cx);
+    }
+
     // --- Search -------------------------------------------------------------------------------
 
     /// Files, short pane names and the current query, for the find dialog.
@@ -1409,7 +1523,12 @@ impl FileDiffView {
             } else {
                 self.visual = false;
                 self.selection = Some(Selection { pane, anchor: row, head: row, col });
-                self.selecting = true;
+                // Ctrl+click (Cmd+click on macOS): go to the definition of the clicked name.
+                let goto = ev.modifiers.secondary(cx);
+                self.selecting = !goto;
+                if goto {
+                    self.goto_definition(window, cx);
+                }
             }
             cx.notify();
         }
@@ -1917,6 +2036,9 @@ impl Render for FileDiffView {
             .on_action(cx.listener(|this, _: &FindNext, window, cx| this.find_next(false, window, cx)))
             .on_action(cx.listener(|this, _: &FindPrev, window, cx| this.find_next(true, window, cx)))
             .on_action(cx.listener(|this, _: &CloseFindBar, window, cx| this.close_find_bar(false, window, cx)))
+            .on_action(cx.listener(|this, _: &GotoDefinition, window, cx| this.goto_definition(window, cx)))
+            .on_action(cx.listener(|this, _: &JumpBack, _, cx| this.jump_back(false, cx)))
+            .on_action(cx.listener(|this, _: &JumpForward, _, cx| this.jump_back(true, cx)))
             .child(self.render_toolbar(cx))
             .child(self.render_headers(cx))
             .child(body)
@@ -2534,6 +2656,40 @@ mod ui_tests {
         assert_eq!(cursor(&view, cx).1, 3);
         cx.simulate_keystrokes("g g");
         assert_eq!(cursor(&view, cx).1, 0);
+    }
+
+    #[gpui::test]
+    fn goto_definition_in_file(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("fastdiff-gd-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = "fn helper(x: u32) -> u32 {\n    x + 1\n}\n\nfn main() {\n    helper(2);\n}\n";
+        let (a, b) = (dir.join("a.rs"), dir.join("b.rs"));
+        std::fs::write(&a, src).unwrap();
+        std::fs::write(&b, src.replace("helper(2)", "helper(3)")).unwrap();
+        crate::ui::test_app(cx, |s| {
+            s.vim_mode = true;
+            s.fold_unchanged = false;
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            FileDiffView::new(vec![FileSpec::Path(a), FileSpec::Path(b)], Vec::new(), DiffOptions::default(), cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        // The cursor starts on the change: `    helper(3);`, right pane.
+        assert_eq!(cursor(&view, cx), (1, 5, 0));
+        cx.simulate_keystrokes("w g d");
+        assert_eq!(cursor(&view, cx), (1, 0, 3), "gd on a call jumps to the fn");
+        cx.simulate_keystrokes("ctrl-o");
+        assert_eq!(cursor(&view, cx), (1, 5, 4), "Ctrl+O goes back");
+        cx.simulate_keystrokes("ctrl-i");
+        assert_eq!(cursor(&view, cx), (1, 0, 3), "Ctrl+I forward again");
+        // A parameter, with F12.
+        cx.simulate_keystrokes("j w f12");
+        assert_eq!(cursor(&view, cx), (1, 0, 10), "x + 1 goes to the parameter");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]

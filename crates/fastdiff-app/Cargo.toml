@@ -22,6 +22,25 @@ parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
+rayon.workspace = true
+memchr.workspace = true
+# Go to definition: the parsers come from gpui-component's registry, these crates give the
+# tags/locals queries (versions as gpui-component's, so nothing builds twice).
+tree-sitter = "0.26.13"
+tree-sitter-rust = "0.24"
+tree-sitter-python = "0.23"
+tree-sitter-go = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-c-sharp = "0.23"
+tree-sitter-java = "0.23"
+tree-sitter-ruby = "0.23"
+tree-sitter-php = "0.24"
+tree-sitter-lua = "0.4"
+tree-sitter-swift = "0.7"
+tree-sitter-elixir = "0.3"
 dirs = "6"
 gpui = { package = "gpui-pre", version = "=0.3.15" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["wayland", "x11"] }

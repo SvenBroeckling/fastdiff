@@ -93,11 +93,24 @@ actions!(
         PaneRight,
         PaneNext,
         FocusNavigation,
+        GotoDefinition,
+        JumpBack,
+        JumpForward,
         SelectFirst,
         SelectLast,
         FocusList,
     ]
 );
+
+/// Go to definition found another file of the comparison: show `path` (in the side of file
+/// pane `pane`) at `line`.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fastdiff, no_json)]
+pub struct RevealDefinition {
+    pub path: String,
+    pub pane: usize,
+    pub line: u32,
+}
 
 /// Vim `m{a-z}`: put mark `.0` (a bookmark) on the cursor line.
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -197,6 +210,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-p", GotoFile, ws),
         KeyBinding::new("ctrl-shift-f", FindText, ws),
         KeyBinding::new("ctrl-f", FindText, fd),
+        KeyBinding::new("f12", GotoDefinition, fd),
+        KeyBinding::new("alt-left", JumpBack, fd),
+        KeyBinding::new("alt-right", JumpForward, fd),
         KeyBinding::new("f3", FindNext, fd),
         KeyBinding::new("shift-f3", FindPrev, fd),
         KeyBinding::new("escape", FocusList, Some("TreeCompare > Input")),
@@ -248,6 +264,9 @@ fn bind_vim(cx: &mut App) {
         KeyBinding::new("shift-3", SearchWordBackward, fd),
         KeyBinding::new("?", FindBackward, fd),
         KeyBinding::new("shift-/", FindBackward, fd),
+        KeyBinding::new("g d", GotoDefinition, fd),
+        KeyBinding::new("ctrl-o", JumpBack, fd),
+        KeyBinding::new("ctrl-i", JumpForward, fd),
         KeyBinding::new("ctrl-w h", PaneLeft, fd),
         KeyBinding::new("ctrl-w l", PaneRight, fd),
         KeyBinding::new("ctrl-w w", PaneNext, fd),
@@ -295,6 +314,8 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+↑ / ↓", "Scroll without moving the cursor"),
     ("Ctrl+F", "Filter files"),
     ("Alt+1", "Focus the file list / the comparison"),
+    ("F12, Ctrl+click (vim: gd)", "Go to definition"),
+    ("Alt+← / Alt+→ (vim: Ctrl+O / Ctrl+I)", "Back / forward after go to definition"),
     ("Middle click (file list)", "Open the file in a new tab"),
     ("Ctrl+Shift+L", "Tree / flat list"),
     ("Ctrl+Shift+] / Ctrl+Shift+[", "Expand / collapse all folders (vim: zR / zM)"),

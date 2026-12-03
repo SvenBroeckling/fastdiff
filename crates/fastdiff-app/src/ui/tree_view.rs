@@ -58,6 +58,9 @@ pub struct TreeView {
     /// Set by Expand all / Collapse all: overrides the automatic expansion for folders the
     /// user has not toggled since (also for folders the running scan finds later).
     expand_default: Option<bool>,
+    /// Go to definition across files: (path, pane and line) to go back / forward to.
+    jumps_back: Vec<(String, Option<(usize, u32)>)>,
+    jumps_fwd: Vec<(String, Option<(usize, u32)>)>,
     flat: bool,
     show_same: bool,
     filter_input: Entity<InputState>,
@@ -134,6 +137,8 @@ impl TreeView {
             rows: Vec::new(),
             expanded: HashMap::new(),
             expand_default: None,
+            jumps_back: Vec::new(),
+            jumps_fwd: Vec::new(),
             flat: settings.flat_list,
             show_same: settings.show_identical,
             filter_input,
@@ -451,6 +456,42 @@ impl TreeView {
             }
         }
         Some((specs, labels, n.path.clone()))
+    }
+
+    /// The open file and its cursor, for the jump list.
+    fn here(&self, cx: &App) -> Option<(String, Option<(usize, u32)>)> {
+        let path = self.session.tree().node(self.selected?).path.clone();
+        let pos = self.file_view.as_ref().and_then(|fv| fv.read(cx).cursor_location()).map(|(p, l, _)| (p, l));
+        Some((path, pos))
+    }
+
+    /// Go to definition found `path`: open it at `line` of file pane `pane`.
+    fn reveal_definition(&mut self, path: String, pane: usize, line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(here) = self.here(cx) {
+            self.jumps_back.push(here);
+            self.jumps_fwd.clear();
+        }
+        self.reveal(path, Some((pane, line)), cx);
+        self.focus_comparison_later(window, cx);
+    }
+
+    /// Back (or forward) across files after go to definition.
+    fn jump(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let here = self.here(cx);
+        let (from, to) = if forward { (&mut self.jumps_fwd, &mut self.jumps_back) } else { (&mut self.jumps_back, &mut self.jumps_fwd) };
+        let Some((path, pos)) = from.pop() else { return };
+        to.extend(here);
+        self.reveal(path, pos, cx);
+        self.focus_comparison_later(window, cx);
+    }
+
+    /// Focus the comparison once `reveal` has opened it.
+    fn focus_comparison_later(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.defer_in(window, |this, window, cx| {
+            if let Some(fv) = &this.file_view {
+                window.focus(&fv.focus_handle(cx), cx);
+            }
+        });
     }
 
     /// Alt+1: the file list's focus and the open comparison's, if any.
@@ -1046,6 +1087,11 @@ impl Render for TreeView {
                 window.focus(&this.focus, cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, a: &RevealDefinition, window, cx| {
+                this.reveal_definition(a.path.clone(), a.pane, a.line, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpBack, window, cx| this.jump(false, window, cx)))
+            .on_action(cx.listener(|this, _: &JumpForward, window, cx| this.jump(true, window, cx)))
             .child(
                 h_resizable("tree-split")
                     .child(resizable_panel().size(px(460.0)).size_range(px(240.0)..px(1400.0)).child(left))
@@ -1155,6 +1201,55 @@ mod ui_tests {
         cx.simulate_mouse_down(file, gpui::MouseButton::Middle, none);
         cx.run_until_parked();
         assert_eq!(*opened.borrow(), vec!["x/f.txt".to_string()], "middle click opens a tab");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn goto_definition_in_another_file(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("fastdiff-tree-test-gd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (side, n) in [("a", 1), ("b", 2)] {
+            std::fs::create_dir_all(dir.join(side).join("src")).unwrap();
+            std::fs::write(dir.join(side).join("src/main.rs"), format!("fn main() {{\n    parse_args({n});\n}}\n")).unwrap();
+            std::fs::write(dir.join(side).join("src/args.rs"), "\npub fn parse_args(n: u32) {}\n").unwrap();
+        }
+        crate::ui::test_app(cx, |s| s.vim_mode = true);
+        let spec = TreeSpec {
+            sources: vec![Arc::new(fastdiff_tree::FsSource::new(dir.join("a"))), Arc::new(fastdiff_tree::FsSource::new(dir.join("b")))],
+            repo: None,
+            title: "test".into(),
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| TreeView::new(spec, None, false, DiffOptions::default(), window, cx));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.session.wait();
+                v.show_same = true;
+                v.rebuild_rows();
+                let id = v.session.tree().find("src/main.rs").unwrap();
+                v.select(id, true, cx);
+            });
+            let (_, fv) = view.read(cx).focus_handles(cx);
+            window.focus(&fv.unwrap(), cx);
+        });
+        cx.run_until_parked();
+        let open_file = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let v = view.read(cx);
+                let path = v.session.tree().node(v.selected.unwrap()).path.clone();
+                let pos = v.file_view.as_ref().and_then(|f| f.read(cx).cursor_location());
+                (path, pos)
+            })
+        };
+        // The cursor is on the change (line 2); `w` to the call, then gd.
+        cx.simulate_keystrokes("^ g d");
+        let (path, pos) = open_file(cx);
+        assert_eq!(path, "src/args.rs");
+        assert_eq!(pos.map(|p| p.1), Some(1), "the definition's line");
+        cx.simulate_keystrokes("ctrl-o");
+        let (path, pos) = open_file(cx);
+        assert_eq!(path, "src/main.rs", "Ctrl+O goes back to the file");
+        assert_eq!(pos.map(|p| p.1), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

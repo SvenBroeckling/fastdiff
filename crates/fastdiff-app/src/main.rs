@@ -2,6 +2,7 @@
 
 mod cli;
 mod config;
+mod definition;
 mod headless;
 mod input;
 mod ui;
