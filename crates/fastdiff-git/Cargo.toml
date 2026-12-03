@@ -1,0 +1,16 @@
+[package]
+name = "fastdiff-git"
+description = "Git backend (gitoxide) for fastdiff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastdiff-tree.workspace = true
+anyhow.workspace = true
+gix = { workspace = true }
+parking_lot.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rayon.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "fastdiff-tree"
+description = "Directory/tree comparison for fastdiff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastdiff-core.workspace = true
+rayon.workspace = true
+parking_lot.workspace = true
+globset.workspace = true
+xxhash-rust.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,32 @@
+//! fastdiff: fast directory, file and git ref comparison.
+
+mod cli;
+mod headless;
+mod input;
+mod ui;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+
+fn main() -> ExitCode {
+    let args = cli::Args::parse();
+    let request = match cli::resolve(&args) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("fastdiff: {e:#}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.stat || args.json || args.brief {
+        return match headless::run(&request, &args) {
+            Ok(differs) => ExitCode::from(u8::from(differs)),
+            Err(e) => {
+                eprintln!("fastdiff: {e:#}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    ui::run(request, args);
+    ExitCode::SUCCESS
+}

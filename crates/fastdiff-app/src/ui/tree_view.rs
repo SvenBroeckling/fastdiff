@@ -1,0 +1,744 @@
+//! Directory / git tree comparison: a streaming change tree on the left, the file diff of the
+//! selected entry on the right.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fastdiff_core::DiffOptions;
+use fastdiff_tree::{
+    CompareLevel, CompareOptions, CompareSession, CompareTree, EntryKind, NodeId, Status,
+};
+use gpui::{
+    AppContext as _,
+    App, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _,
+    px, uniform_list,
+};
+use gpui_component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    resizable::{h_resizable, resizable_panel},
+    v_flex,
+};
+
+use super::actions::*;
+use super::file_view::FileDiffView;
+use crate::input::{FileSpec, TreeSpec};
+
+const ROW_H: f32 = 24.0;
+
+#[derive(Clone, Copy, Debug)]
+struct TreeRow {
+    id: NodeId,
+    depth: u16,
+}
+
+pub struct TreeView {
+    spec: TreeSpec,
+    opts: CompareOptions,
+    session: Arc<CompareSession>,
+    seen_version: u64,
+    rows: Vec<TreeRow>,
+    expanded: HashMap<NodeId, bool>,
+    flat: bool,
+    show_same: bool,
+    filter_input: Entity<InputState>,
+    filter: String,
+    selected: Option<NodeId>,
+    file_view: Option<Entity<FileDiffView>>,
+    file_opts: DiffOptions,
+    scroll: UniformListScrollHandle,
+    focus: FocusHandle,
+    _poll: Task<()>,
+    _subs: Vec<Subscription>,
+}
+
+impl Focusable for TreeView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+fn default_compare_options() -> CompareOptions {
+    CompareOptions {
+        filter: fastdiff_tree::NameFilter::new(&fastdiff_tree::NameFilter::default_patterns())
+            .unwrap_or_default(),
+        ..Default::default()
+    }
+}
+
+impl TreeView {
+    pub fn new(spec: TreeSpec, quick: bool, file_opts: DiffOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut opts = default_compare_options();
+        if quick {
+            opts.level = CompareLevel::SizeMtime { tolerance_ns: 0 };
+        }
+        let session = CompareSession::start(spec.sources.clone(), opts.clone());
+        let filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter files…  (Ctrl+F)"));
+        let sub = cx.subscribe(&filter_input, |this: &mut Self, input, ev: &InputEvent, cx| {
+            if let InputEvent::Change = ev {
+                this.filter = input.read(cx).value().to_string();
+                this.rebuild_rows();
+                cx.notify();
+            }
+        });
+        let mut this = Self {
+            spec,
+            opts,
+            session,
+            seen_version: u64::MAX,
+            rows: Vec::new(),
+            expanded: HashMap::new(),
+            flat: false,
+            show_same: false,
+            filter_input,
+            filter: String::new(),
+            selected: None,
+            file_view: None,
+            file_opts,
+            scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+            _poll: Task::ready(()),
+            _subs: vec![sub],
+        };
+        this.start_polling(cx);
+        this
+    }
+
+    pub fn title(&self) -> String {
+        self.spec.title.clone()
+    }
+
+    fn start_polling(&mut self, cx: &mut Context<Self>) {
+        self._poll = cx.spawn(async move |this, cx| {
+            loop {
+                let done = match this.update(cx, |this, cx| this.poll(cx)) {
+                    Ok(done) => done,
+                    Err(_) => break,
+                };
+                let wait = if done { 400 } else { 60 };
+                cx.background_executor().timer(Duration::from_millis(wait)).await;
+            }
+        });
+    }
+
+    /// Returns true when the session is done (slower polling).
+    fn poll(&mut self, cx: &mut Context<Self>) -> bool {
+        let v = self.session.version();
+        if v != self.seen_version {
+            self.seen_version = v;
+            self.rebuild_rows();
+            if self.selected.is_none() && self.session.is_done() {
+                self.select_first_change(cx);
+            }
+            cx.notify();
+        }
+        self.session.is_done()
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.session.cancel();
+        self.session = CompareSession::start(self.spec.sources.clone(), self.opts.clone());
+        self.seen_version = u64::MAX;
+        self.selected = None;
+        self.rows.clear();
+        if let Some(fv) = &self.file_view {
+            fv.update(cx, |fv, cx| fv.reload(cx));
+        }
+        cx.notify();
+    }
+
+    fn is_expanded(&self, tree: &CompareTree, id: NodeId) -> bool {
+        if let Some(&e) = self.expanded.get(&id) {
+            return e;
+        }
+        let n = tree.node(id);
+        // Auto-expand directories that exist on all sides and contain differences.
+        n.status == Status::Modified || n.status == Status::Pending
+    }
+
+    fn visible(&self, n: &fastdiff_tree::Node) -> bool {
+        if n.status == Status::RenamedAway {
+            return false;
+        }
+        self.show_same || n.status.is_different() || n.status == Status::Pending
+    }
+
+    fn rebuild_rows(&mut self) {
+        let tree = self.session.tree();
+        let mut rows = Vec::with_capacity(self.rows.len().max(64));
+        let filter = self.filter.to_lowercase();
+        if tree.nodes.is_empty() {
+            self.rows = rows;
+            return;
+        }
+        if self.flat {
+            let mut stack = vec![CompareTree::ROOT];
+            while let Some(id) = stack.pop() {
+                let n = tree.node(id);
+                if id == CompareTree::ROOT || n.is_dir() {
+                    stack.extend(n.children.iter().rev().copied());
+                } else if self.visible(n) && (filter.is_empty() || n.path.to_lowercase().contains(&filter)) {
+                    rows.push(TreeRow { id, depth: 0 });
+                }
+            }
+        } else {
+            self.flatten(&tree, CompareTree::ROOT, 0, &filter, &mut rows);
+        }
+        drop(tree);
+        self.rows = rows;
+    }
+
+    /// Appends visible descendants of `id`; returns true if anything below matched the filter.
+    fn flatten(&self, tree: &CompareTree, id: NodeId, depth: u16, filter: &str, out: &mut Vec<TreeRow>) -> bool {
+        let mut any = false;
+        for &c in &tree.node(id).children {
+            let n = tree.node(c);
+            if !self.visible(n) {
+                continue;
+            }
+            if n.is_dir() {
+                let at = out.len();
+                out.push(TreeRow { id: c, depth });
+                let open = self.is_expanded(tree, c) || !filter.is_empty();
+                let matched = if open {
+                    self.flatten(tree, c, depth + 1, filter, out)
+                } else {
+                    filter.is_empty()
+                };
+                if !filter.is_empty() && !matched && !n.name.to_lowercase().contains(filter) {
+                    out.truncate(at);
+                } else {
+                    any = true;
+                }
+            } else if filter.is_empty() || n.path.to_lowercase().contains(filter) {
+                out.push(TreeRow { id: c, depth });
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn row_index(&self, id: NodeId) -> Option<usize> {
+        self.rows.iter().position(|r| r.id == id)
+    }
+
+    fn select_first_change(&mut self, cx: &mut Context<Self>) {
+        let tree = self.session.tree();
+        let first = self
+            .rows
+            .iter()
+            .find(|r| !tree.node(r.id).is_dir() && tree.node(r.id).status.is_different())
+            .map(|r| r.id);
+        drop(tree);
+        if let Some(id) = first {
+            self.select(id, true, cx);
+        }
+    }
+
+    fn select(&mut self, id: NodeId, open: bool, cx: &mut Context<Self>) {
+        self.selected = Some(id);
+        if let Some(ix) = self.row_index(id) {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+        if open {
+            self.open_node(id, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_node(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        let tree = self.session.tree();
+        let n = tree.node(id);
+        if n.is_dir() {
+            return;
+        }
+        let panes = self.spec.sources.len();
+        let reference = if panes == 3 { 1 } else { 0 };
+        let mut specs = Vec::with_capacity(panes);
+        let mut labels = Vec::with_capacity(panes);
+        for i in 0..panes {
+            let src = self.spec.sources[i].clone();
+            let entry = n.entries[i].as_ref();
+            let path = if entry.is_none() && i == reference {
+                n.rename_from.clone()
+            } else if entry.is_some() {
+                tree.pane_path(id, i)
+            } else {
+                None
+            };
+            let is_file = |k: EntryKind| matches!(k, EntryKind::File | EntryKind::Symlink);
+            match path {
+                Some(p) if entry.map_or(true, |e| is_file(e.kind)) => {
+                    labels.push(format!("{}  ·  {}", src.label(), p));
+                    specs.push(FileSpec::Source { src, path: p });
+                }
+                _ => {
+                    labels.push(format!("{}  ·  (missing)", src.label()));
+                    specs.push(FileSpec::Blank);
+                }
+            }
+        }
+        drop(tree);
+        let opts = self.file_opts.clone();
+        self.file_view = Some(cx.new(|cx| FileDiffView::new(specs, labels, opts, cx)));
+    }
+
+    fn toggle(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        let tree = self.session.tree();
+        let open = self.is_expanded(&tree, id);
+        let lazy = tree.node(id).lazy;
+        drop(tree);
+        self.expanded.insert(id, !open);
+        if !open && lazy {
+            self.session.expand_lazy(id);
+        }
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let cur = self.selected.and_then(|s| self.row_index(s));
+        let next = match cur {
+            Some(i) => (i as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize,
+            None => 0,
+        };
+        let id = self.rows[next].id;
+        self.select(id, true, cx);
+    }
+
+    /// Select the next/previous file with differences. Returns false at the end.
+    pub fn step_file(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let tree = self.session.tree();
+        let cur = self.selected.and_then(|s| self.row_index(s));
+        let is_change = |r: &TreeRow| {
+            let n = tree.node(r.id);
+            !n.is_dir() && n.status.is_different()
+        };
+        let found = if forward {
+            let start = cur.map_or(0, |c| c + 1);
+            self.rows[start.min(self.rows.len())..].iter().find(|r| is_change(r)).map(|r| r.id)
+        } else {
+            let end = cur.unwrap_or(self.rows.len());
+            self.rows[..end].iter().rev().find(|r| is_change(r)).map(|r| r.id)
+        };
+        drop(tree);
+        match found {
+            Some(id) => {
+                self.select(id, true, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn file_view(&self) -> Option<&Entity<FileDiffView>> {
+        self.file_view.as_ref()
+    }
+
+    fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let tree = self.session.tree();
+        let theme = cx.theme();
+        let panes = self.spec.sources.len();
+        let mut out = Vec::with_capacity(range.len());
+        for ix in range {
+            let Some(row) = self.rows.get(ix).copied() else { continue };
+            let n = tree.node(row.id);
+            let is_dir = n.is_dir();
+            let selected = self.selected == Some(row.id);
+            let (glyph, color) = status_style(n.status, theme);
+            let name: SharedString = if self.flat {
+                n.path.clone().into()
+            } else {
+                n.name.clone().into()
+            };
+            let open = is_dir && self.is_expanded(&tree, row.id);
+            let id = row.id;
+            let lines = if is_dir {
+                (n.stats.lines_added, n.stats.lines_removed)
+            } else {
+                n.lines.map(|l| (u64::from(l.added), u64::from(l.removed))).unwrap_or((0, 0))
+            };
+            let detail: Option<String> = if is_dir {
+                let changed = n.stats.modified + n.stats.added + n.stats.removed + n.stats.renamed;
+                (changed > 0).then(|| format!("{changed} changed"))
+            } else {
+                n.rename_from.as_ref().map(|f| {
+                    if n.similarity < 100 { format!("← {f} ({}%)", n.similarity) } else { format!("← {f}") }
+                })
+            };
+            let sizes: Vec<String> = (0..panes)
+                .map(|i| match &n.entries[i] {
+                    Some(e) if !is_dir => e.size.map(human_size).unwrap_or_default(),
+                    Some(_) => String::new(),
+                    None => "—".into(),
+                })
+                .collect();
+            let name_color = match n.status {
+                Status::Same | Status::SameFiltered | Status::DodgySame => theme.muted_foreground,
+                Status::Removed => theme.red,
+                Status::Added => theme.green,
+                _ => theme.foreground,
+            };
+            out.push(
+                h_flex()
+                    .id(("row", ix))
+                    .h(px(ROW_H))
+                    .w_full()
+                    .px_2()
+                    .gap_1()
+                    .text_sm()
+                    .when(selected, |el| el.bg(theme.list_active))
+                    .when(!selected, |el| el.hover(|s| s.bg(theme.list_hover)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                            window.focus(&this.focus, cx);
+                            if is_dir && (ev.click_count >= 2 || this.selected == Some(id)) {
+                                this.toggle(id, cx);
+                            }
+                            this.select(id, !is_dir, cx);
+                        }),
+                    )
+                    .child(div().w(px(row.depth as f32 * 14.0)).flex_none())
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .flex_none()
+                            .when(is_dir, |el| {
+                                el.child(
+                                    Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .flex_none()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(color)
+                            .child(glyph),
+                    )
+                    .when(is_dir, |el| {
+                        el.child(Icon::new(IconName::Folder).xsmall().text_color(theme.muted_foreground))
+                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(div().truncate().text_color(name_color).child(name))
+                            .when_some(detail, |el, d| {
+                                el.child(div().truncate().text_xs().text_color(theme.muted_foreground).child(d))
+                            }),
+                    )
+                    .child(line_bar(lines, theme.green, theme.red))
+                    .children(sizes.into_iter().map(|s| {
+                        div()
+                            .w(px(64.0))
+                            .flex_none()
+                            .text_xs()
+                            .text_right()
+                            .text_color(theme.muted_foreground)
+                            .child(s)
+                    }))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    fn render_summary(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let p = self.session.progress();
+        let tree = self.session.tree();
+        let s = tree.nodes.first().map(|n| n.stats).unwrap_or_default();
+        drop(tree);
+        let state = if p.done {
+            format!("{} entries in {:.0} ms", p.entries_seen, p.elapsed.as_secs_f64() * 1e3)
+        } else {
+            format!("Scanning… {} entries, {} dirs", p.entries_seen, p.dirs_scanned)
+        };
+        h_flex()
+            .gap_3()
+            .px_2()
+            .py_1()
+            .text_xs()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(div().text_color(theme.blue).child(format!("{} modified", s.modified)))
+            .child(div().text_color(theme.green).child(format!("{} added", s.added)))
+            .child(div().text_color(theme.red).child(format!("{} removed", s.removed)))
+            .when(s.renamed > 0, |el| {
+                el.child(div().text_color(theme.magenta).child(format!("{} renamed", s.renamed)))
+            })
+            .when(s.errors > 0, |el| el.child(div().text_color(theme.danger).child(format!("{} errors", s.errors))))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(div().text_color(theme.green).child(format!("+{}", s.lines_added)))
+                    .child(div().text_color(theme.red).child(format!("−{}", s.lines_removed))),
+            )
+            .child(div().flex_1())
+            .child(div().text_color(theme.muted_foreground).child(state))
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let level = match self.opts.level {
+            CompareLevel::Content => "Compare: content",
+            CompareLevel::SizeMtime { .. } => "Compare: size+time",
+            CompareLevel::Size => "Compare: size",
+        };
+        v_flex()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(Input::new(&self.filter_input).small())
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("flat")
+                            .label(if self.flat { "Flat" } else { "Tree" })
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Tree or flat list (Ctrl+Shift+L)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.flat = !this.flat;
+                                this.rebuild_rows();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("same")
+                            .label(if self.show_same { "All files" } else { "Changed only" })
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Show identical files (Ctrl+Shift+S)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_same = !this.show_same;
+                                this.rebuild_rows();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("level")
+                            .label(level)
+                            .ghost()
+                            .xsmall()
+                            .tooltip("How files are compared")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.opts.level = match this.opts.level {
+                                    CompareLevel::Content => CompareLevel::SizeMtime { tolerance_ns: 0 },
+                                    CompareLevel::SizeMtime { .. } => CompareLevel::Size,
+                                    CompareLevel::Size => CompareLevel::Content,
+                                };
+                                this.refresh(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("textopts")
+                            .label("Ignore EOL+ws")
+                            .ghost()
+                            .xsmall()
+                            .toggled(self.opts.text.is_some())
+                            .tooltip("Treat files that differ only in line endings or whitespace as equal")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.opts.text = match this.opts.text {
+                                    Some(_) => None,
+                                    None => Some(DiffOptions {
+                                        ignore_eol: true,
+                                        whitespace: fastdiff_core::WhitespaceMode::Change,
+                                        ..Default::default()
+                                    }),
+                                };
+                                this.refresh(cx);
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("refresh")
+                            .icon(IconName::Redo)
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Refresh (F5)")
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    ),
+            )
+    }
+
+    fn render_columns_header(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let sources = &self.spec.sources;
+        h_flex()
+            .px_2()
+            .gap_1()
+            .h(px(22.0))
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().flex_1().child("Name"))
+            .child(div().w(px(90.0)).text_right().child("Lines"))
+            .children(sources.iter().map(|s| {
+                div().w(px(64.0)).text_right().truncate().child(SharedString::from(s.label()))
+            }))
+    }
+}
+
+fn line_bar(lines: (u64, u64), green: Hsla, red: Hsla) -> impl IntoElement {
+    let (a, r) = lines;
+    let total = (a + r).max(1) as f32;
+    let blocks = 5.0;
+    let ga = if a + r == 0 { 0 } else { ((a as f32 / total) * blocks).round().max(if a > 0 { 1.0 } else { 0.0 }) as usize };
+    let rb = if a + r == 0 { 0 } else { (blocks as usize).saturating_sub(ga).min(if r > 0 { 5 } else { 0 }) };
+    h_flex()
+        .w(px(90.0))
+        .flex_none()
+        .justify_end()
+        .gap_1()
+        .text_xs()
+        .when(a + r > 0, |el| {
+            el.child(div().text_color(green).child(format!("+{a}")))
+                .child(div().text_color(red).child(format!("−{r}")))
+                .child(
+                    h_flex()
+                        .gap(px(1.0))
+                        .children((0..ga).map(move |_| div().w(px(4.0)).h(px(8.0)).bg(green)))
+                        .children((0..rb).map(move |_| div().w(px(4.0)).h(px(8.0)).bg(red))),
+                )
+        })
+}
+
+fn status_style(s: Status, theme: &gpui_component::Theme) -> (&'static str, Hsla) {
+    match s {
+        Status::Modified => ("M", theme.blue),
+        Status::Added => ("A", theme.green),
+        Status::Removed => ("D", theme.red),
+        Status::Renamed => ("R", theme.magenta),
+        Status::RenamedAway => ("R", theme.muted_foreground),
+        Status::TypeChanged => ("T", theme.yellow),
+        Status::Error => ("!", theme.danger),
+        Status::Same => ("", theme.muted_foreground),
+        Status::SameFiltered => ("≈", theme.muted_foreground),
+        Status::DodgySame => ("~", theme.muted_foreground),
+        Status::Pending => ("…", theme.muted_foreground),
+    }
+}
+
+pub fn human_size(n: u64) -> String {
+    const U: [&str; 5] = ["B", "K", "M", "G", "T"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{n} B") } else if v < 10.0 { format!("{v:.1} {}", U[i]) } else { format!("{v:.0} {}", U[i]) }
+}
+
+impl Render for TreeView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let count = self.rows.len();
+        let list = uniform_list("tree-rows", count, cx.processor(Self::render_rows))
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .min_h_0();
+        let left = v_flex()
+            .id("tree-panel")
+            .key_context("TreeCompare")
+            .track_focus(&self.focus)
+            .size_full()
+            .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.move_selection(1, cx)))
+            .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.move_selection(-1, cx)))
+            .on_action(cx.listener(|this, _: &Collapse, _, cx| {
+                if let Some(id) = this.selected {
+                    let tree = this.session.tree();
+                    let n = tree.node(id);
+                    let (is_dir, open, parent) = (n.is_dir(), this.is_expanded(&tree, id), n.parent);
+                    drop(tree);
+                    if is_dir && open {
+                        this.toggle(id, cx);
+                    } else if let Some(p) = parent.filter(|&p| p != CompareTree::ROOT) {
+                        this.select(p, false, cx);
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Expand, _, cx| {
+                if let Some(id) = this.selected {
+                    let tree = this.session.tree();
+                    let (is_dir, open) = (tree.node(id).is_dir(), this.is_expanded(&tree, id));
+                    drop(tree);
+                    if is_dir && !open {
+                        this.toggle(id, cx);
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
+                if let Some(id) = this.selected {
+                    this.open_node(id, cx);
+                    if let Some(fv) = &this.file_view {
+                        window.focus(&fv.focus_handle(cx), cx);
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
+                this.filter_input.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFlat, _, cx| {
+                this.flat = !this.flat;
+                this.rebuild_rows();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleShowSame, _, cx| {
+                this.show_same = !this.show_same;
+                this.rebuild_rows();
+                cx.notify();
+            }))
+            .child(self.render_toolbar(cx))
+            .child(self.render_columns_header(cx))
+            .child(if count == 0 && self.session.is_done() {
+                div()
+                    .flex_1()
+                    .p_4()
+                    .text_color(theme.muted_foreground)
+                    .child(if self.filter.is_empty() { "No differences" } else { "No matches" })
+                    .into_any_element()
+            } else {
+                list.into_any_element()
+            })
+            .child(self.render_summary(cx));
+
+        let right = match &self.file_view {
+            Some(fv) => fv.clone().into_any_element(),
+            None => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.muted_foreground)
+                .child("Select a file to compare")
+                .into_any_element(),
+        };
+
+        h_resizable("tree-split")
+            .child(resizable_panel().size(px(460.0)).size_range(px(240.0)..px(1400.0)).child(left))
+            .child(resizable_panel().child(right))
+    }
+}
