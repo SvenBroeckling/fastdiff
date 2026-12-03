@@ -1,0 +1,105 @@
+//! The application menu (rendered in-window by gpui-component's `AppMenuBar` on Linux and
+//! Windows, native on macOS).
+
+use gpui::{App, Menu, MenuItem};
+use gpui_component::GlobalState;
+
+use super::actions::*;
+use super::state;
+
+const MENU_BOOKMARKS: usize = 20;
+
+pub fn build(cx: &App) -> Vec<Menu> {
+    let s = state::settings(cx);
+    let mode = s.theme_mode;
+    let blur = s.blur;
+
+    let mut recent_items: Vec<MenuItem> = state::recent(cx)
+        .iter()
+        .enumerate()
+        .map(|(i, o)| MenuItem::action(o.describe(), OpenRecent(i)))
+        .collect();
+    if recent_items.is_empty() {
+        recent_items.push(MenuItem::action("No recent comparisons", NewComparison).disabled(true));
+    }
+
+    let mut bookmark_items = vec![
+        MenuItem::action("Add Bookmark…", AddBookmark),
+        MenuItem::action("Manage Bookmarks…", ManageBookmarks),
+    ];
+    let bookmarks = state::bookmarks(cx);
+    if !bookmarks.is_empty() {
+        bookmark_items.push(MenuItem::separator());
+        bookmark_items.extend(
+            bookmarks
+                .iter()
+                .take(MENU_BOOKMARKS)
+                .enumerate()
+                .map(|(i, b)| MenuItem::action(b.name.clone(), OpenBookmark(i))),
+        );
+    }
+
+    vec![
+        Menu::new("File").items([
+            MenuItem::action("New Comparison", NewComparison),
+            MenuItem::action("Open Files…", OpenFiles),
+            MenuItem::action("Open Folders…", OpenFolders),
+            MenuItem::action("Open Git Repository…", OpenRepository),
+            MenuItem::submenu(Menu::new("Open Recent").items(recent_items)),
+            MenuItem::separator(),
+            MenuItem::action("Refresh", Refresh),
+            MenuItem::action("Close Tab", CloseTab),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action("Open Config Folder", OpenConfigFolder),
+            MenuItem::separator(),
+            MenuItem::action("Quit", Quit),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::action("Copy Lines", CopySelection),
+            MenuItem::action("Filter Files", FocusFilter),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Next Change", NextChange),
+            MenuItem::action("Previous Change", PrevChange),
+            MenuItem::action("Next Changed File", NextFile),
+            MenuItem::action("Previous Changed File", PrevFile),
+            MenuItem::separator(),
+            MenuItem::action("Side by Side / Inline", ToggleInline),
+            MenuItem::action("Fold Unchanged Regions", ToggleFold),
+            MenuItem::action("Cycle Whitespace Handling", CycleWhitespace),
+            MenuItem::action("Ignore Line Endings", ToggleIgnoreEol),
+            MenuItem::action("Ignore Case", ToggleIgnoreCase),
+            MenuItem::action("Ignore Blank Lines", ToggleIgnoreBlank),
+            MenuItem::separator(),
+            MenuItem::action("Tree / Flat List", ToggleFlat),
+            MenuItem::action("Show Identical Files", ToggleShowSame),
+            MenuItem::separator(),
+            MenuItem::submenu(Menu::new("Theme").items([
+                MenuItem::action("Follow System", ThemeSystem).checked(mode == crate::config::ThemeMode::System),
+                MenuItem::action("Light", ThemeLight).checked(mode == crate::config::ThemeMode::Light),
+                MenuItem::action("Dark", ThemeDark).checked(mode == crate::config::ThemeMode::Dark),
+            ])),
+            MenuItem::action("Translucent Window (Blur)", ToggleBlur).checked(blur),
+            MenuItem::separator(),
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::action("Reset Zoom", ZoomReset),
+            MenuItem::separator(),
+            MenuItem::action("Next Tab", NextTab),
+            MenuItem::action("Previous Tab", PrevTab),
+        ]),
+        Menu::new("Bookmarks").items(bookmark_items),
+        Menu::new("Help").items([
+            MenuItem::action("Keyboard Shortcuts", ShowShortcuts),
+            MenuItem::action("About fastdiff", About),
+        ]),
+    ]
+}
+
+/// Publish the menus to the in-window menu bar and the OS.
+pub fn install(cx: &mut App) {
+    let owned = build(cx).into_iter().map(|m| m.owned()).collect();
+    GlobalState::global_mut(cx).set_app_menus(owned);
+    cx.set_menus(build(cx));
+}

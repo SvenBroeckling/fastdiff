@@ -15,11 +15,12 @@ use gpui_component::{
     v_flex,
 };
 
-use crate::cli::{Args, resolve};
+use crate::cli::{Args, origin, resolve};
+use crate::config::Origin;
 use crate::input::Request;
 
 pub enum StartEvent {
-    Open(Request),
+    Open(Origin),
 }
 
 impl EventEmitter<StartEvent> for StartView {}
@@ -61,6 +62,16 @@ impl StartView {
         Self { inputs, error: None, focus: cx.focus_handle(), _subs: subs }
     }
 
+    /// Fill the inputs with `paths` (e.g. picked in a file dialog) and focus the next empty one.
+    pub fn prefill(&mut self, paths: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        for (input, p) in self.inputs.iter().zip(paths) {
+            input.update(cx, |s, cx| s.set_value(p.clone(), window, cx));
+        }
+        if let Some(next) = self.inputs.get(paths.len()) {
+            next.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
     fn values(&self, cx: &App) -> Vec<String> {
         self.inputs
             .iter()
@@ -78,9 +89,9 @@ impl StartView {
         let args = Args { paths, ..Default::default() };
         match resolve(&args) {
             Ok(Request::Start) => self.error = Some("Enter something to compare".into()),
-            Ok(req) => {
+            Ok(_) => {
                 self.error = None;
-                cx.emit(StartEvent::Open(req));
+                cx.emit(StartEvent::Open(origin(&args)));
             }
             Err(e) => self.error = Some(format!("{e:#}").into()),
         }
@@ -96,14 +107,13 @@ impl StartView {
         });
         let input = self.inputs[ix].clone();
         cx.spawn_in(window, async move |_, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(p) = paths.into_iter().next() {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.into_iter().next() {
                     let p: PathBuf = p;
                     let _ = input.update_in(cx, |s, window, cx| {
                         s.set_value(p.display().to_string(), window, cx);
                     });
                 }
-            }
         })
         .detach();
     }

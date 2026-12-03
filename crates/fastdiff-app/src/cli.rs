@@ -6,6 +6,7 @@ use anyhow::{Context as _, bail};
 use clap::Parser;
 use fastdiff_git::{GitCompare, Repo, Side, parse_spec};
 
+use crate::config::Origin;
 use crate::input::{FileSpec, Request, TreeSpec, fs_source};
 
 /// Fast diff and compare tool for files, directories and git revisions.
@@ -164,4 +165,40 @@ fn git_request(repo: Repo, cmp: GitCompare) -> anyhow::Result<Request> {
     let right = repo.source(&cmp.right)?;
     let title = format!("{} ↔ {}", left.label(), right.label());
     Ok(Request::Trees(TreeSpec { sources: vec![left, right], repo: Some(repo), title }))
+}
+
+/// The comparison `args` asks for, with existing paths made absolute, so it can be stored
+/// (bookmarks, recent list) and resolved again later from any working directory.
+pub fn origin(args: &Args) -> Origin {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let abs = |p: &Path| -> PathBuf {
+        let p = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+        std::path::absolute(&p).unwrap_or(p)
+    };
+    let paths = args
+        .paths
+        .iter()
+        .map(|a| {
+            let p = Path::new(a);
+            if a != "/dev/null" && a != "nul" && p.exists() { abs(p).display().to_string() } else { a.clone() }
+        })
+        .collect::<Vec<_>>();
+    let uses_repo = args.cached || paths.is_empty() || args.paths.iter().any(|a| !exists_or_devnull(a));
+    let repo = match &args.repo {
+        Some(r) => Some(abs(r)),
+        None if uses_repo => Repo::discover(&cwd).ok().and_then(|r| r.workdir()).or(Some(cwd.clone())),
+        None => None,
+    };
+    Origin { paths, repo, cached: args.cached }
+}
+
+/// Resolve a stored comparison.
+pub fn resolve_origin(origin: &Origin) -> anyhow::Result<Request> {
+    let args = Args {
+        paths: origin.paths.clone(),
+        repo: origin.repo.clone(),
+        cached: origin.cached,
+        ..Default::default()
+    };
+    resolve(&args)
 }

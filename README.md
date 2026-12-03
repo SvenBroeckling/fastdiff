@@ -5,6 +5,15 @@ on [GPUI](https://github.com/zed-industries/zed) and
 [gpui-component](https://github.com/longbridge/gpui-component). No GTK. Runs on Linux (Wayland
 and X11) and Windows.
 
+![Folder comparison](docs/screenshots/folders.png)
+
+| | |
+|---|---|
+| ![Git revisions, inline view, Catppuccin Mocha](docs/screenshots/git-inline.png) | ![Side by side, GitHub Light](docs/screenshots/light.png) |
+| Git revisions in the inline view (Catppuccin Mocha) | Side by side (GitHub Light) |
+| ![Settings](docs/screenshots/settings.png) | |
+| Settings (Tokyo Night) | |
+
 Speed is the main feature:
 
 - Every diff, scan and highlight runs off the UI thread, and results stream in while the scan is
@@ -54,6 +63,36 @@ fastdiff --quick dirA dirB        trust size + mtime instead of reading content
 `git difftool -d` works as well, but `fastdiff a..b` does the same without temporary
 directories.
 
+## Features
+
+- File comparison with 2 or 3 panes, side by side or inline (unified) for two files; changes
+  within lines are highlighted, syntax is colored with tree-sitter.
+- Folder and git comparison: a tree or flat list that fills while the scan runs, with +/− line
+  counts per file and folder, rename detection and a file filter.
+- Main menu (File, Edit, View, Bookmarks, Help), open dialogs for files, folders and
+  repositories, and a list of recent comparisons.
+- Named bookmarks on files and lines (Ctrl+B), also inside folder and git comparisons. They
+  show in the gutter and open the comparison again from the Bookmarks menu.
+- Settings dialog (Ctrl+,): theme, fonts and sizes, line height, translucent background,
+  defaults for whitespace, line endings, folding, tab width and folder comparisons.
+- Over 50 color themes: Catppuccin, Dracula, Nord, One, Rosé Pine, GitHub, Kanagawa, Monokai,
+  Tokyo Night, Gruvbox, Solarized, Everforest, Ayu and more. Light and dark themes are picked
+  separately and follow the desktop's mode.
+- Zoom with Ctrl+mouse wheel or Ctrl+= / Ctrl+- / Ctrl+0.
+- Translucent, blurred window background like Zed, on compositors that support
+  `ext-background-effect` or KDE blur (niri, KDE, Hyprland) and on Windows 11.
+
+## Configuration
+
+Settings, bookmarks and the recent list are JSON files in `~/.config/fastdiff/` (Linux,
+`$XDG_CONFIG_HOME` is honored) or `%APPDATA%\fastdiff\` (Windows). The settings dialog writes
+them; hand edits work too, missing keys take their defaults.
+
+Extra themes go into `~/.config/fastdiff/themes/` as
+[gpui-component theme files](https://github.com/longbridge/gpui-kit/tree/main/themes).
+The bundled themes and their licenses are listed in
+[`crates/fastdiff-app/themes/README.md`](crates/fastdiff-app/themes/README.md).
+
 ## Keyboard
 
 | Keys | Action |
@@ -66,6 +105,12 @@ directories.
 | Ctrl+Shift+S | show identical files |
 | Ctrl+Shift+Z | fold unchanged regions |
 | Ctrl+Shift+W | cycle whitespace handling |
+| Ctrl+Shift+I | side by side / inline view |
+| Ctrl+B, Ctrl+Shift+B | add bookmark, manage bookmarks |
+| Ctrl+N, Ctrl+O, Ctrl+Shift+O | new comparison, open files, open folders |
+| Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+wheel | zoom in / out / reset |
+| Ctrl+, | settings |
+| F1 | keyboard shortcuts |
 | Ctrl+C | copy selected lines |
 | F5 / Ctrl+R | refresh |
 | Ctrl+W, Ctrl+Tab | close tab, next tab |

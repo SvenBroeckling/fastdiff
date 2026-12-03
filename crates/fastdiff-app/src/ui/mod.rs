@@ -1,59 +1,71 @@
 //! GPUI front end.
 
 mod actions;
+mod bookmarks;
 mod colors;
 mod file_view;
+mod menus;
+mod settings_dialog;
 mod start;
+pub mod state;
 mod syntax;
 mod tree_view;
 
+use std::path::PathBuf;
+
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
+    AnyElement, App, AppContext as _, Context, DispatchPhase, Entity, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, canvas, div,
     prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{
-    ActiveTheme as _, IconName, Root, Sizable as _,
+    ActiveTheme as _, IconName, Root, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    menu::AppMenuBar,
+    v_flex,
 };
 
-use crate::cli::Args;
-use crate::headless::diff_options;
+use crate::cli::{self, Args};
+use crate::config::{self, Bookmark, Origin};
 use crate::input::Request;
 use actions::*;
 use file_view::FileDiffView;
 use start::{StartEvent, StartView};
 use tree_view::TreeView;
 
-pub fn run(request: Request, args: Args) {
+pub fn run(request: Request, origin: Option<Origin>, args: Args) {
     let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
-    log::info!("starting application");
     app.run(move |cx: &mut App| {
-        log::info!("application running");
         gpui_component::init(cx);
+        state::init(cx);
         actions::bind(cx);
+        menus::install(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        let blur = state::settings(cx).blur;
         let bounds = WindowBounds::centered(None, size(px(1480.0), px(920.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(bounds),
-            titlebar: Some(TitlebarOptions {
-                title: Some("fastdiff".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
+            window_background: if blur {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Opaque
+            },
+            app_id: Some("fastdiff".into()),
+            ..TitleBar::window_options()
         };
         let window = cx.open_window(options, |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(request, args, window, cx));
+            let ws = cx.new(|cx| Workspace::new(request, origin, args, window, cx));
             cx.new(|cx| Root::new(ws, window, cx))
         });
-        log::info!("window opened: {}", window.is_ok());
         if let Err(e) = window {
             eprintln!("fastdiff: cannot open window: {e:#}");
             cx.quit();
             return;
         }
+        state::apply_appearance(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -62,36 +74,6 @@ pub fn run(request: Request, args: Args) {
         .detach();
         cx.activate(true);
     });
-}
-
-/// Follow the OS light/dark preference and use the system's UI and monospace fonts.
-fn apply_system_look(window: &mut Window, cx: &mut App) {
-    gpui_component::Theme::sync_system_appearance(Some(window), cx);
-    let (ui, mono) = system_fonts();
-    gpui_component::Theme::update(cx, |t| {
-        t.font_family = ui.into();
-        t.mono_font_family = mono.into();
-    });
-}
-
-#[cfg(target_os = "windows")]
-fn system_fonts() -> (String, String) {
-    ("Segoe UI".into(), "Cascadia Mono".into())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn system_fonts() -> (String, String) {
-    let fc = |pattern: &str, fallback: &str| {
-        std::process::Command::new("fc-match")
-            .args(["-f", "%{family[0]}", pattern])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| fallback.to_string())
-    };
-    (fc("sans-serif", "Noto Sans"), fc("monospace", "DejaVu Sans Mono"))
 }
 
 enum TabView {
@@ -121,43 +103,102 @@ impl TabView {
 struct Tab {
     title: SharedString,
     view: TabView,
+    origin: Option<Origin>,
 }
 
 pub struct Workspace {
     tabs: Vec<Tab>,
     active: usize,
     args: Args,
+    menu_bar: Entity<AppMenuBar>,
+    /// What the menus were last built from (lists version, theme mode, blur).
+    menu_key: (u64, config::ThemeMode, bool),
+    /// Fractional Ctrl+wheel distance not yet turned into a zoom step.
+    zoom_acc: f32,
     _subs: Vec<gpui::Subscription>,
 }
 
 impl Workspace {
-    fn new(request: Request, args: Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        apply_system_look(window, cx);
-        let appearance_sub = cx.observe_window_appearance(window, |_, window, cx| {
-            gpui_component::Theme::sync_system_appearance(Some(window), cx);
+    fn new(request: Request, origin: Option<Origin>, args: Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let appearance_sub = cx.observe_window_appearance(window, |_, _, cx| {
+            if state::settings(cx).theme_mode == config::ThemeMode::System {
+                cx.defer(state::apply_appearance);
+            }
         });
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            if window.is_window_active() && state::settings(cx).reload_on_focus {
                 this.check_external_changes(cx);
             }
         });
-        let mut this =
-            Self { tabs: Vec::new(), active: 0, args, _subs: vec![appearance_sub, activation_sub] };
-        this.open(request, window, cx);
+        let state_sub = cx.observe_global::<state::AppState>(|this, cx| this.sync_menus(cx));
+        let menu_bar = AppMenuBar::new(cx);
+        let s = state::settings(cx);
+        let menu_key = (state::lists_version(cx), s.theme_mode, s.blur);
+        let mut this = Self {
+            tabs: Vec::new(),
+            active: 0,
+            args,
+            menu_bar,
+            menu_key,
+            zoom_acc: 0.0,
+            _subs: vec![appearance_sub, activation_sub, state_sub],
+        };
+        this.open(request, origin, window, cx);
+        // Debug builds: open a dialog at startup for screenshots (FASTDIFF_DEBUG_OPEN=settings|…).
+        #[cfg(debug_assertions)]
+        if let Ok(what) = std::env::var("FASTDIFF_DEBUG_OPEN") {
+            let action: Box<dyn gpui::Action> = match what.as_str() {
+                "settings" => Box::new(OpenSettings),
+                "bookmarks" => Box::new(ManageBookmarks),
+                "add-bookmark" => Box::new(AddBookmark),
+                "shortcuts" => Box::new(ShowShortcuts),
+                "inline" => Box::new(ToggleInline),
+                _ => Box::new(About),
+            };
+            cx.defer_in(window, move |_, window, cx| {
+                cx.spawn_in(window, async move |_, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+                    let _ = cx.update(|window, cx| window.dispatch_action(action, cx));
+                })
+                .detach();
+            });
+        }
         this
     }
 
-    fn open(&mut self, request: Request, window: &mut Window, cx: &mut Context<Self>) {
-        let file_opts = diff_options(&self.args);
+    fn sync_menus(&mut self, cx: &mut Context<Self>) {
+        let s = state::settings(cx);
+        let key = (state::lists_version(cx), s.theme_mode, s.blur);
+        if key != self.menu_key {
+            self.menu_key = key;
+            menus::install(cx);
+            self.menu_bar.update(cx, |m, cx| m.reload(cx));
+        }
+        cx.notify();
+    }
+
+    /// Diff options for new file views: the settings, overridden by -w / -b on the command line.
+    fn file_options(&self, cx: &App) -> fastdiff_core::DiffOptions {
+        let mut o = state::settings(cx).diff_options();
+        if self.args.ignore_all_space {
+            o.whitespace = fastdiff_core::WhitespaceMode::All;
+        } else if self.args.ignore_space_change {
+            o.whitespace = fastdiff_core::WhitespaceMode::Change;
+        }
+        o
+    }
+
+    fn open(&mut self, request: Request, origin: Option<Origin>, window: &mut Window, cx: &mut Context<Self>) {
+        let file_opts = self.file_options(cx);
         let tab = match request {
             Request::Start => {
                 let view = cx.new(|cx| StartView::new(window, cx));
                 let sub = cx.subscribe_in(&view, window, |this, _, ev: &StartEvent, window, cx| {
-                    let StartEvent::Open(req) = ev;
-                    this.open(req.clone(), window, cx);
+                    let StartEvent::Open(origin) = ev;
+                    this.open_origin(origin.clone(), window, cx);
                 });
                 self._subs.push(sub);
-                Tab { title: "Start".into(), view: TabView::Start(view) }
+                Tab { title: "New comparison".into(), view: TabView::Start(view), origin: None }
             }
             Request::Files { files, labels } => {
                 let title = files
@@ -168,18 +209,30 @@ impl Workspace {
                     })
                     .collect::<Vec<_>>()
                     .join(" ↔ ");
-                let view = cx.new(|cx| FileDiffView::new(files, labels, file_opts, cx));
-                Tab { title: title.into(), view: TabView::File(view) }
+                let key = origin.clone();
+                let view = cx.new(|cx| {
+                    let mut v = FileDiffView::new(files, labels, file_opts, cx);
+                    v.set_bookmark_key(key, None);
+                    v
+                });
+                Tab { title: title.into(), view: TabView::File(view), origin: origin.clone() }
             }
             Request::Trees(spec) => {
                 let quick = self.args.quick;
-                let view = cx.new(|cx| TreeView::new(spec, quick, file_opts, window, cx));
+                let key = origin.clone();
+                let view = cx.new(|cx| TreeView::new(spec, key, quick, file_opts, window, cx));
                 let title = view.read(cx).title();
-                Tab { title: title.into(), view: TabView::Tree(view) }
+                Tab { title: title.into(), view: TabView::Tree(view), origin: origin.clone() }
             }
         };
+        if let Some(o) = &origin {
+            state::push_recent(cx, o.clone());
+        }
         // Replace a lone start tab instead of stacking.
-        if self.tabs.len() == 1 && matches!(self.tabs[0].view, TabView::Start(_)) && !matches!(tab.view, TabView::Start(_)) {
+        if self.tabs.len() == 1
+            && matches!(self.tabs[0].view, TabView::Start(_))
+            && !matches!(tab.view, TabView::Start(_))
+        {
             self.tabs.clear();
         }
         self.tabs.push(tab);
@@ -187,6 +240,66 @@ impl Workspace {
         self.tabs[self.active].view.focus(window, cx);
         window.set_window_title(&format!("{} — fastdiff", self.tabs[self.active].title));
         cx.notify();
+    }
+
+    /// Open a stored comparison, or switch to its tab if it is already open.
+    fn open_origin(&mut self, origin: Origin, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(ix) = self.tabs.iter().position(|t| t.origin.as_ref() == Some(&origin)) {
+            self.activate(ix, window, cx);
+            return true;
+        }
+        match cli::resolve_origin(&origin) {
+            Ok(Request::Start) => false,
+            Ok(req) => {
+                self.open(req, Some(origin), window, cx);
+                true
+            }
+            Err(e) => {
+                let msg = format!("Cannot open {}: {e:#}", origin.describe());
+                window.push_notification(msg, cx);
+                false
+            }
+        }
+    }
+
+    /// Open the paths the user picked; one directory inside a git repository shows its
+    /// uncommitted changes.
+    fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let paths: Vec<String> = paths.into_iter().map(|p| p.display().to_string()).collect();
+        match paths.len() {
+            0 => {}
+            1 if !std::path::Path::new(&paths[0]).is_dir() => {
+                self.open(Request::Start, None, window, cx);
+                if let Some(Tab { view: TabView::Start(v), .. }) = self.tabs.last() {
+                    v.update(cx, |v, cx| v.prefill(&paths, window, cx));
+                }
+            }
+            n if n <= 3 => {
+                let origin = cli::origin(&Args { paths: paths.clone(), ..Default::default() });
+                if !self.open_origin(origin, window, cx) && paths.len() == 1 {
+                    self.open(Request::Start, None, window, cx);
+                    if let Some(Tab { view: TabView::Start(v), .. }) = self.tabs.last() {
+                        v.update(cx, |v, cx| v.prefill(&paths, window, cx));
+                    }
+                }
+            }
+            _ => window.push_notification("Pick at most three files or folders.", cx),
+        }
+    }
+
+    fn prompt_open(&mut self, files: bool, multiple: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files,
+            directories: !files,
+            multiple,
+            prompt: Some(if files { "Compare".into() } else { "Compare folders".into() }),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update_in(cx, |this, window, cx| this.open_paths(paths, window, cx));
+            }
+        })
+        .detach();
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -211,21 +324,24 @@ impl Workspace {
         self.activate(self.active, window, cx);
     }
 
-    fn step_file(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn step_file(&mut self, forward: bool, cx: &mut Context<Self>) {
         if let Some(Tab { view: TabView::Tree(tree), .. }) = self.tabs.get(self.active) {
             tree.update(cx, |t, cx| t.step_file(forward, cx));
-            let _ = window;
+        }
+    }
+
+    /// The file view of the active tab (directly or inside a tree comparison).
+    fn active_file_view(&self, cx: &App) -> Option<Entity<FileDiffView>> {
+        match self.tabs.get(self.active).map(|t| &t.view) {
+            Some(TabView::File(f)) => Some(f.clone()),
+            Some(TabView::Tree(t)) => t.read(cx).file_view().cloned(),
+            _ => None,
         }
     }
 
     /// Reload files of the active tab that changed on disk (on window activation).
     fn check_external_changes(&mut self, cx: &mut Context<Self>) {
-        let file = match self.tabs.get(self.active).map(|t| &t.view) {
-            Some(TabView::File(f)) => Some(f.clone()),
-            Some(TabView::Tree(t)) => t.read(cx).file_view().cloned(),
-            _ => None,
-        };
-        if let Some(f) = file {
+        if let Some(f) = self.active_file_view(cx) {
             f.update(cx, |f, cx| f.check_external_changes(cx));
         }
     }
@@ -238,10 +354,67 @@ impl Workspace {
         }
     }
 
+    fn add_bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.active_file_view(cx).and_then(|f| f.read(cx).bookmark_draft());
+        match draft {
+            Some(d) => bookmarks::open_add(d, window, cx),
+            None => window.push_notification("Open a file comparison to add a bookmark.", cx),
+        }
+    }
+
+    pub fn goto_bookmark(&mut self, b: &Bookmark, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open_origin(b.origin.clone(), window, cx) {
+            return;
+        }
+        match self.tabs.get(self.active).map(|t| &t.view) {
+            Some(TabView::File(f)) => {
+                f.update(cx, |f, cx| f.goto_line(b.pane, b.line, cx));
+                window.focus(&f.focus_handle(cx), cx);
+            }
+            Some(TabView::Tree(t)) => {
+                if let Some(file) = &b.file {
+                    let (file, pane, line) = (file.clone(), b.pane, b.line);
+                    t.update(cx, |t, cx| t.reveal(file, pane, line, cx));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.tabs.get(self.active).map(|t| t.title.clone()).unwrap_or_default();
+        TitleBar::new().child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .pr_2()
+                .child(self.menu_bar.clone())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_center()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(title),
+                )
+                .child(
+                    Button::new("settings")
+                        .icon(IconName::Settings)
+                        .ghost()
+                        .small()
+                        .tooltip("Settings (Ctrl+,)")
+                        .on_click(cx.listener(|_, _, window, cx| settings_dialog::open(window, cx))),
+                ),
+        )
+    }
+
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         h_flex()
-            .h(px(32.0))
+            .h(gpui::rems(2.1))
             .bg(theme.tab_bar)
             .border_b_1()
             .border_color(theme.border)
@@ -250,13 +423,16 @@ impl Workspace {
                 h_flex()
                     .id(("tab", i))
                     .h_full()
-                    .px_3()
+                    .pl_3()
+                    .pr_1()
                     .gap_2()
                     .max_w(px(420.0))
                     .text_sm()
                     .border_r_1()
                     .border_color(theme.border)
-                    .when(active, |el| el.bg(theme.tab_active).text_color(theme.tab_active_foreground))
+                    .when(active, |el| {
+                        el.bg(theme.tab_active).text_color(theme.tab_active_foreground).border_b_2().border_color(theme.primary)
+                    })
                     .when(!active, |el| el.text_color(theme.tab_foreground).hover(|s| s.bg(theme.list_hover)))
                     .on_click(cx.listener(move |this, _, window, cx| this.activate(i, window, cx)))
                     .child(div().truncate().child(tab.title.clone()))
@@ -277,23 +453,94 @@ impl Workspace {
                     .ghost()
                     .xsmall()
                     .ml_1()
-                    .tooltip("New comparison")
-                    .on_click(cx.listener(|this, _, window, cx| this.open(Request::Start, window, cx))),
+                    .tooltip("New comparison (Ctrl+N)")
+                    .on_click(cx.listener(|this, _, window, cx| this.open(Request::Start, None, window, cx))),
             )
+    }
+
+    /// Ctrl+wheel zooms; it is caught in the capture phase so lists and the diff do not scroll.
+    fn zoom_listener(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let this = this.clone();
+                window.on_mouse_event(move |ev: &ScrollEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || !ev.modifiers.control || !bounds.contains(&ev.position) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let dy = match ev.delta {
+                        ScrollDelta::Lines(p) => p.y * 40.0,
+                        ScrollDelta::Pixels(p) => f32::from(p.y),
+                    };
+                    let steps = this
+                        .update(cx, |this, _| {
+                            this.zoom_acc += dy;
+                            let steps = (this.zoom_acc / 40.0).trunc();
+                            this.zoom_acc -= steps * 40.0;
+                            steps as i32
+                        })
+                        .unwrap_or(0);
+                    if steps != 0 {
+                        state::zoom(cx, steps);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
     }
 }
 
+fn show_shortcuts(window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, |dialog, _, cx| {
+        let theme = cx.theme();
+        dialog.title("Keyboard Shortcuts").w(px(640.0)).child(
+            v_flex().gap_1().children(SHORTCUTS.iter().map(|(keys, what)| {
+                h_flex()
+                    .gap_4()
+                    .text_sm()
+                    .child(div().w(px(300.0)).flex_none().font_family(theme.mono_font_family.clone()).child(*keys))
+                    .child(div().text_color(theme.muted_foreground).child(*what))
+            })),
+        )
+    });
+}
+
+fn show_about(window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, |dialog, _, cx| {
+        let theme = cx.theme();
+        dialog.title("About fastdiff").w(px(460.0)).child(
+            v_flex()
+                .gap_2()
+                .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("fastdiff {}", env!("CARGO_PKG_VERSION"))))
+                .child("Fast comparison of files, folders and git revisions.")
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Config: {}", config::config_dir().display())),
+                )
+                .child(div().text_xs().text_color(theme.muted_foreground).child("MIT OR Apache-2.0")),
+        )
+    });
+}
+
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(state::rem_size(state::settings(cx)));
         let content = self.tabs.get(self.active).map(|t| t.view.element());
         v_flex()
             .id("workspace")
             .key_context("Workspace")
+            .relative()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_action(cx.listener(|this, _: &NextFile, window, cx| this.step_file(true, window, cx)))
-            .on_action(cx.listener(|this, _: &PrevFile, window, cx| this.step_file(false, window, cx)))
+            .font_family(cx.theme().font_family.clone())
+            .on_action(cx.listener(|this, _: &NextFile, _, cx| this.step_file(true, cx)))
+            .on_action(cx.listener(|this, _: &PrevFile, _, cx| this.step_file(false, cx)))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.active, window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
@@ -304,7 +551,48 @@ impl Render for Workspace {
                 let n = this.tabs.len().max(1);
                 this.activate((this.active + n - 1) % n, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &NewComparison, window, cx| this.open(Request::Start, None, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenFiles, window, cx| this.prompt_open(true, true, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenFolders, window, cx| this.prompt_open(false, true, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenRepository, window, cx| this.prompt_open(false, false, window, cx)))
+            .on_action(cx.listener(|this, a: &OpenRecent, window, cx| {
+                if let Some(o) = state::recent(cx).get(a.0).cloned() {
+                    this.open_origin(o, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, a: &OpenBookmark, window, cx| {
+                if let Some(b) = state::bookmarks(cx).get(a.0).cloned() {
+                    this.goto_bookmark(&b, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AddBookmark, window, cx| this.add_bookmark(window, cx)))
+            .on_action(cx.listener(|_, _: &ManageBookmarks, window, cx| {
+                bookmarks::open_manage(cx.entity().downgrade(), window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &OpenSettings, window, cx| settings_dialog::open(window, cx)))
+            .on_action(cx.listener(|_, _: &OpenConfigFolder, _, cx| {
+                let dir = config::config_dir();
+                let _ = std::fs::create_dir_all(dir.join("themes"));
+                cx.open_with_system(&dir);
+            }))
+            .on_action(cx.listener(|_, _: &ZoomIn, _, cx| state::zoom(cx, 1)))
+            .on_action(cx.listener(|_, _: &ZoomOut, _, cx| state::zoom(cx, -1)))
+            .on_action(cx.listener(|_, _: &ZoomReset, _, cx| state::zoom(cx, 0)))
+            .on_action(cx.listener(|_, _: &ThemeSystem, _, cx| {
+                state::update_settings(cx, |s| s.theme_mode = config::ThemeMode::System)
+            }))
+            .on_action(cx.listener(|_, _: &ThemeLight, _, cx| {
+                state::update_settings(cx, |s| s.theme_mode = config::ThemeMode::Light)
+            }))
+            .on_action(cx.listener(|_, _: &ThemeDark, _, cx| {
+                state::update_settings(cx, |s| s.theme_mode = config::ThemeMode::Dark)
+            }))
+            .on_action(cx.listener(|_, _: &ToggleBlur, _, cx| state::update_settings(cx, |s| s.blur = !s.blur)))
+            .on_action(cx.listener(|_, _: &ShowShortcuts, window, cx| show_shortcuts(window, cx)))
+            .on_action(cx.listener(|_, _: &About, window, cx| show_about(window, cx)))
+            .child(self.render_title_bar(cx))
             .when(self.tabs.len() > 1, |el| el.child(self.render_tabs(cx)))
             .child(div().flex_1().min_h_0().children(content))
+            .child(self.zoom_listener(cx))
     }
 }

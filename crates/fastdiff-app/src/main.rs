@@ -1,6 +1,7 @@
 //! fastdiff: fast directory, file and git ref comparison.
 
 mod cli;
+mod config;
 mod headless;
 mod input;
 mod ui;
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    ui::run(request, args);
+    let origin = (!matches!(request, input::Request::Start)).then(|| cli::origin(&args));
+    ui::run(request, origin, args);
     ExitCode::SUCCESS
 }

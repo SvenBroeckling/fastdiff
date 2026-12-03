@@ -6,7 +6,6 @@ use gpui_component::ActiveTheme as _;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DiffColors {
-    pub bg: Hsla,
     pub fg: Hsla,
     pub muted_fg: Hsla,
     pub filler: Hsla,
@@ -28,33 +27,29 @@ pub struct DiffColors {
     pub viewport: Hsla,
 }
 
-fn h(deg: f32) -> f32 {
-    deg / 360.0
-}
-
 impl DiffColors {
+    /// Diff colors from the active theme's green/red/blue/yellow/magenta, as translucent tints
+    /// so they sit on any theme background (and on a translucent window).
     pub fn get(cx: &App) -> Self {
         let theme = cx.theme();
         let dark = theme.mode.is_dark();
-        let (l_bg, l_strong, s) = if dark { (0.24, 0.36, 0.50) } else { (0.91, 0.79, 0.65) };
-        let c = |deg: f32| hsla(h(deg), s, l_bg, 1.0);
-        let cs = |deg: f32| hsla(h(deg), s + 0.1, l_strong, 1.0);
+        let (weak, strong) = if dark { (0.17, 0.36) } else { (0.16, 0.34) };
+        let tint = |c: Hsla, a: f32| Hsla { a, ..c };
         Self {
-            bg: theme.background,
             fg: theme.foreground,
             muted_fg: theme.muted_foreground,
             filler: if dark { hsla(0., 0., 0.5, 0.07) } else { hsla(0., 0., 0.2, 0.05) },
-            fold_bg: if dark { hsla(h(220.), 0.15, 0.17, 1.0) } else { hsla(h(220.), 0.2, 0.94, 1.0) },
+            fold_bg: tint(theme.muted, if dark { 0.55 } else { 0.7 }),
             ignored: if dark { hsla(0., 0., 0.5, 0.12) } else { hsla(0., 0., 0.4, 0.08) },
-            add: c(135.),
-            add_strong: cs(135.),
-            del: c(355.),
-            del_strong: cs(355.),
-            modi: c(212.),
-            modi_strong: cs(212.),
-            conflict: c(25.),
-            conflict_strong: cs(25.),
-            both: c(275.),
+            add: tint(theme.green, weak),
+            add_strong: tint(theme.green, strong),
+            del: tint(theme.red, weak),
+            del_strong: tint(theme.red, strong),
+            modi: tint(theme.blue, weak),
+            modi_strong: tint(theme.blue, strong),
+            conflict: tint(theme.yellow, weak + 0.04),
+            conflict_strong: tint(theme.yellow, strong + 0.06),
+            both: tint(theme.magenta, strong),
             accent: theme.primary,
             selection: theme.selection,
             border: theme.border,
@@ -97,14 +92,15 @@ impl DiffColors {
 
     /// Marker color in the overview map and link strip.
     pub fn marker(&self, kind: RowKind) -> Hsla {
-        match kind {
+        let solid = |c: Hsla| Hsla { a: 0.85, ..c };
+        solid(match kind {
             RowKind::Insert => self.add_strong,
             RowKind::Delete => self.del_strong,
             RowKind::Replace | RowKind::LeftChange | RowKind::RightChange => self.modi_strong,
             RowKind::Conflict => self.conflict_strong,
             RowKind::BothSame => self.both,
-            RowKind::IgnoredDiff => self.ignored,
-            RowKind::Equal | RowKind::Fold(_) => self.overview_bg,
-        }
+            RowKind::IgnoredDiff => return self.ignored,
+            RowKind::Equal | RowKind::Fold(_) => return self.overview_bg,
+        })
     }
 }

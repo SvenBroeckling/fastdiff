@@ -31,11 +31,12 @@ use super::actions::*;
 use super::colors::DiffColors;
 use super::syntax;
 use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
+use super::state;
+use crate::config::{Bookmark, Origin};
 use crate::input::FileSpec;
 
 const OVERVIEW_W: f32 = 14.0;
 const LINK_W: f32 = 22.0;
-const TAB_WIDTH: usize = 4;
 /// Lines longer than this get no intra-line diff.
 const INLINE_MAX: usize = 4000;
 
@@ -91,6 +92,51 @@ fn change_spans(align: &Alignment) -> Vec<Span> {
         spans.push(Span { start, end, kind: first.kind });
     }
     spans
+}
+
+/// Turn a 2-way side-by-side alignment into an inline (unified) one: each change becomes its
+/// removed lines followed by its added lines. Returns the alignment, the source row in `base`
+/// of every row, and for rows from a replace the partner line on the other side (for the
+/// intra-line diff).
+fn unify(base: &Alignment) -> (Alignment, Vec<u32>, Vec<Option<u32>>) {
+    let n = base.rows.len();
+    let mut rows = Vec::with_capacity(n + n / 8);
+    let mut src = Vec::with_capacity(n + n / 8);
+    let mut partners = Vec::with_capacity(n + n / 8);
+    let mut change_rows = Vec::new();
+    let is_change = |k: RowKind| matches!(k, RowKind::Replace | RowKind::Insert | RowKind::Delete);
+    let mut i = 0;
+    while i < n {
+        let r = base.rows[i];
+        if !is_change(r.kind) {
+            rows.push(r);
+            src.push(i as u32);
+            partners.push(None);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && base.rows[i].chunk == r.chunk && is_change(base.rows[i].kind) {
+            i += 1;
+        }
+        change_rows.push(rows.len() as u32);
+        for (side, kind) in [(0usize, RowKind::Delete), (1, RowKind::Insert)] {
+            for (j, &br) in base.rows.iter().enumerate().take(i).skip(start) {
+                if let Some(l) = br.lines[side] {
+                    let mut lines = [None; 3];
+                    lines[side] = Some(l);
+                    rows.push(fastdiff_core::AlignedRow { lines, kind, chunk: br.chunk });
+                    src.push(j as u32);
+                    partners.push(if br.kind == RowKind::Replace { br.lines[1 - side] } else { None });
+                }
+            }
+        }
+    }
+    let mut a = Alignment::default();
+    a.panes = 2;
+    a.rows = rows;
+    a.change_rows = change_rows;
+    (a, src, partners)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -167,6 +213,18 @@ pub struct FileDiffView {
     highlighters: Rc<Vec<Option<SyntaxHighlighter>>>,
     stamps: Vec<Option<(u64, std::time::SystemTime)>>,
     restore_scroll: Option<f32>,
+    /// Inline (unified) layout instead of side by side; 2-way only.
+    unified: bool,
+    /// The side-by-side alignment; `align` is derived from it in inline mode.
+    base_align: Arc<Alignment>,
+    /// Inline mode: source row in `base_align` of each row of `align`.
+    unified_src: Arc<Vec<u32>>,
+    /// Inline mode: partner line on the other side, for rows that come from a replace.
+    partners: Arc<Vec<Option<u32>>>,
+    /// Comparison and file (inside a tree) this view shows, for bookmarks.
+    bookmark_key: Option<(Origin, Option<String>)>,
+    /// Line to show once the files are loaded.
+    pending_line: Option<(usize, u32)>,
 }
 
 /// Size and mtime of the local files behind `specs` (None for non-local sides).
@@ -199,8 +257,8 @@ impl FileDiffView {
             error: None,
             loading: true,
             opts,
-            fold: false,
-            context: 3,
+            fold: state::settings(cx).fold_unchanged,
+            context: state::settings(cx).context_lines,
             scroll_y: 0.0,
             scroll_x: 0.0,
             current: None,
@@ -213,7 +271,14 @@ impl FileDiffView {
             highlighters: Rc::new(Vec::new()),
             stamps: Vec::new(),
             restore_scroll: None,
+            unified: false,
+            base_align: Arc::new(Alignment::default()),
+            unified_src: Arc::new(Vec::new()),
+            partners: Arc::new(Vec::new()),
+            bookmark_key: None,
+            pending_line: None,
         };
+        this.unified = state::settings(cx).inline_view && this.specs.len() == 2;
         this.reload(cx);
         this
     }
@@ -343,6 +408,10 @@ impl FileDiffView {
             self.scroll_y = y.min(self.max_scroll());
             return;
         }
+        if let Some((pane, line)) = self.pending_line.take() {
+            self.show_line(pane, line);
+            return;
+        }
         // Jump to the first change.
         self.current = None;
         if !self.spans.is_empty() {
@@ -354,9 +423,133 @@ impl FileDiffView {
 
     fn realign(&mut self) {
         let Some(model) = &self.model else { return };
-        let align = model.alignment(self.fold.then_some(self.context));
-        self.spans = Arc::new(change_spans(&align));
-        self.align = Arc::new(align);
+        self.base_align = Arc::new(model.alignment(self.fold.then_some(self.context)));
+        self.derive_display();
+    }
+
+    /// Recompute the displayed alignment from `base_align` (inline or side by side).
+    fn derive_display(&mut self) {
+        if self.is_unified() {
+            let (a, src, partners) = unify(&self.base_align);
+            self.align = Arc::new(a);
+            self.unified_src = Arc::new(src);
+            self.partners = Arc::new(partners);
+        } else {
+            self.align = self.base_align.clone();
+            self.unified_src = Arc::new(Vec::new());
+            self.partners = Arc::new(Vec::new());
+        }
+        self.spans = Arc::new(change_spans(&self.align));
+    }
+
+    fn is_unified(&self) -> bool {
+        self.unified && self.specs.len() == 2
+    }
+
+    fn toggle_unified(&mut self, cx: &mut Context<Self>) {
+        if self.specs.len() != 2 {
+            return;
+        }
+        let top = self.top_line();
+        self.unified = !self.unified;
+        self.derive_display();
+        if let Some((pane, line)) = top {
+            self.scroll_y = self.display_row_for_line(pane, line) as f32;
+        }
+        self.set_scroll(self.scroll_y);
+        self.current = None;
+        self.selection = None;
+        cx.notify();
+    }
+
+    /// Display row showing `line` of `pane` (or the fold that hides it).
+    fn display_row_for_line(&self, pane: usize, line: u32) -> usize {
+        if !self.is_unified() {
+            return self.align.row_for_line(pane, line);
+        }
+        let rows = &self.align.rows;
+        let mut best = 0;
+        for (i, r) in rows.iter().enumerate() {
+            match (r.kind, r.lines[pane]) {
+                (RowKind::Fold(n), Some(l)) if line >= l && line < l + n => return i,
+                (_, Some(l)) if l == line => return i,
+                (_, Some(l)) if l < line => best = i,
+                (_, Some(_)) => break,
+                _ => {}
+            }
+        }
+        best
+    }
+
+    /// First (pane, line) visible at the top of the viewport.
+    fn top_line(&self) -> Option<(usize, u32)> {
+        let row = self.align.rows.get(self.scroll_y as usize)?;
+        row.lines.iter().enumerate().find_map(|(i, l)| l.map(|l| (i, l)))
+    }
+
+    /// (pane, line) a new bookmark points at: the selection, else the line a third down the view.
+    fn bookmark_target(&self) -> Option<(usize, u32)> {
+        let row_line = |row: u32, prefer: Option<usize>| -> Option<(usize, u32)> {
+            let r = self.align.rows.get(row as usize)?;
+            if let Some(p) = prefer
+                && let Some(l) = r.lines[p] {
+                    return Some((p, l));
+                }
+            r.lines.iter().enumerate().rev().find_map(|(i, l)| l.map(|l| (i, l)))
+        };
+        if let Some(sel) = self.selection {
+            let pane = if self.is_unified() { None } else { Some(sel.pane) };
+            return row_line(sel.head, pane);
+        }
+        let probe = (self.scroll_y + self.metrics.get().visible_rows() / 3.0) as u32;
+        row_line(probe.min(self.align.rows.len().saturating_sub(1) as u32), None)
+    }
+
+    pub fn set_bookmark_key(&mut self, origin: Option<Origin>, file: Option<String>) {
+        self.bookmark_key = origin.map(|o| (o, file));
+    }
+
+    /// A bookmark for the current line, named `file:line`; None without a stored comparison.
+    pub fn bookmark_draft(&self) -> Option<Bookmark> {
+        let (origin, file) = self.bookmark_key.clone()?;
+        let (pane, line) = self.bookmark_target()?;
+        let shown = file.clone().unwrap_or_else(|| self.labels.get(pane).cloned().unwrap_or_default());
+        let short = shown.rsplit(['/', '\\']).next().unwrap_or(&shown).to_string();
+        Some(Bookmark { id: crate::config::new_id(), name: format!("{short}:{}", line + 1), origin, file, pane, line })
+    }
+
+    /// Lines of this view that carry a bookmark, per pane.
+    fn bookmarked_lines(&self, cx: &App) -> Vec<Vec<u32>> {
+        let mut out = vec![Vec::new(); self.specs.len()];
+        let Some((origin, file)) = &self.bookmark_key else { return out };
+        for b in state::bookmarks(cx) {
+            if &b.origin == origin && &b.file == file && b.pane < out.len() {
+                out[b.pane].push(b.line);
+            }
+        }
+        out
+    }
+
+    /// Scroll to `line` of `pane` and select it (now, or once loaded).
+    pub fn goto_line(&mut self, pane: usize, line: u32, cx: &mut Context<Self>) {
+        if self.model.is_none() || self.loading {
+            self.pending_line = Some((pane, line));
+            return;
+        }
+        self.show_line(pane, line);
+        cx.notify();
+    }
+
+    fn show_line(&mut self, pane: usize, line: u32) {
+        let row = self.display_row_for_line(pane, line);
+        if matches!(self.align.rows.get(row).map(|r| r.kind), Some(RowKind::Fold(_))) {
+            self.expand_fold_row(row);
+        }
+        let row = self.display_row_for_line(pane, line) as u32;
+        let vis = self.metrics.get().visible_rows();
+        self.current = None;
+        self.selection = Some(Selection { pane: if self.is_unified() { 0 } else { pane }, anchor: row, head: row });
+        self.set_scroll(row as f32 - vis / 3.0);
     }
 
     fn max_scroll(&self) -> f32 {
@@ -423,20 +616,36 @@ impl FileDiffView {
         let top = self.align.rows.get(self.scroll_y as usize).copied();
         self.fold = !self.fold;
         self.realign();
-        if let Some(top) = top {
-            if let Some((pane, line)) = top.lines.iter().enumerate().find_map(|(i, l)| l.map(|l| (i, l))) {
-                self.scroll_y = self.align.row_for_line(pane, line) as f32;
+        if let Some(top) = top
+            && let Some((pane, line)) = top.lines.iter().enumerate().find_map(|(i, l)| l.map(|l| (i, l))) {
+                self.scroll_y = self.display_row_for_line(pane, line) as f32;
             }
-        }
         self.set_scroll(self.scroll_y);
         self.current = None;
         cx.notify();
     }
 
     fn expand_fold(&mut self, row: usize, cx: &mut Context<Self>) {
-        let align = Arc::make_mut(&mut self.align);
-        align.expand_fold(row);
-        self.spans = Arc::new(change_spans(&self.align));
+        self.expand_fold_row(row);
+        cx.notify();
+    }
+
+    fn expand_fold_row(&mut self, row: usize) {
+        let base_row = if self.is_unified() {
+            match self.unified_src.get(row) {
+                Some(&r) => r as usize,
+                None => return,
+            }
+        } else {
+            row
+        };
+        Arc::make_mut(&mut self.base_align).expand_fold(base_row);
+        self.derive_display();
+    }
+
+    fn toggle_option(&mut self, f: impl FnOnce(&mut DiffOptions), cx: &mut Context<Self>) {
+        f(&mut self.opts);
+        self.rediff(cx);
         cx.notify();
     }
 
@@ -453,10 +662,17 @@ impl FileDiffView {
 
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
         let (Some(sel), Some(model)) = (self.selection, &self.model) else { return };
-        let file = &model.files[sel.pane];
         let mut out = String::new();
         for r in sel.rows() {
             let Some(row) = self.align.rows.get(r as usize) else { break };
+            // Inline mode: the side the row shows (removed lines are only on the left).
+            let pane = if self.is_unified() {
+                if row.lines[1].is_some() && row.kind != RowKind::Delete { 1 } else { 0 }
+            } else {
+                sel.pane
+            };
+            let file = &model.files[pane];
+            let sel = Selection { pane, ..sel };
             match row.kind {
                 RowKind::Fold(n) => {
                     if let Some(l) = row.lines[sel.pane] {
@@ -478,6 +694,9 @@ impl FileDiffView {
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if ev.modifiers.control {
+            return;
+        }
         let m = self.metrics.get();
         let d = ev.delta.pixel_delta(px(m.row_h.max(1.0)));
         let (mut dx, dy) = (f32::from(d.x), f32::from(d.y));
@@ -502,12 +721,11 @@ impl FileDiffView {
         }
         if let Some((pane, row)) = m.hit(ev.position, self.scroll_y) {
             let row = row as u32;
-            if let Some(r) = self.align.rows.get(row as usize) {
-                if matches!(r.kind, RowKind::Fold(_)) {
+            if let Some(r) = self.align.rows.get(row as usize)
+                && matches!(r.kind, RowKind::Fold(_)) {
                     self.expand_fold(row as usize, cx);
                     return;
                 }
-            }
             if row as usize >= self.align.rows.len() {
                 self.selection = None;
             } else if ev.modifiers.shift {
@@ -535,12 +753,11 @@ impl FileDiffView {
             let y = f32::from(ev.position.y) - f32::from(m.bounds.origin.y);
             let row = (self.scroll_y + y / m.row_h.max(1.0)).max(0.0) as u32;
             let row = row.min(self.align.rows.len().saturating_sub(1) as u32);
-            if let Some(sel) = &mut self.selection {
-                if sel.head != row {
+            if let Some(sel) = &mut self.selection
+                && sel.head != row {
                     sel.head = row;
                     cx.notify();
                 }
-            }
         }
     }
 
@@ -636,6 +853,17 @@ impl FileDiffView {
                 )
             })
             .child(div().flex_1())
+            .when(self.specs.len() == 2, |el| {
+                el.child(
+                    Button::new("layout")
+                        .label(if self.unified { "Inline" } else { "Side by side" })
+                        .icon(if self.unified { gpui_component::IconName::Menu } else { gpui_component::IconName::PanelLeft })
+                        .ghost()
+                        .small()
+                        .tooltip("Side by side or inline view (Ctrl+Shift+I)")
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_unified(cx))),
+                )
+            })
             .child(
                 Button::new("fold")
                     .label(if self.fold { "Show all" } else { "Changes only" })
@@ -660,9 +888,7 @@ impl FileDiffView {
                     .small()
                     .toggled(self.opts.ignore_eol)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.opts.ignore_eol = !this.opts.ignore_eol;
-                        this.rediff(cx);
-                        cx.notify();
+                        this.toggle_option(|o| o.ignore_eol = !o.ignore_eol, cx)
                     })),
             )
             .child(
@@ -672,9 +898,7 @@ impl FileDiffView {
                     .small()
                     .toggled(self.opts.ignore_case)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.opts.ignore_case = !this.opts.ignore_case;
-                        this.rediff(cx);
-                        cx.notify();
+                        this.toggle_option(|o| o.ignore_case = !o.ignore_case, cx)
                     })),
             )
             .child(
@@ -684,9 +908,7 @@ impl FileDiffView {
                     .small()
                     .toggled(self.opts.ignore_blank_lines)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.opts.ignore_blank_lines = !this.opts.ignore_blank_lines;
-                        this.rediff(cx);
-                        cx.notify();
+                        this.toggle_option(|o| o.ignore_blank_lines = !o.ignore_blank_lines, cx)
                     })),
             )
     }
@@ -694,10 +916,16 @@ impl FileDiffView {
     fn render_headers(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let mut row = h_flex().w_full().border_b_1().border_color(theme.border).bg(theme.title_bar);
+        let unified = self.is_unified();
         for (i, label) in self.labels.iter().enumerate() {
-            if i > 0 {
+            if i > 0 && !unified {
                 row = row.child(div().w(px(LINK_W)).flex_none());
             }
+            // "source  ·  path": the source (revision, folder) muted, the path in front.
+            let (source, path) = match label.split_once("  ·  ") {
+                Some((a, b)) => (Some(a.to_string()), b.to_string()),
+                None => (None, label.clone()),
+            };
             let info = self.model.as_ref().map(|m| {
                 let f = &m.files[i];
                 if f.is_binary() {
@@ -714,18 +942,23 @@ impl FileDiffView {
                     format!("{} lines · {} {}{}", f.line_count(), f.encoding_name(), eol, nl)
                 }
             });
+            let side_color = if unified { if i == 0 { theme.red } else { theme.green } } else { theme.foreground };
             row = row.child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .px_2()
+                    .px_3()
                     .py_1()
                     .child(
-                        div()
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
                             .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(label.clone()),
+                            .when(unified, |el| el.child(div().text_color(side_color).child(if i == 0 { "−" } else { "+" })))
+                            .when_some(source, |el, src| {
+                                el.child(div().flex_none().max_w(px(260.0)).truncate().text_color(theme.muted_foreground).child(src))
+                            })
+                            .child(div().min_w_0().truncate().child(path)),
                     )
                     .when_some(info, |el, info| {
                         el.child(div().text_xs().text_color(theme.muted_foreground).truncate().child(info))
@@ -739,10 +972,19 @@ impl FileDiffView {
 impl Render for FileDiffView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = DiffColors::get(cx);
+        let settings = state::settings(cx).clone();
+        let marks = self.bookmarked_lines(cx);
         let theme = cx.theme();
         let font_family = theme.mono_font_family.clone();
         let font_size = theme.mono_font_size;
         let snapshot = PaintState {
+            unified: self.is_unified(),
+            partners: self.partners.clone(),
+            marks,
+            tab_width: settings.tab_width as usize,
+            line_height: settings.line_height,
+            inline_highlighting: settings.inline_highlighting,
+            syntax: settings.syntax_highlighting,
             model: self.model.clone(),
             align: self.align.clone(),
             spans: self.spans.clone(),
@@ -768,8 +1010,7 @@ impl Render for FileDiffView {
                 .text_color(theme.muted_foreground)
                 .child("Loading…")
                 .into_any_element()
-        } else if self.model.as_ref().is_some_and(|m| m.files.iter().any(|f| f.is_binary())) {
-            let m = self.model.as_ref().unwrap();
+        } else if let Some(m) = self.model.as_ref().filter(|m| m.files.iter().any(|f| f.is_binary())) {
             let same = m.files.iter().all(|f| f.byte_len() == m.files[0].byte_len())
                 && m.diff2.as_ref().is_some_and(|d| d.identical());
             div()
@@ -803,7 +1044,6 @@ impl Render for FileDiffView {
             .key_context("FileDiff")
             .track_focus(&self.focus)
             .size_full()
-            .bg(theme.background)
             .on_action(cx.listener(|this, _: &NextChange, _, cx| {
                 this.next_change(cx);
             }))
@@ -839,6 +1079,12 @@ impl Render for FileDiffView {
             .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy_selection(cx)))
             .on_action(cx.listener(|this, _: &ToggleFold, _, cx| this.toggle_fold(cx)))
             .on_action(cx.listener(|this, _: &CycleWhitespace, _, cx| this.cycle_whitespace(cx)))
+            .on_action(cx.listener(|this, _: &ToggleIgnoreEol, _, cx| this.toggle_option(|o| o.ignore_eol = !o.ignore_eol, cx)))
+            .on_action(cx.listener(|this, _: &ToggleIgnoreCase, _, cx| this.toggle_option(|o| o.ignore_case = !o.ignore_case, cx)))
+            .on_action(cx.listener(|this, _: &ToggleIgnoreBlank, _, cx| {
+                this.toggle_option(|o| o.ignore_blank_lines = !o.ignore_blank_lines, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleInline, _, cx| this.toggle_unified(cx)))
             .child(self.render_toolbar(cx))
             .child(self.render_headers(cx))
             .child(body)
@@ -847,6 +1093,14 @@ impl Render for FileDiffView {
 
 /// Everything the painter needs, captured at render time.
 struct PaintState {
+    unified: bool,
+    partners: Arc<Vec<Option<u32>>>,
+    /// Bookmarked lines per pane.
+    marks: Vec<Vec<u32>>,
+    tab_width: usize,
+    line_height: f32,
+    inline_highlighting: bool,
+    syntax: bool,
     model: Option<Arc<DiffModel>>,
     align: Arc<Alignment>,
     spans: Arc<Vec<Span>>,
@@ -881,6 +1135,7 @@ fn display_line(
     ranges: &[Range<usize>],
     colors: &[(Range<usize>, Hsla)],
     default: Hsla,
+    tab_width: usize,
 ) -> DisplayLine {
     let col_end = col_start + cols;
     let mut text = String::with_capacity(cols.min(line.len()) + 8);
@@ -900,7 +1155,7 @@ fn display_line(
         if col >= col_end {
             break;
         }
-        let w = if ch == '\t' { TAB_WIDTH - col % TAB_WIDTH } else { 1 };
+        let w = if ch == '\t' { tab_width - col % tab_width } else { 1 };
         if col + w > col_start {
             while ci < colors.len() && colors[ci].0.end <= bi {
                 ci += 1;
@@ -940,14 +1195,13 @@ fn display_line(
                 if open.is_none() && ranges[ri].start <= bi {
                     open = Some(col);
                 }
-                if let Some(s) = open {
-                    if ranges[ri].end <= bi {
+                if let Some(s) = open
+                    && ranges[ri].end <= bi {
                         close(s, col, &mut highlights);
                         open = None;
                         ri += 1;
                         continue;
                     }
-                }
                 break;
             }
             if ri >= ranges.len() || col >= col_end {
@@ -956,7 +1210,7 @@ fn display_line(
                 }
                 break;
             }
-            col += if ch == '\t' { TAB_WIDTH - col % TAB_WIDTH } else { 1 };
+            col += if ch == '\t' { tab_width - col % tab_width } else { 1 };
         }
     }
     DisplayLine { text, highlights, runs }
@@ -972,13 +1226,16 @@ impl PaintState {
             .advance(font_id, self.font_size, 'm')
             .map(|s| f32::from(s.width))
             .unwrap_or(f32::from(self.font_size) * 0.6);
-        let row_h = (f32::from(self.font_size) * 1.45).round();
-        let panes = self.panes;
+        let row_h = (f32::from(self.font_size) * self.line_height).round();
+        let unified = self.unified;
+        let panes = if unified { 1 } else { self.panes };
         let width = f32::from(bounds.size.width);
         let pane_w = ((width - OVERVIEW_W - LINK_W * (panes as f32 - 1.0)) / panes as f32).max(10.0);
         let max_lines = model.files.iter().map(|f| f.line_count()).max().unwrap_or(0);
         let digits = (max_lines.max(1) as f32).log10().floor() as usize + 1;
-        let gutter_w = (digits as f32 + 1.5) * char_w;
+        // Line numbers sit right-aligned with room on both sides, like an IDE gutter.
+        let num_w = (digits as f32 + 2.0) * char_w;
+        let gutter_w = if unified { 2.0 * num_w + 2.0 * char_w } else { num_w + char_w };
         let metrics = Metrics { bounds, row_h, pane_w, panes };
         self.metrics.set(metrics);
 
@@ -988,12 +1245,10 @@ impl PaintState {
         let frac = self.scroll_y - first as f32;
         let visible = (f32::from(bounds.size.height) / row_h).ceil() as usize + 1;
         let last = (first + visible).min(rows.len());
-        let text_w = (pane_w - gutter_w - 6.0).max(0.0);
+        let text_w = (pane_w - gutter_w).max(0.0);
         let col_start = (self.scroll_x / char_w).floor() as usize;
         let cols = (text_w / char_w).ceil() as usize + 2;
         let x_shift = -(self.scroll_x - col_start as f32 * char_w);
-
-        window.paint_quad(fill(bounds, c.bg));
 
         let run = |len: usize, color: Hsla| TextRun {
             len,
@@ -1003,6 +1258,13 @@ impl PaintState {
             underline: None,
             strikethrough: None,
         };
+        let paint_num = |window: &mut Window, cx: &mut App, num: u32, right: f32, y: f32, color: Hsla| {
+            let s = (num + 1).to_string();
+            let shaped = text_system.shape_line(s.clone().into(), self.font_size, &[run(s.len(), color)], None);
+            let x = right - f32::from(shaped.width);
+            let _ = shaped.paint(point(px(x), px(y)), px(row_h), TextAlign::Left, None, window, cx);
+        };
+        let marked = |pane: usize, line: u32| self.marks.get(pane).is_some_and(|m| m.contains(&line));
 
         for (vi, ri) in (first..last).enumerate() {
             let row = rows[ri];
@@ -1019,8 +1281,55 @@ impl PaintState {
                 continue;
             }
 
-            // Inline diff for changed rows with lines on both sides (vs base in 3-way).
-            let inline = self.inline_ranges(&model, row);
+            if unified {
+                // One column: old and new line numbers, a +/− sign, then the text of the side
+                // the row shows (removed lines from the left file, everything else from the right).
+                let side = if row.kind == RowKind::Delete || row.lines[1].is_none() { 0 } else { 1 };
+                let Some(line) = row.lines[side] else { continue };
+                let x0 = metrics.pane_x(0);
+                if let Some(bg) = c.cell_bg(row.kind, true, side, 2) {
+                    window.paint_quad(fill(row_bounds(x0, pane_w), bg));
+                }
+                if self.selection.is_some_and(|sel| sel.rows().contains(&(ri as u32))) {
+                    window.paint_quad(fill(row_bounds(x0, pane_w), c.selection));
+                }
+                if row.lines.iter().enumerate().any(|(p, l)| l.is_some_and(|l| marked(p, l))) {
+                    window.paint_quad(fill(row_bounds(x0, 3.0), c.accent));
+                }
+                if let Some(l) = row.lines[0] {
+                    paint_num(window, cx, l, x0 + num_w - char_w, y, c.muted_fg);
+                }
+                if let Some(l) = row.lines[1] {
+                    paint_num(window, cx, l, x0 + 2.0 * num_w - char_w, y, c.muted_fg);
+                }
+                let sign = match row.kind {
+                    RowKind::Delete => Some(("−", c.del_strong)),
+                    RowKind::Insert => Some(("+", c.add_strong)),
+                    _ => None,
+                };
+                if let Some((sign, color)) = sign {
+                    let shaped = text_system.shape_line(sign.into(), self.font_size, &[run(sign.len(), color.opacity(1.0))], None);
+                    let _ = shaped.paint(point(px(x0 + 2.0 * num_w), px(y)), px(row_h), TextAlign::Left, None, window, cx);
+                }
+                let ranges = match (self.inline_highlighting, self.partners.get(ri).copied().flatten()) {
+                    (true, Some(other)) => {
+                        let (a, b) = if side == 0 { (line, other) } else { (other, line) };
+                        let (sa, sb) = (model.files[0].line(a), model.files[1].line(b));
+                        if sa.len() <= INLINE_MAX && sb.len() <= INLINE_MAX {
+                            let d = inline_diff(sa, sb, INLINE_MAX);
+                            if side == 0 { d.a } else { d.b }
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                self.paint_text(&model, side, line, &ranges, x0 + gutter_w, y, text_w, row_h, char_w, col_start, cols, x_shift, c.strong_for(row.kind, side, 2), window, cx);
+                continue;
+            }
+
+            // Side by side. Inline diff for changed rows with lines on both sides (vs base in 3-way).
+            let inline = if self.inline_highlighting { self.inline_ranges(&model, row) } else { None };
 
             for pane in 0..panes {
                 let px0 = metrics.pane_x(pane);
@@ -1028,41 +1337,18 @@ impl PaintState {
                 if let Some(bg) = c.cell_bg(row.kind, line.is_some(), pane, panes) {
                     window.paint_quad(fill(row_bounds(px0, pane_w), bg));
                 }
-                if let Some(sel) = self.selection {
-                    if sel.pane == pane && sel.rows().contains(&(ri as u32)) {
+                if let Some(sel) = self.selection
+                    && sel.pane == pane && sel.rows().contains(&(ri as u32)) {
                         window.paint_quad(fill(row_bounds(px0, pane_w), c.selection));
                     }
-                }
                 let Some(line) = line else { continue };
-                // Gutter: line number.
-                let num = (line + 1).to_string();
-                let shaped = text_system.shape_line(num.clone().into(), self.font_size, &[run(num.len(), c.muted_fg)], None);
-                let nx = px0 + gutter_w - char_w * 0.75 - f32::from(shaped.width);
-                let _ = shaped.paint(point(px(nx), px(y)), px(row_h), TextAlign::Left, None, window, cx);
-
-                // Text.
-                let file = &model.files[pane];
+                let is_marked = marked(pane, line);
+                if is_marked {
+                    window.paint_quad(fill(row_bounds(px0, 3.0), c.accent));
+                }
+                paint_num(window, cx, line, px0 + num_w - char_w, y, if is_marked { c.accent } else { c.muted_fg });
                 let ranges: &[Range<usize>] = inline.as_ref().map(|r| r[pane].as_slice()).unwrap_or(&[]);
-                let colors = match self.highlighters.get(pane) {
-                    Some(Some(h)) => syntax::line_colors(h, file.line_range(line), &self.highlight_theme),
-                    _ => Vec::new(),
-                };
-                let dl = display_line(file.line(line), col_start, cols, ranges, &colors, c.fg);
-                let tx = px0 + gutter_w + 6.0;
-                let clip = Bounds::new(point(px(tx), px(y)), size(px(text_w), px(row_h)));
-                let strong = c.strong_for(row.kind, pane, panes);
-                window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
-                    for h in &dl.highlights {
-                        let hx = tx + x_shift + h.start as f32 * char_w;
-                        let hw = (h.end - h.start) as f32 * char_w;
-                        window.paint_quad(fill(row_bounds(hx, hw), strong));
-                    }
-                    if !dl.text.is_empty() {
-                        let runs: Vec<TextRun> = dl.runs.iter().map(|&(len, color)| run(len, color)).collect();
-                        let shaped = text_system.shape_line(dl.text.into(), self.font_size, &runs, None);
-                        let _ = shaped.paint(point(px(tx + x_shift), px(y)), px(row_h), TextAlign::Left, None, window, cx);
-                    }
-                });
+                self.paint_text(&model, pane, line, ranges, px0 + gutter_w, y, text_w, row_h, char_w, col_start, cols, x_shift, c.strong_for(row.kind, pane, panes), window, cx);
             }
 
             // Link strips between panes.
@@ -1106,9 +1392,64 @@ impl PaintState {
         self.paint_overview(bounds, row_h, window);
     }
 
+    /// Paint one line of `pane` with syntax colors and intra-line highlights, clipped to the
+    /// text column.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_text(
+        &self,
+        model: &DiffModel,
+        pane: usize,
+        line: u32,
+        ranges: &[Range<usize>],
+        tx: f32,
+        y: f32,
+        text_w: f32,
+        row_h: f32,
+        char_w: f32,
+        col_start: usize,
+        cols: usize,
+        x_shift: f32,
+        strong: Hsla,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let file = &model.files[pane];
+        let colors = match (self.syntax, self.highlighters.get(pane)) {
+            (true, Some(Some(h))) => syntax::line_colors(h, file.line_range(line), &self.highlight_theme),
+            _ => Vec::new(),
+        };
+        let dl = display_line(file.line(line), col_start, cols, ranges, &colors, self.colors.fg, self.tab_width);
+        let clip = Bounds::new(point(px(tx), px(y)), size(px(text_w), px(row_h)));
+        let text_system = window.text_system().clone();
+        window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+            for h in &dl.highlights {
+                let hx = tx + x_shift + h.start as f32 * char_w;
+                let hw = (h.end - h.start) as f32 * char_w;
+                window.paint_quad(fill(Bounds::new(point(px(hx), px(y)), size(px(hw), px(row_h))), strong));
+            }
+            if !dl.text.is_empty() {
+                let runs: Vec<TextRun> = dl
+                    .runs
+                    .iter()
+                    .map(|&(len, color)| TextRun {
+                        len,
+                        font: self.font.clone(),
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    })
+                    .collect();
+                let shaped = text_system.shape_line(dl.text.into(), self.font_size, &runs, None);
+                let _ = shaped.paint(point(px(tx + x_shift), px(y)), px(row_h), TextAlign::Left, None, window, cx);
+            }
+        });
+    }
+
     fn inline_ranges(&self, model: &DiffModel, row: fastdiff_core::AlignedRow) -> Option<[Vec<Range<usize>>; 3]> {
         let files = &model.files;
-        let pair = |a: usize, b: usize| -> Option<(Vec<Range<usize>>, Vec<Range<usize>>)> {
+        type Ranges = Vec<Range<usize>>;
+        let pair = |a: usize, b: usize| -> Option<(Ranges, Ranges)> {
             let (la, lb) = (row.lines[a]?, row.lines[b]?);
             let (sa, sb) = (files[a].line(la), files[b].line(lb));
             if sa.len() > INLINE_MAX || sb.len() > INLINE_MAX {

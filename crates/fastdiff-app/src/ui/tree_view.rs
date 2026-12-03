@@ -15,7 +15,7 @@ use gpui::{
     App, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Render, ScrollStrategy, SharedString,
     Styled, Subscription, Task, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _,
-    px, uniform_list,
+    px, rems, uniform_list,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
@@ -28,9 +28,9 @@ use gpui_component::{
 
 use super::actions::*;
 use super::file_view::FileDiffView;
+use super::state;
+use crate::config::{CompareBy, Origin};
 use crate::input::{FileSpec, TreeSpec};
-
-const ROW_H: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug)]
 struct TreeRow {
@@ -54,6 +54,9 @@ pub struct TreeView {
     file_opts: DiffOptions,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
+    origin: Option<Origin>,
+    /// A bookmark target to select once the scan has found it: (path, pane, line).
+    pending_reveal: Option<(String, usize, u32)>,
     _poll: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -64,17 +67,39 @@ impl Focusable for TreeView {
     }
 }
 
-fn default_compare_options() -> CompareOptions {
+fn compare_options(s: &crate::config::Settings) -> CompareOptions {
+    let patterns = s.exclude_patterns();
     CompareOptions {
-        filter: fastdiff_tree::NameFilter::new(&fastdiff_tree::NameFilter::default_patterns())
-            .unwrap_or_default(),
+        filter: fastdiff_tree::NameFilter::new(&patterns).unwrap_or_else(|e| {
+            log::warn!("exclude patterns: {e}");
+            fastdiff_tree::NameFilter::new(&fastdiff_tree::NameFilter::default_patterns()).unwrap_or_default()
+        }),
+        level: match s.compare_by {
+            CompareBy::Content => CompareLevel::Content,
+            CompareBy::SizeMtime => CompareLevel::SizeMtime { tolerance_ns: 0 },
+            CompareBy::Size => CompareLevel::Size,
+        },
+        detect_renames: s.detect_renames,
+        text: s.folder_ignore_eol_ws.then(|| DiffOptions {
+            ignore_eol: true,
+            whitespace: fastdiff_core::WhitespaceMode::Change,
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
 
 impl TreeView {
-    pub fn new(spec: TreeSpec, quick: bool, file_opts: DiffOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut opts = default_compare_options();
+    pub fn new(
+        spec: TreeSpec,
+        origin: Option<Origin>,
+        quick: bool,
+        file_opts: DiffOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let settings = state::settings(cx).clone();
+        let mut opts = compare_options(&settings);
         if quick {
             opts.level = CompareLevel::SizeMtime { tolerance_ns: 0 };
         }
@@ -95,8 +120,8 @@ impl TreeView {
             seen_version: u64::MAX,
             rows: Vec::new(),
             expanded: HashMap::new(),
-            flat: false,
-            show_same: false,
+            flat: settings.flat_list,
+            show_same: settings.show_identical,
             filter_input,
             filter: String::new(),
             selected: None,
@@ -104,6 +129,8 @@ impl TreeView {
             file_opts,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
+            origin,
+            pending_reveal: None,
             _poll: Task::ready(()),
             _subs: vec![sub],
         };
@@ -134,7 +161,10 @@ impl TreeView {
         if v != self.seen_version {
             self.seen_version = v;
             self.rebuild_rows();
-            if self.selected.is_none() && self.session.is_done() {
+            if self.pending_reveal.is_some() {
+                self.try_reveal(cx);
+            }
+            if self.selected.is_none() && self.pending_reveal.is_none() && self.session.is_done() {
                 self.select_first_change(cx);
             }
             cx.notify();
@@ -152,6 +182,60 @@ impl TreeView {
             fv.update(cx, |fv, cx| fv.reload(cx));
         }
         cx.notify();
+    }
+
+    /// Select `path` and show `line` of `pane` (a bookmark), as soon as the scan has found it.
+    pub fn reveal(&mut self, path: String, pane: usize, line: u32, cx: &mut Context<Self>) {
+        self.pending_reveal = Some((path, pane, line));
+        self.try_reveal(cx);
+    }
+
+    fn try_reveal(&mut self, cx: &mut Context<Self>) {
+        let Some((path, pane, line)) = self.pending_reveal.clone() else { return };
+        let tree = self.session.tree();
+        let found = tree.find(&path);
+        // Open the folders on the way; identical folders are only listed when opened.
+        let mut ancestors = Vec::new();
+        let mut lazy = Vec::new();
+        let mut prefix = String::new();
+        for comp in path.split('/').filter(|c| !c.is_empty()) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(comp);
+            if let Some(id) = tree.find(&prefix)
+                && tree.node(id).is_dir() {
+                    ancestors.push(id);
+                    if tree.node(id).lazy {
+                        lazy.push(id);
+                    }
+                }
+        }
+        let same = found.is_some_and(|id| !tree.node(id).status.is_different());
+        drop(tree);
+        for id in ancestors {
+            self.expanded.insert(id, true);
+        }
+        for id in lazy {
+            self.session.expand_lazy(id);
+        }
+        match found {
+            Some(id) => {
+                self.pending_reveal = None;
+                if same && !self.show_same {
+                    self.show_same = true;
+                }
+                self.rebuild_rows();
+                self.select(id, true, cx);
+                if let Some(fv) = &self.file_view {
+                    fv.update(cx, |fv, cx| fv.goto_line(pane, line, cx));
+                }
+            }
+            None if self.session.is_done() && !self.session.tree().nodes.iter().any(|n| n.lazy && path.starts_with(&n.path)) => {
+                self.pending_reveal = None;
+            }
+            None => {}
+        }
     }
 
     fn is_expanded(&self, tree: &CompareTree, id: NodeId) -> bool {
@@ -275,7 +359,7 @@ impl TreeView {
             };
             let is_file = |k: EntryKind| matches!(k, EntryKind::File | EntryKind::Symlink);
             match path {
-                Some(p) if entry.map_or(true, |e| is_file(e.kind)) => {
+                Some(p) if entry.is_none_or(|e| is_file(e.kind)) => {
                     labels.push(format!("{}  ·  {}", src.label(), p));
                     specs.push(FileSpec::Source { src, path: p });
                 }
@@ -285,9 +369,15 @@ impl TreeView {
                 }
             }
         }
+        let file_path = n.path.clone();
         drop(tree);
         let opts = self.file_opts.clone();
-        self.file_view = Some(cx.new(|cx| FileDiffView::new(specs, labels, opts, cx)));
+        let origin = self.origin.clone();
+        self.file_view = Some(cx.new(|cx| {
+            let mut v = FileDiffView::new(specs, labels, opts, cx);
+            v.set_bookmark_key(origin, Some(file_path));
+            v
+        }));
     }
 
     fn toggle(&mut self, id: NodeId, cx: &mut Context<Self>) {
@@ -384,20 +474,24 @@ impl TreeView {
                     None => "—".into(),
                 })
                 .collect();
-            let name_color = match n.status {
-                Status::Same | Status::SameFiltered | Status::DodgySame => theme.muted_foreground,
-                Status::Removed => theme.red,
-                Status::Added => theme.green,
-                _ => theme.foreground,
+            // Like an IDE's VCS colors: the name's color is the status.
+            let name_color = if is_dir {
+                theme.foreground
+            } else {
+                match n.status {
+                    Status::Same | Status::SameFiltered | Status::DodgySame | Status::Pending => theme.foreground,
+                    _ => color,
+                }
             };
+            let removed = n.status == Status::Removed;
             out.push(
                 h_flex()
                     .id(("row", ix))
-                    .h(px(ROW_H))
+                    .h(rems(1.9))
                     .w_full()
                     .px_2()
-                    .gap_1()
-                    .text_sm()
+                    .gap_1p5()
+                    .text_size(rems(0.93))
                     .when(selected, |el| el.bg(theme.list_active))
                     .when(!selected, |el| el.hover(|s| s.bg(theme.list_hover)))
                     .on_mouse_down(
@@ -410,40 +504,48 @@ impl TreeView {
                             this.select(id, !is_dir, cx);
                         }),
                     )
-                    .child(div().w(px(row.depth as f32 * 14.0)).flex_none())
+                    .child(div().w(rems(row.depth as f32 * 1.15)).flex_none())
                     .child(
                         div()
-                            .w(px(14.0))
+                            .w(rems(1.0))
                             .flex_none()
                             .when(is_dir, |el| {
                                 el.child(
                                     Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
-                                        .xsmall()
+                                        .small()
                                         .text_color(theme.muted_foreground),
                                 )
                             }),
                     )
                     .child(
-                        div()
-                            .w(px(16.0))
-                            .flex_none()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(color)
-                            .child(glyph),
+                        Icon::new(if is_dir {
+                            if open { gpui_kit_assets::IconName::FolderOpen } else { gpui_kit_assets::IconName::Folder }
+                        } else {
+                            gpui_kit_assets::IconName::File
+                        })
+                        .small()
+                        .flex_none()
+                        .text_color(if is_dir { theme.muted_foreground } else { name_color.opacity(0.8) }),
                     )
-                    .when(is_dir, |el| {
-                        el.child(Icon::new(IconName::Folder).xsmall().text_color(theme.muted_foreground))
-                    })
+                    .when(glyph == "!", |el| el.child(div().text_color(color).child(glyph)))
                     .child(
                         h_flex()
                             .flex_1()
                             .min_w_0()
                             .gap_2()
                             .overflow_hidden()
-                            .child(div().flex_shrink_0().max_w_full().truncate().text_color(name_color).child(name))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .min_w(rems(5.0))
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_color(name_color)
+                                    .when(removed, |el| el.line_through())
+                                    .child(name),
+                            )
                             .when_some(detail, |el, d| {
-                                el.child(div().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(d))
+                                el.child(div().min_w_0().truncate().text_sm().text_color(theme.muted_foreground).child(d))
                             }),
                     )
                     .child(line_bar(lines, theme.green, theme.red))
@@ -513,6 +615,7 @@ impl TreeView {
             .child(
                 h_flex()
                     .gap_1()
+                    .flex_wrap()
                     .child(
                         Button::new("flat")
                             .label(if self.flat { "Flat" } else { "Tree" })
@@ -691,6 +794,7 @@ impl Render for TreeView {
             .key_context("TreeCompare")
             .track_focus(&self.focus)
             .size_full()
+            .overflow_hidden()
             .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.move_selection(1, cx)))
             .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.move_selection(-1, cx)))
             .on_action(cx.listener(|this, _: &Collapse, _, cx| {
