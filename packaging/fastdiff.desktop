@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=fastdiff
+GenericName=Diff Viewer
+Comment=Compare files, folders and git revisions
+Exec=fastdiff %F
+Icon=fastdiff
+Terminal=false
+Categories=Development;Utility;RevisionControl;
+Keywords=diff;compare;git;merge;meld;
+MimeType=inode/directory;text/plain;
+StartupWMClass=fastdiff

@@ -26,3 +26,22 @@ gpui = { package = "gpui-pre", version = "=0.3.15" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["wayland", "x11"] }
 gpui-component = { version = "=0.12.0", features = ["tree-sitter-languages"] }
 gpui-kit-assets = "=0.12.0"
+
+# cargo deb -p fastdiff (see ci/deb.Dockerfile)
+[package.metadata.deb]
+maintainer = "Sven Bröckling"
+copyright = "2026 Sven Bröckling"
+license-file = ["../../LICENSE-MIT", "0"]
+extended-description = """\
+fastdiff compares files, folders and git revisions side by side or inline, \
+in the spirit of Meld. It is written in Rust on GPUI and built for speed."""
+section = "devel"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["target/release/fastdiff", "usr/bin/", "755"],
+    ["../../packaging/fastdiff.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/fastdiff.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../packaging/fastdiff.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["../../README.md", "usr/share/doc/fastdiff/", "644"],
+]

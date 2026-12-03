@@ -1,0 +1,83 @@
+name: Release
+
+# Push a tag like v0.1.0 to build the Linux tarball, AppImage, Windows zip and the
+# Debian/Ubuntu packages and attach them to the Forgejo release for that tag.
+# Each build runs in its own Docker image (ci/*.Dockerfile), the same way it runs locally:
+#   ci/build-artifacts.sh ci/linux.Dockerfile dist
+on:
+  push:
+    tags:
+      - 'v*'
+
+env:
+  API: ${{ forgejo.server_url }}/api/v1/repos/${{ forgejo.repository }}
+  TAG: ${{ forgejo.ref_name }}
+
+jobs:
+  release:
+    runs-on: docker
+    outputs:
+      id: ${{ steps.create.outputs.id }}
+    steps:
+      - name: Create or find the release
+        id: create
+        env:
+          TOKEN: ${{ secrets.RELEASE_TOKEN || forgejo.token }}
+        run: |
+          set -eu
+          auth="Authorization: token $TOKEN"
+          json=$(curl -fsS -H "$auth" "$API/releases/tags/$TAG" || true)
+          if [ -z "$json" ]; then
+            body="fastdiff $TAG.\n\n- **Linux:** \`fastdiff-*-x86_64.AppImage\` (make it executable and run it) or \`fastdiff-*-x86_64-linux.tar.gz\`, glibc 2.35 or newer\n- **Debian / Ubuntu:** \`fastdiff_*~debian*.deb\` for Debian stable, \`fastdiff_*~ubuntu*.deb\` for the current Ubuntu LTS, install with \`sudo apt install ./fastdiff_*.deb\`\n- **Windows:** \`fastdiff-*-x86_64-windows.zip\`, unpack and run \`fastdiff.exe\`"
+            json=$(curl -fsS -X POST -H "$auth" -H 'Content-Type: application/json' \
+              -d "{\"tag_name\":\"$TAG\",\"name\":\"fastdiff ${TAG#v}\",\"body\":\"$body\"}" "$API/releases")
+          fi
+          id=$(printf '%s' "$json" | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
+          [ -n "$id" ] || { echo "could not get release id: $json"; exit 1; }
+          echo "release id $id"
+          echo "id=$id" >> "$FORGEJO_OUTPUT"
+
+  build:
+    needs: release
+    runs-on: docker
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            dockerfile: ci/linux.Dockerfile
+            args: ''
+          - name: windows
+            dockerfile: ci/windows.Dockerfile
+            args: ''
+          - name: debian
+            dockerfile: ci/deb.Dockerfile
+            args: --build-arg BASE=debian:stable
+          - name: ubuntu
+            dockerfile: ci/deb.Dockerfile
+            args: --build-arg BASE=ubuntu:latest
+    steps:
+      - name: Check out the repository
+        uses: https://data.forgejo.org/actions/checkout@v6
+
+      - name: Build ${{ matrix.name }}
+        run: ci/build-artifacts.sh ${{ matrix.dockerfile }} dist ${{ matrix.args }}
+
+      - name: Attach to the release
+        env:
+          TOKEN: ${{ secrets.RELEASE_TOKEN || forgejo.token }}
+          ID: ${{ needs.release.outputs.id }}
+        run: |
+          set -eu
+          for f in dist/*; do
+            name=$(basename "$f")
+            # replace an asset of the same name when a build is re-run
+            old=$(curl -fsS -H "Authorization: token $TOKEN" "$API/releases/$ID/assets" \
+                  | tr '}' '\n' | sed -n "s/.*\"id\":\([0-9]*\),\"name\":\"$name\".*/\1/p" | head -1)
+            if [ -n "$old" ]; then
+              curl -fsS -X DELETE -H "Authorization: token $TOKEN" "$API/releases/$ID/assets/$old"
+            fi
+            echo "uploading $name"
+            curl -fsS -H "Authorization: token $TOKEN" -F "attachment=@$f" \
+                 "$API/releases/$ID/assets?name=$name" > /dev/null
+          done
