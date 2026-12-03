@@ -42,7 +42,7 @@ the authors named in each file.
 
 These files were written for fastdiff from each theme's published palette. The
 palettes belong to their authors and are used under the licences listed below.
-The JSON files are licensed like fastdiff itself, MIT OR Apache-2.0.
+The JSON files are licensed like fastdiff itself, MIT OR Apache-2.0 OR GPL-3.0-or-later.
 
 | File | Themes | Palette source | Palette licence |
 | --- | --- | --- | --- |

@@ -522,7 +522,7 @@ fn show_about(window: &mut Window, cx: &mut App) {
                         .text_color(theme.muted_foreground)
                         .child(format!("Config: {}", config::config_dir().display())),
                 )
-                .child(div().text_xs().text_color(theme.muted_foreground).child("MIT OR Apache-2.0")),
+                .child(div().text_xs().text_color(theme.muted_foreground).child("MIT OR Apache-2.0 OR GPL-3.0-or-later")),
         )
     });
 }

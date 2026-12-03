@@ -140,4 +140,10 @@ Not done yet: editing and merging (push/pull of chunks, saving, mergetool output
 
 ## License
 
-MIT OR Apache-2.0
+fastdiff is available under your choice of one of these licenses:
+
+- MIT ([LICENSE-MIT](LICENSE-MIT))
+- Apache License 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- GNU General Public License 3.0 or later ([LICENSE-GPL](LICENSE-GPL))
+
+SPDX: `MIT OR Apache-2.0 OR GPL-3.0-or-later`
