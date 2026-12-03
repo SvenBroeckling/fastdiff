@@ -8,9 +8,11 @@ use std::time::Duration;
 use fastdiff_git::{RefKind, Repo, Side, parse_spec};
 use fastdiff_tree::{Entry, EntryKind, SharedSource};
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args(args)
+/// `git` with a fixed identity and no user or system config, so the tests behave the same
+/// on every machine (CI containers have no identity configured).
+fn git_cmd(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
         .current_dir(dir)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -20,7 +22,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_AUTHOR_NAME", "Ann Author")
         .env("GIT_AUTHOR_EMAIL", "ann@example.com")
         .env("GIT_COMMITTER_NAME", "Ann Author")
-        .env("GIT_COMMITTER_EMAIL", "ann@example.com")
+        .env("GIT_COMMITTER_EMAIL", "ann@example.com");
+    cmd
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = git_cmd(dir, args)
         .output()
         .expect("git runs");
     assert!(
@@ -392,12 +399,13 @@ fn conflicted_index_shows_ours() {
     git(&f.root, &["checkout", "-q", "-b", "other", &f.c1]);
     write(&f.root, "dir/b.txt", "bravo on other\n");
     git(&f.root, &["commit", "-q", "-am", "other"]);
-    let status = Command::new("git")
-        .args(["merge", "-q", "main"])
-        .current_dir(&f.root)
-        .output()
-        .unwrap();
-    assert!(!status.status.success(), "merge conflicts");
+    let merge = git_cmd(&f.root, &["merge", "-q", "main"]).output().unwrap();
+    assert!(!merge.status.success(), "merge conflicts");
+    assert!(
+        [&merge.stdout, &merge.stderr].iter().any(|o| String::from_utf8_lossy(o).contains("CONFLICT")),
+        "merge stopped on the conflict, not on something else: {}",
+        String::from_utf8_lossy(&merge.stderr)
+    );
     let repo = Repo::discover(&f.root).unwrap();
     let src = source(&repo, Side::Index);
     let dir = by_name(src.list("dir").unwrap());
