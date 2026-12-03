@@ -82,14 +82,26 @@ directories.
 - Go to file (Ctrl+P) with fuzzy search in folder and git comparisons, find in both files
   (Ctrl+F, F3) with highlighted matches.
 - Optional line wrapping (Alt+Z).
+- Folder and git comparisons keep their file list in a sidebar beside all of their tabs. The
+  comparison's own tab (in italics) previews whatever the list selects; Ctrl+Enter or a middle
+  click keeps a file open in a tab of its own while you go on in the list. J / K scroll the
+  comparison without leaving the list, like yazi's preview.
+- Tabs like in a browser: middle click closes, drag and drop reorders. Closing the last tab
+  leaves a new comparison instead of closing the window.
+- Menus open from the keyboard: Alt+F, Alt+E, Alt+V, Alt+B, Alt+H. F1 lists all shortcuts;
+  typing filters the list.
 - Go to definition without a language server (F12, Ctrl+click, vim `gd`; back with Alt+← or
   Ctrl+O): tree-sitter finds local variables in scope and the definitions in the file, then in
   the other files of the same side of a folder or git comparison. Rust, Python, Go,
   JavaScript, TypeScript, C, C++, C#, Java, Ruby, PHP, Lua, Swift and Elixir. It matches by
-  name, so a method name can have several hits; a list lets you pick one.
+  name, so a method name can have several hits; a list lets you pick one. Ctrl+F12 or vim
+  `gD` (Ctrl+Enter in the list) open the definition in a tab of its own.
 - Optional vim keys (Settings › Keyboard): `hjkl`, `w b e`, `0 ^ $`, `gg G`, Ctrl+D/U/F/B,
   `]c [c` for changes, `/ ?` with `n N`, `* #`, `V` and `y`, `m{a-z}` marks (saved as
-  bookmarks) and `'{a-z}` to jump back, `gt gT`, Ctrl+W h/l/w (also between the file list and the comparison).
+  bookmarks) and `'{a-z}` to jump back, `gt gT`, Ctrl+W h/l/w (also between the file list and
+  the comparison). `:` opens a command line: `:q` / `:wq` / `:x` close the tab, `:w` does
+  nothing (nothing to save), `:qa` quits, `:42` and `:$` go to a line, `:tabnew`, `:tabn`,
+  `:tabp`, `:e!` reloads, `:noh`, `:set wrap` / `nowrap`, `:help`; ↑ / ↓ for earlier commands.
 - Translucent, blurred window background like Zed, on compositors that support
   `ext-background-effect` or KDE blur (niri, KDE, Hyprland) and on Windows 11.
 
@@ -114,7 +126,13 @@ The bundled themes and their licenses are listed in
 | Alt+1 | file list ↔ comparison |
 | F12, Ctrl+click | go to definition |
 | Alt+← / Alt+→ | back / forward after go to definition |
-| Middle click (file list) | open the file in a new tab |
+| Ctrl+Enter, middle click (file list) | keep the file open in a tab of its own |
+| J / K, Ctrl+↓ / ↑ (file list) | scroll the comparison, the list keeps the focus |
+| Ctrl+Enter (Go to file, Find) | open in a new tab |
+| Ctrl+F12 | go to definition in a new tab |
+| Middle click, drag (tab) | close, move the tab |
+| Alt+F / E / V / B / H | open a menu |
+| F1 | all shortcuts, type to filter |
 | ↑ ↓ ← →, Home / End, Ctrl+← / → | move the cursor in a file comparison |
 | Shift+↑ / ↓, Shift+Page Up / Down | select lines (Ctrl+C copies them) |
 | Ctrl+↑ / ↓ | scroll without moving the cursor |

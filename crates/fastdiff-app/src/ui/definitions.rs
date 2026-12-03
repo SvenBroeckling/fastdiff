@@ -17,6 +17,8 @@ pub struct DefinitionsDelegate {
     /// Indices into `all` matching the filter.
     shown: Vec<usize>,
     selected: Option<usize>,
+    /// Opened with gD / Ctrl+F12: the definition goes to a new tab.
+    new_tab: bool,
 }
 
 impl ListDelegate for DefinitionsDelegate {
@@ -64,16 +66,16 @@ impl ListDelegate for DefinitionsDelegate {
         cx.notify();
     }
 
-    fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
+    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
         let Some(def) = self.selected.and_then(|s| self.shown.get(s)).and_then(|&i| self.all.get(i)).cloned() else {
             return;
         };
         window.close_dialog(cx);
-        let pane = self.pane;
+        let (pane, new_tab) = (self.pane, self.new_tab || secondary);
         if let Some(v) = self.view.upgrade() {
             v.update(cx, |v, cx| {
                 v.focus_view(window, cx);
-                v.go_definition(&def, pane, window, cx);
+                v.go_definition(&def, pane, new_tab, window, cx);
             });
         }
     }
@@ -84,7 +86,7 @@ impl ListDelegate for DefinitionsDelegate {
 }
 
 /// Let the user pick one of `defs` of `word`, found from file pane `pane` of `view`.
-pub fn open(view: Entity<FileDiffView>, word: String, pane: usize, defs: Vec<Definition>, window: &mut Window, cx: &mut App) {
+pub fn open(view: Entity<FileDiffView>, word: String, pane: usize, defs: Vec<Definition>, new_tab: bool, window: &mut Window, cx: &mut App) {
     let count = defs.len();
     let delegate = DefinitionsDelegate {
         view: view.downgrade(),
@@ -92,13 +94,16 @@ pub fn open(view: Entity<FileDiffView>, word: String, pane: usize, defs: Vec<Def
         shown: (0..defs.len()).collect(),
         all: defs,
         selected: Some(0),
+        new_tab,
     };
     let list = cx.new(|cx| ListState::new(delegate, window, cx).searchable(true));
-    list.update(cx, |l, cx| l.focus(window, cx));
+    let focus = list.clone();
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
             .title(format!("Definitions of {word}  ·  {count}"))
             .w(px(900.0))
-            .child(div().h(px(380.0)).child(List::new(&list).search_placeholder("Filter by path or text…")))
+            .child(div().h(px(380.0)).child(List::new(&list).search_placeholder("Filter by path or text…  (Ctrl+Enter: new tab)")))
     });
+    // After opening: the dialog takes the focus and remembers what had it before.
+    focus.update(cx, |l, cx| l.focus(window, cx));
 }

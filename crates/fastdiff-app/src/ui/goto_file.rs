@@ -167,12 +167,17 @@ impl ListDelegate for GotoDelegate {
         cx.notify();
     }
 
-    fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
+    /// Enter shows the file; Ctrl+Enter keeps it open in a tab of its own.
+    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
         let Some(path) = self.selected.and_then(|s| self.shown.get(s)).and_then(|(i, _)| self.all.get(*i)).map(|e| e.path.clone())
         else {
             return;
         };
         window.close_dialog(cx);
+        if secondary {
+            let _ = self.tree.update(cx, |t, cx| t.keep_open_path(&path, cx));
+            return;
+        }
         let _ = self.tree.update(cx, |t, cx| t.reveal(path, None, cx));
         if let Some(t) = self.tree.upgrade() {
             t.update(cx, |t, cx| t.focus_file(window, cx));
@@ -190,13 +195,15 @@ pub fn open(tree: Entity<TreeView>, window: &mut Window, cx: &mut App) {
     let count = all.len();
     let delegate = GotoDelegate { tree: tree.downgrade(), all, selected: (!shown.is_empty()).then_some(0), shown };
     let list = cx.new(|cx| ListState::new(delegate, window, cx).searchable(true));
-    list.update(cx, |l, cx| l.focus(window, cx));
+    let focus = list.clone();
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
             .title(format!("Go to File  ·  {count} files"))
             .w(px(720.0))
-            .child(div().h(px(440.0)).child(List::new(&list).search_placeholder("File name or path…")))
+            .child(div().h(px(440.0)).child(List::new(&list).search_placeholder("File name or path…  (Ctrl+Enter: new tab)")))
     });
+    // After opening: the dialog takes the focus and remembers what had it before.
+    focus.update(cx, |l, cx| l.focus(window, cx));
 }
 
 #[cfg(test)]

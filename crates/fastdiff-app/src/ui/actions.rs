@@ -94,6 +94,16 @@ actions!(
         PaneNext,
         FocusNavigation,
         GotoDefinition,
+        GotoDefinitionInTab,
+        OpenCommandLine,
+        MenuLeft,
+        MenuRight,
+        CloseCommandLine,
+        CommandHistoryPrev,
+        CommandHistoryNext,
+        KeepOpen,
+        ScrollPreviewDown,
+        ScrollPreviewUp,
         JumpBack,
         JumpForward,
         SelectFirst,
@@ -111,6 +121,21 @@ pub struct RevealDefinition {
     pub pane: usize,
     pub line: u32,
 }
+
+/// Keep `path` of the folder or git comparison open in a tab of its own, at `line` of file
+/// pane `pane` (gD, Ctrl+Enter in the find dialog).
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fastdiff, no_json)]
+pub struct OpenTabAt {
+    pub path: String,
+    pub pane: usize,
+    pub line: u32,
+}
+
+/// Open menu `.0` of the menu bar (Alt+F and the other mnemonics).
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fastdiff, no_json)]
+pub struct OpenMenu(pub usize);
 
 /// Vim `m{a-z}`: put mark `.0` (a bookmark) on the cursor line.
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -173,6 +198,12 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("left", Collapse, tc),
         KeyBinding::new("right", Expand, tc),
         KeyBinding::new("enter", OpenSelected, tc),
+        KeyBinding::new("ctrl-enter", KeepOpen, tc),
+        // The comparison scrolls while the file list keeps the focus (yazi's J / K).
+        KeyBinding::new("shift-j", ScrollPreviewDown, Some("TreeCompare && !Input")),
+        KeyBinding::new("shift-k", ScrollPreviewUp, Some("TreeCompare && !Input")),
+        KeyBinding::new("ctrl-down", ScrollPreviewDown, Some("TreeCompare && !Input")),
+        KeyBinding::new("ctrl-up", ScrollPreviewUp, Some("TreeCompare && !Input")),
         KeyBinding::new("ctrl-f", FocusFilter, tc),
         KeyBinding::new("ctrl-shift-l", ToggleFlat, tc),
         KeyBinding::new("ctrl-shift-]", ExpandAll, tc),
@@ -205,12 +236,23 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-b", AddBookmark, ws),
         KeyBinding::new("ctrl-shift-b", ManageBookmarks, ws),
         KeyBinding::new("f1", ShowShortcuts, ws),
+        KeyBinding::new("left", MenuLeft, Some("MenuBar")),
+        KeyBinding::new("right", MenuRight, Some("MenuBar")),
+        KeyBinding::new("alt-f", OpenMenu(0), ws),
+        KeyBinding::new("alt-e", OpenMenu(1), ws),
+        KeyBinding::new("alt-v", OpenMenu(2), ws),
+        KeyBinding::new("alt-b", OpenMenu(3), ws),
+        KeyBinding::new("alt-h", OpenMenu(4), ws),
+        KeyBinding::new("escape", CloseCommandLine, Some("CommandLine > Input")),
+        KeyBinding::new("up", CommandHistoryPrev, Some("CommandLine > Input")),
+        KeyBinding::new("down", CommandHistoryNext, Some("CommandLine > Input")),
         KeyBinding::new("alt-z", ToggleWrap, ws),
         KeyBinding::new("alt-1", FocusNavigation, ws),
         KeyBinding::new("ctrl-p", GotoFile, ws),
         KeyBinding::new("ctrl-shift-f", FindText, ws),
         KeyBinding::new("ctrl-f", FindText, fd),
         KeyBinding::new("f12", GotoDefinition, fd),
+        KeyBinding::new("ctrl-f12", GotoDefinitionInTab, fd),
         KeyBinding::new("alt-left", JumpBack, fd),
         KeyBinding::new("alt-right", JumpForward, fd),
         KeyBinding::new("f3", FindNext, fd),
@@ -265,6 +307,12 @@ fn bind_vim(cx: &mut App) {
         KeyBinding::new("?", FindBackward, fd),
         KeyBinding::new("shift-/", FindBackward, fd),
         KeyBinding::new("g d", GotoDefinition, fd),
+        KeyBinding::new("g shift-d", GotoDefinitionInTab, fd),
+        KeyBinding::new("g D", GotoDefinitionInTab, fd),
+        KeyBinding::new(":", OpenCommandLine, fd),
+        KeyBinding::new("shift-;", OpenCommandLine, fd),
+        // Ctrl+W starts a window command here; alone it must not close the tab.
+        KeyBinding::new("ctrl-w", gpui::NoAction, fd),
         KeyBinding::new("ctrl-o", JumpBack, fd),
         KeyBinding::new("ctrl-i", JumpForward, fd),
         KeyBinding::new("ctrl-w h", PaneLeft, fd),
@@ -281,6 +329,9 @@ fn bind_vim(cx: &mut App) {
         KeyBinding::new("g g", SelectFirst, tc),
         KeyBinding::new("shift-g", SelectLast, tc),
         KeyBinding::new("/", FocusFilter, tc),
+        KeyBinding::new(":", OpenCommandLine, tc),
+        KeyBinding::new("shift-;", OpenCommandLine, tc),
+        KeyBinding::new("ctrl-w", gpui::NoAction, tc),
         KeyBinding::new("ctrl-w l", PaneRight, tc),
         KeyBinding::new("ctrl-w w", PaneNext, tc),
         KeyBinding::new("z shift-r", ExpandAll, tc),
@@ -315,8 +366,15 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+F", "Filter files"),
     ("Alt+1", "Focus the file list / the comparison"),
     ("F12, Ctrl+click (vim: gd)", "Go to definition"),
+    ("Ctrl+F12 (vim: gD), Ctrl+Enter in the list", "Go to definition in a new tab"),
     ("Alt+← / Alt+→ (vim: Ctrl+O / Ctrl+I)", "Back / forward after go to definition"),
-    ("Middle click (file list)", "Open the file in a new tab"),
+    ("Ctrl+Enter, middle click (file list)", "Keep the file open in a tab of its own"),
+    ("Ctrl+Enter (Go to file, Find)", "Open the file / the match in a new tab"),
+    ("Escape", "Close a dialog"),
+    ("Alt+F, Alt+E, Alt+V, Alt+B, Alt+H", "Open the File, Edit, View, Bookmarks, Help menu"),
+    ("J / K, Ctrl+↓ / ↑ (file list)", "Scroll the comparison, the file list keeps the focus"),
+    ("Middle click (tab)", "Close the tab"),
+    ("Drag a tab", "Move the tab"),
     ("Ctrl+Shift+L", "Tree / flat list"),
     ("Ctrl+Shift+] / Ctrl+Shift+[", "Expand / collapse all folders (vim: zR / zM)"),
     ("Ctrl+Shift+S", "Show identical files"),
@@ -333,6 +391,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+,", "Settings"),
     ("F5 / Ctrl+R", "Refresh"),
     ("Ctrl+W, Ctrl+Tab", "Close tab, next tab"),
+    ("F1", "This list (type to filter it)"),
     ("Ctrl+Q", "Quit"),
     ("Vim mode: j k h l, gg G, Ctrl+D/U", "Move the cursor line, scroll"),
     ("Vim mode: ]c [c, za, zz", "Next / previous change, fold, center"),
@@ -340,5 +399,6 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Vim mode: w b e, 0 ^ $", "Word and line motions"),
     ("Vim mode: / ?, n N, * #", "Find forward / backward, next / previous, word under cursor"),
     ("Vim mode: gt gT, Ctrl+W h/l/w", "Next / previous tab; file list and panes"),
+    ("Vim mode: :", "Command line: :q :wq :w :qa :e! :{line} :tabnew :tabn :tabp :noh :set wrap :help"),
 ];
 

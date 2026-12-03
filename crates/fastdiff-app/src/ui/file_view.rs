@@ -357,6 +357,7 @@ pub struct FileDiffView {
     partners: Arc<Vec<Option<u32>>>,
     /// Comparison and file (inside a tree) this view shows, for bookmarks.
     bookmark_key: Option<(Origin, Option<String>)>,
+    file_path: Option<String>,
     /// Line to show once the files are loaded.
     pending_line: Option<(usize, u32)>,
     /// Soft wrap as the settings ask for it, and the layout for the current width.
@@ -428,6 +429,7 @@ impl FileDiffView {
             unified_src: Arc::new(Vec::new()),
             partners: Arc::new(Vec::new()),
             bookmark_key: None,
+            file_path: None,
             pending_line: None,
             wrap_on: state::settings(cx).wrap_lines,
             wrap: None,
@@ -778,7 +780,31 @@ impl FileDiffView {
     }
 
     pub fn set_bookmark_key(&mut self, origin: Option<Origin>, file: Option<String>) {
+        self.file_path = file.clone();
         self.bookmark_key = origin.map(|o| (o, file));
+    }
+
+    /// The path in the folder or git comparison this view shows a file of.
+    pub fn file_path(&self) -> Option<&str> {
+        self.file_path.as_deref()
+    }
+
+    /// `:42`, `:$`: go to a line of the file the cursor is in.
+    pub fn goto_file_line(&mut self, line: super::command::Line, cx: &mut Context<Self>) {
+        let pane = self.cursor_location().map_or(self.specs.len().saturating_sub(1), |c| c.0);
+        let Some(model) = &self.model else { return };
+        let count = model.files.get(pane).map_or(0, |f| f.line_count());
+        let line = match line {
+            super::command::Line::Number(n) => n.saturating_sub(1),
+            super::command::Line::Last => count.saturating_sub(1),
+        };
+        self.goto_line(pane, line.min(count.saturating_sub(1)), cx);
+    }
+
+    /// :noh: hide the search highlights.
+    pub fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search = None;
+        cx.notify();
     }
 
     /// A bookmark for the current line, named `file:line`; None without a stored comparison.
@@ -1136,6 +1162,17 @@ impl FileDiffView {
 
     // --- Go to definition -------------------------------------------------------------------
 
+    #[cfg(test)]
+    pub fn scroll_top(&self) -> f32 {
+        self.scroll_y
+    }
+
+    /// Scroll by `rows` without moving the cursor (J / K in the file list).
+    pub fn scroll_by(&mut self, rows: f32, cx: &mut Context<Self>) {
+        self.set_scroll(self.scroll_y + rows);
+        cx.notify();
+    }
+
     /// The cursor as a file position: file pane, line and char column.
     pub fn cursor_location(&self) -> Option<(usize, u32, u32)> {
         let sel = self.selection?;
@@ -1152,7 +1189,7 @@ impl FileDiffView {
 
     /// gd, F12, Ctrl+click: look up the name under the cursor, in this file first, then in the
     /// other files of the same side (folder and git comparisons).
-    fn goto_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn goto_definition(&mut self, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (Some((pane, line, col)), Some(model)) = (self.cursor_location(), self.model.clone()) else { return };
         let Some(file) = model.files.get(pane).cloned() else { return };
         let spec = &self.specs[pane];
@@ -1191,8 +1228,8 @@ impl FileDiffView {
                 None => window.push_notification("No name under the cursor.", cx),
                 Some((word, defs)) => match defs.len() {
                     0 => window.push_notification(format!("No definition found for `{word}`."), cx),
-                    1 => this.go_definition(&defs[0], pane, window, cx),
-                    _ => super::definitions::open(cx.entity(), word, pane, defs, window, cx),
+                    1 => this.go_definition(&defs[0], pane, new_tab, window, cx),
+                    _ => super::definitions::open(cx.entity(), word, pane, defs, new_tab, window, cx),
                 },
             });
         })
@@ -1201,7 +1238,14 @@ impl FileDiffView {
 
     /// Jump to `def`, found from file pane `pane`: in this file, or (another file) through the
     /// folder or git comparison around this view.
-    pub fn go_definition(&mut self, def: &Definition, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// With `new_tab` (gD, Ctrl+F12) the definition opens in a tab of its own, if this view
+    /// shows a file of a folder or git comparison.
+    pub fn go_definition(&mut self, def: &Definition, pane: usize, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let target = def.path.clone().or_else(|| self.file_path.clone());
+        if new_tab && let Some(path) = target {
+            window.dispatch_action(Box::new(OpenTabAt { path, pane, line: def.line }), cx);
+            return;
+        }
         let Some(line_text) = (match &def.path {
             None => self.line_text(pane, def.line).map(str::to_string),
             Some(_) => Some(def.snippet.clone()),
@@ -1527,7 +1571,7 @@ impl FileDiffView {
                 let goto = ev.modifiers.secondary(cx);
                 self.selecting = !goto;
                 if goto {
-                    self.goto_definition(window, cx);
+                    self.goto_definition(ev.modifiers.shift, window, cx);
                 }
             }
             cx.notify();
@@ -2036,7 +2080,8 @@ impl Render for FileDiffView {
             .on_action(cx.listener(|this, _: &FindNext, window, cx| this.find_next(false, window, cx)))
             .on_action(cx.listener(|this, _: &FindPrev, window, cx| this.find_next(true, window, cx)))
             .on_action(cx.listener(|this, _: &CloseFindBar, window, cx| this.close_find_bar(false, window, cx)))
-            .on_action(cx.listener(|this, _: &GotoDefinition, window, cx| this.goto_definition(window, cx)))
+            .on_action(cx.listener(|this, _: &GotoDefinition, window, cx| this.goto_definition(false, window, cx)))
+            .on_action(cx.listener(|this, _: &GotoDefinitionInTab, window, cx| this.goto_definition(true, window, cx)))
             .on_action(cx.listener(|this, _: &JumpBack, _, cx| this.jump_back(false, cx)))
             .on_action(cx.listener(|this, _: &JumpForward, _, cx| this.jump_back(true, cx)))
             .child(self.render_toolbar(cx))

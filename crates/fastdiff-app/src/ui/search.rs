@@ -219,17 +219,22 @@ impl ListDelegate for FindDelegate {
         cx.notify();
     }
 
-    fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
+    /// Enter jumps to the match; Ctrl+Enter opens the file at the match in a new tab (files of
+    /// a folder or git comparison).
+    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
         let Some(m) = self.selected.and_then(|i| self.matches.get(i)).cloned() else { return };
         let (query, matches) = (self.query.clone(), self.matches.clone());
         window.close_dialog(cx);
-        let _ = self.view.update(cx, |v, cx| {
+        let Some(v) = self.view.upgrade() else { return };
+        let path = v.read(cx).file_path().map(str::to_string);
+        v.update(cx, |v, cx| {
             v.set_search_results(&query, Pattern::Literal, matches, cx);
-            v.goto_match(&m, cx);
+            v.focus_view(window, cx);
+            match path.filter(|_| secondary) {
+                Some(path) => window.dispatch_action(Box::new(super::actions::OpenTabAt { path, pane: m.pane, line: m.line }), cx),
+                None => v.goto_match(&m, cx),
+            }
         });
-        if let Some(v) = self.view.upgrade() {
-            v.update(cx, |v, cx| v.focus_view(window, cx));
-        }
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<ListState<Self>>) {
@@ -255,14 +260,16 @@ pub fn open(view: Entity<FileDiffView>, window: &mut Window, cx: &mut App) {
         if !query.is_empty() {
             l.set_query(&query, window, cx);
         }
-        l.focus(window, cx);
     });
+    let focus = list.clone();
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
             .title("Find in Files")
             .w(px(820.0))
-            .child(div().h(px(460.0)).child(List::new(&list).search_placeholder("Find text…  (Enter jumps to the match)")))
+            .child(div().h(px(460.0)).child(List::new(&list).search_placeholder("Find text…  (Enter jumps to the match, Ctrl+Enter opens a new tab)")))
     });
+    // After opening: the dialog takes the focus and remembers what had it before.
+    focus.update(cx, |l, cx| l.focus(window, cx));
 }
 
 #[cfg(test)]

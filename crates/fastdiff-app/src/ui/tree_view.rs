@@ -1,5 +1,6 @@
-//! Directory / git tree comparison: a streaming change tree on the left, the file diff of the
-//! selected entry on the right.
+//! Directory / git tree comparison: the streaming change tree (the navigator in the sidebar).
+//! The file diff of the selected entry is its preview, shown by the workspace in the
+//! comparison's own tab.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -25,7 +26,6 @@ use gpui_component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
-    resizable::{h_resizable, resizable_panel},
     v_flex,
 };
 
@@ -42,8 +42,10 @@ struct TreeRow {
 }
 
 pub enum TreeEvent {
-    /// Open a file of the comparison in a tab of its own (middle click).
+    /// Keep a file of the comparison open in a tab of its own (middle click, Alt+Enter).
     OpenInTab { files: Vec<FileSpec>, labels: Vec<String>, origin: Option<Origin>, path: String },
+    /// The preview shows another file: the workspace switches to the comparison's tab.
+    Previewed,
 }
 
 impl gpui::EventEmitter<TreeEvent> for TreeView {}
@@ -413,13 +415,30 @@ impl TreeView {
             v.set_bookmark_key(origin, Some(file_path));
             v
         }));
+        cx.emit(TreeEvent::Previewed);
     }
 
-    /// Middle click: the file in a tab of its own.
+    /// Middle click, Alt+Enter: the file in a tab of its own.
     fn open_in_tab(&mut self, id: NodeId, cx: &mut Context<Self>) {
         if let Some((files, labels, path)) = self.file_specs(id) {
             cx.emit(TreeEvent::OpenInTab { files, labels, origin: self.origin.clone(), path });
         }
+    }
+
+    /// Ctrl+Enter in Go to file: keep `path` open in a tab of its own.
+    pub fn keep_open_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let found = self.session.tree().find(path);
+        if let Some(id) = found {
+            self.open_in_tab(id, cx);
+        }
+    }
+
+    /// The panes of the file at `path` (for a tab of its own) and the comparison it is from.
+    #[allow(clippy::type_complexity)]
+    pub fn kept_file(&self, path: &str) -> Option<(Vec<FileSpec>, Vec<String>, String, Option<Origin>)> {
+        let id = self.session.tree().find(path)?;
+        let (specs, labels, path) = self.file_specs(id)?;
+        Some((specs, labels, path, self.origin.clone()))
     }
 
     /// The panes of file `id`: specs, labels and the path (None for folders).
@@ -458,16 +477,25 @@ impl TreeView {
         Some((specs, labels, n.path.clone()))
     }
 
-    /// The open file and its cursor, for the jump list.
-    fn here(&self, cx: &App) -> Option<(String, Option<(usize, u32)>)> {
+    /// The previewed file and its cursor, for the jump list.
+    pub fn here(&self, cx: &App) -> Option<(String, Option<(usize, u32)>)> {
         let path = self.session.tree().node(self.selected?).path.clone();
         let pos = self.file_view.as_ref().and_then(|fv| fv.read(cx).cursor_location()).map(|(p, l, _)| (p, l));
         Some((path, pos))
     }
 
-    /// Go to definition found `path`: open it at `line` of file pane `pane`.
-    fn reveal_definition(&mut self, path: String, pane: usize, line: u32, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(here) = self.here(cx) {
+    /// Go to definition found `path`: preview it at `line` of file pane `pane`. `from` is where
+    /// the lookup started (the file and cursor of the tab), for going back.
+    pub fn reveal_definition(
+        &mut self,
+        from: Option<(String, Option<(usize, u32)>)>,
+        path: String,
+        pane: usize,
+        line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(here) = from {
             self.jumps_back.push(here);
             self.jumps_fwd.clear();
         }
@@ -475,9 +503,9 @@ impl TreeView {
         self.focus_comparison_later(window, cx);
     }
 
-    /// Back (or forward) across files after go to definition.
-    fn jump(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let here = self.here(cx);
+    /// Back (or forward) across files after go to definition; `here` is the tab's file and
+    /// cursor.
+    pub fn jump(&mut self, forward: bool, here: Option<(String, Option<(usize, u32)>)>, window: &mut Window, cx: &mut Context<Self>) {
         let (from, to) = if forward { (&mut self.jumps_fwd, &mut self.jumps_back) } else { (&mut self.jumps_back, &mut self.jumps_fwd) };
         let Some((path, pos)) = from.pop() else { return };
         to.extend(here);
@@ -492,22 +520,6 @@ impl TreeView {
                 window.focus(&fv.focus_handle(cx), cx);
             }
         });
-    }
-
-    /// Alt+1: the file list's focus and the open comparison's, if any.
-    pub fn focus_handles(&self, cx: &App) -> (FocusHandle, Option<FocusHandle>) {
-        (self.focus.clone(), self.file_view.as_ref().map(|fv| fv.focus_handle(cx)))
-    }
-
-    /// Focus the open comparison (Alt+1 back, vim Ctrl+W l); false without one.
-    pub fn focus_comparison(&self, window: &mut Window, cx: &mut App) -> bool {
-        match &self.file_view {
-            Some(fv) => {
-                window.focus(&fv.focus_handle(cx), cx);
-                true
-            }
-            None => false,
-        }
     }
 
     fn toggle(&mut self, id: NodeId, cx: &mut Context<Self>) {
@@ -559,6 +571,13 @@ impl TreeView {
             }
             None => false,
         }
+    }
+
+    /// Tests: let the scan finish and show its rows.
+    #[cfg(test)]
+    pub fn wait_for_scan(&mut self) {
+        self.session.wait();
+        self.rebuild_rows();
     }
 
     pub fn file_view(&self) -> Option<&Entity<FileDiffView>> {
@@ -990,7 +1009,7 @@ impl Render for TreeView {
             .track_scroll(&self.scroll)
             .flex_1()
             .min_h_0();
-        let left = v_flex()
+        v_flex()
             .id("tree-panel")
             .key_context(if state::settings(cx).vim_mode { "TreeCompare vim" } else { "TreeCompare" })
             .track_focus(&self.focus)
@@ -1002,11 +1021,14 @@ impl Render for TreeView {
             .on_action(cx.listener(|this, _: &ExpandAll, _, cx| this.set_all_expanded(true, cx)))
             .on_action(cx.listener(|this, _: &CollapseAll, _, cx| this.set_all_expanded(false, cx)))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.move_selection(isize::MAX / 2, cx)))
-            .on_action(cx.listener(|this, _: &PaneRight, window, cx| {
-                this.focus_comparison(window, cx);
+            .on_action(cx.listener(|this, _: &FocusList, window, cx| {
+                window.focus(&this.focus, cx);
+                cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &PaneNext, window, cx| {
-                this.focus_comparison(window, cx);
+            .on_action(cx.listener(|this, _: &KeepOpen, _, cx| {
+                if let Some(id) = this.selected {
+                    this.open_in_tab(id, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &Collapse, _, cx| {
                 if let Some(id) = this.selected {
@@ -1034,9 +1056,7 @@ impl Render for TreeView {
             .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
                 if let Some(id) = this.selected {
                     this.open_node(id, cx);
-                    if let Some(fv) = &this.file_view {
-                        window.focus(&fv.focus_handle(cx), cx);
-                    }
+                    this.focus_comparison_later(window, cx);
                     cx.notify();
                 }
             }))
@@ -1065,38 +1085,7 @@ impl Render for TreeView {
             } else {
                 list.into_any_element()
             })
-            .child(self.render_summary(cx));
-
-        let right = match &self.file_view {
-            Some(fv) => fv.clone().into_any_element(),
-            None => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(theme.muted_foreground)
-                .child("Select a file to compare")
-                .into_any_element(),
-        };
-
-        // On the root, so the comparison (beside the list, not inside it) reaches it too:
-        // vim Ctrl+W h from the left pane.
-        div()
-            .size_full()
-            .on_action(cx.listener(|this, _: &FocusList, window, cx| {
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, a: &RevealDefinition, window, cx| {
-                this.reveal_definition(a.path.clone(), a.pane, a.line, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &JumpBack, window, cx| this.jump(false, window, cx)))
-            .on_action(cx.listener(|this, _: &JumpForward, window, cx| this.jump(true, window, cx)))
-            .child(
-                h_resizable("tree-split")
-                    .child(resizable_panel().size(px(460.0)).size_range(px(240.0)..px(1400.0)).child(left))
-                    .child(resizable_panel().child(right)),
-            )
+            .child(self.render_summary(cx))
     }
 }
 
@@ -1176,8 +1165,9 @@ mod ui_tests {
         let o = opened.clone();
         let _sub = cx.update(|_, cx| {
             cx.subscribe(&view, move |_, ev: &TreeEvent, _| {
-                let TreeEvent::OpenInTab { path, .. } = ev;
-                o.borrow_mut().push(path.clone());
+                if let TreeEvent::OpenInTab { path, .. } = ev {
+                    o.borrow_mut().push(path.clone());
+                }
             })
         });
         cx.update(|_, cx| view.update(cx, |v, _| v.session.wait()));
@@ -1204,97 +1194,4 @@ mod ui_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[gpui::test]
-    fn goto_definition_in_another_file(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("fastdiff-tree-test-gd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        for (side, n) in [("a", 1), ("b", 2)] {
-            std::fs::create_dir_all(dir.join(side).join("src")).unwrap();
-            std::fs::write(dir.join(side).join("src/main.rs"), format!("fn main() {{\n    parse_args({n});\n}}\n")).unwrap();
-            std::fs::write(dir.join(side).join("src/args.rs"), "\npub fn parse_args(n: u32) {}\n").unwrap();
-        }
-        crate::ui::test_app(cx, |s| s.vim_mode = true);
-        let spec = TreeSpec {
-            sources: vec![Arc::new(fastdiff_tree::FsSource::new(dir.join("a"))), Arc::new(fastdiff_tree::FsSource::new(dir.join("b")))],
-            repo: None,
-            title: "test".into(),
-        };
-        let (view, cx) = cx.add_window_view(|window, cx| TreeView::new(spec, None, false, DiffOptions::default(), window, cx));
-        cx.update(|window, cx| {
-            view.update(cx, |v, cx| {
-                v.session.wait();
-                v.show_same = true;
-                v.rebuild_rows();
-                let id = v.session.tree().find("src/main.rs").unwrap();
-                v.select(id, true, cx);
-            });
-            let (_, fv) = view.read(cx).focus_handles(cx);
-            window.focus(&fv.unwrap(), cx);
-        });
-        cx.run_until_parked();
-        let open_file = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            cx.update(|_, cx| {
-                let v = view.read(cx);
-                let path = v.session.tree().node(v.selected.unwrap()).path.clone();
-                let pos = v.file_view.as_ref().and_then(|f| f.read(cx).cursor_location());
-                (path, pos)
-            })
-        };
-        // The cursor is on the change (line 2); `w` to the call, then gd.
-        cx.simulate_keystrokes("^ g d");
-        let (path, pos) = open_file(cx);
-        assert_eq!(path, "src/args.rs");
-        assert_eq!(pos.map(|p| p.1), Some(1), "the definition's line");
-        cx.simulate_keystrokes("ctrl-o");
-        let (path, pos) = open_file(cx);
-        assert_eq!(path, "src/main.rs", "Ctrl+O goes back to the file");
-        assert_eq!(pos.map(|p| p.1), Some(1));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[gpui::test]
-    fn vim_ctrl_w_moves_between_list_and_comparison(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("fastdiff-tree-test-w-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        for (side, text) in [("a", "one\n"), ("b", "two\n")] {
-            std::fs::create_dir_all(dir.join(side)).unwrap();
-            std::fs::write(dir.join(side).join("f.txt"), text).unwrap();
-        }
-        crate::ui::test_app(cx, |s| s.vim_mode = true);
-        let spec = TreeSpec {
-            sources: vec![Arc::new(fastdiff_tree::FsSource::new(dir.join("a"))), Arc::new(fastdiff_tree::FsSource::new(dir.join("b")))],
-            repo: None,
-            title: "test".into(),
-        };
-        let (view, cx) = cx.add_window_view(|window, cx| TreeView::new(spec, None, false, DiffOptions::default(), window, cx));
-        cx.update(|window, cx| {
-            view.update(cx, |v, cx| {
-                v.session.wait();
-                v.rebuild_rows();
-                let id = v.session.tree().find("f.txt").unwrap();
-                v.select(id, true, cx);
-            });
-            let focus = view.read(cx).focus.clone();
-            window.focus(&focus, cx);
-        });
-        cx.run_until_parked();
-        let focused = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                let (list, file) = view.read(cx).focus_handles(cx);
-                (list.is_focused(window), file.is_some_and(|f| f.is_focused(window)))
-            })
-        };
-        assert_eq!(focused(cx), (true, false));
-        cx.simulate_keystrokes("ctrl-w l");
-        assert_eq!(focused(cx), (false, true), "Ctrl+W l: into the comparison");
-        cx.simulate_keystrokes("ctrl-w l");
-        assert_eq!(focused(cx), (false, true), "Ctrl+W l in the last pane stays");
-        cx.simulate_keystrokes("ctrl-w h");
-        assert_eq!(focused(cx), (false, true), "Ctrl+W h: to the left pane first");
-        cx.simulate_keystrokes("ctrl-w h");
-        assert_eq!(focused(cx), (true, false), "Ctrl+W h in the left pane: back to the list");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

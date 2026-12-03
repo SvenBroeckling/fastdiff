@@ -23,7 +23,6 @@ pub fn open_add(draft: Bookmark, window: &mut Window, cx: &mut App) {
         s.set_value(draft.name.clone(), window, cx);
         s
     });
-    input.update(cx, |s, cx| s.focus(window, cx));
     let save = {
         let input = input.clone();
         let draft = draft.clone();
@@ -45,6 +44,7 @@ pub fn open_add(draft: Bookmark, window: &mut Window, cx: &mut App) {
     })
     .detach();
     let location = draft.location();
+    let focus = input.clone();
     window.open_dialog(cx, move |dialog, _, cx| {
         let save = save.clone();
         dialog
@@ -68,6 +68,7 @@ pub fn open_add(draft: Bookmark, window: &mut Window, cx: &mut App) {
                     })),
             )
     });
+    focus.update(cx, |s, cx| s.focus(window, cx));
 }
 
 /// List all bookmarks with rename, go to and delete.
