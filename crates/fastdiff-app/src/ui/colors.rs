@@ -37,7 +37,7 @@ impl DiffColors {
     pub fn get(cx: &App) -> Self {
         let theme = cx.theme();
         let dark = theme.mode.is_dark();
-        let (l_bg, l_strong, s) = if dark { (0.20, 0.33, 0.45) } else { (0.92, 0.80, 0.65) };
+        let (l_bg, l_strong, s) = if dark { (0.24, 0.36, 0.50) } else { (0.91, 0.79, 0.65) };
         let c = |deg: f32| hsla(h(deg), s, l_bg, 1.0);
         let cs = |deg: f32| hsla(h(deg), s + 0.1, l_strong, 1.0);
         Self {

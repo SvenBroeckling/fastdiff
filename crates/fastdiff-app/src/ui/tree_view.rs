@@ -376,7 +376,8 @@ impl TreeView {
                     if n.similarity < 100 { format!("← {f} ({}%)", n.similarity) } else { format!("← {f}") }
                 })
             };
-            let sizes: Vec<String> = (0..panes)
+            let show_sizes = self.show_sizes();
+            let sizes: Vec<String> = (0..if show_sizes { panes } else { 0 })
                 .map(|i| match &n.entries[i] {
                     Some(e) if !is_dir => e.size.map(human_size).unwrap_or_default(),
                     Some(_) => String::new(),
@@ -439,9 +440,10 @@ impl TreeView {
                             .flex_1()
                             .min_w_0()
                             .gap_2()
-                            .child(div().truncate().text_color(name_color).child(name))
+                            .overflow_hidden()
+                            .child(div().flex_shrink_0().max_w_full().truncate().text_color(name_color).child(name))
                             .when_some(detail, |el, d| {
-                                el.child(div().truncate().text_xs().text_color(theme.muted_foreground).child(d))
+                                el.child(div().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(d))
                             }),
                     )
                     .child(line_bar(lines, theme.green, theme.red))
@@ -581,6 +583,11 @@ impl TreeView {
             )
     }
 
+    /// Size columns only make sense when sizes are known (not for git trees).
+    fn show_sizes(&self) -> bool {
+        self.spec.repo.is_none()
+    }
+
     fn render_columns_header(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let sources = &self.spec.sources;
@@ -593,8 +600,8 @@ impl TreeView {
             .border_b_1()
             .border_color(theme.border)
             .child(div().flex_1().child("Name"))
-            .child(div().w(px(90.0)).text_right().child("Lines"))
-            .children(sources.iter().map(|s| {
+            .child(div().w(px(110.0)).text_right().child("Lines"))
+            .children(sources.iter().filter(|_| self.show_sizes()).map(|s| {
                 div().w(px(64.0)).text_right().truncate().child(SharedString::from(s.label()))
             }))
     }
@@ -602,21 +609,41 @@ impl TreeView {
 
 fn line_bar(lines: (u64, u64), green: Hsla, red: Hsla) -> impl IntoElement {
     let (a, r) = lines;
-    let total = (a + r).max(1) as f32;
-    let blocks = 5.0;
-    let ga = if a + r == 0 { 0 } else { ((a as f32 / total) * blocks).round().max(if a > 0 { 1.0 } else { 0.0 }) as usize };
-    let rb = if a + r == 0 { 0 } else { (blocks as usize).saturating_sub(ga).min(if r > 0 { 5 } else { 0 }) };
+    let total = a + r;
+    // Bar length grows with the size of the change (1..=5 blocks), split by added/removed.
+    let blocks: usize = match total {
+        0 => 0,
+        1..=4 => 1,
+        5..=19 => 2,
+        20..=99 => 3,
+        100..=499 => 4,
+        _ => 5,
+    };
+    let ga = if total == 0 {
+        0
+    } else {
+        let mut g = ((a as f64 / total as f64) * blocks as f64).round() as usize;
+        if a > 0 && g == 0 {
+            g = 1;
+        }
+        if r > 0 && g == blocks && blocks > 1 {
+            g -= 1;
+        }
+        g
+    };
+    let rb = blocks - ga;
     h_flex()
-        .w(px(90.0))
+        .w(px(110.0))
         .flex_none()
         .justify_end()
         .gap_1()
         .text_xs()
-        .when(a + r > 0, |el| {
+        .when(total > 0, |el| {
             el.child(div().text_color(green).child(format!("+{a}")))
                 .child(div().text_color(red).child(format!("−{r}")))
                 .child(
                     h_flex()
+                        .w(px(24.0))
                         .gap(px(1.0))
                         .children((0..ga).map(move |_| div().w(px(4.0)).h(px(8.0)).bg(green)))
                         .children((0..rb).map(move |_| div().w(px(4.0)).h(px(8.0)).bg(red))),

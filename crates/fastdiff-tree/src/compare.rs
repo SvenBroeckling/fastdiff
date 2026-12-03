@@ -1052,7 +1052,10 @@ impl Inner {
     // Line stats
 
     fn compute_line_stats(self: &Arc<Self>) {
-        let jobs: Vec<(NodeId, String, String)> = {
+        // (node, old path in pane 0, new path in pane 1); a missing side counts as empty, so
+        // added and removed files report their full line count like `git diff --stat`.
+        type Job = (NodeId, Option<String>, Option<String>);
+        let jobs: Vec<Job> = {
             let tree = self.tree.read();
             let max = self.opts.max_text_size;
             let small = |e: &Entry| e.kind == EntryKind::File && e.size.is_none_or(|s| s <= max);
@@ -1061,19 +1064,29 @@ impl Inner {
                 .enumerate()
                 .filter_map(|(i, n)| {
                     let id = i as NodeId;
-                    let (old_id, old_pane) = match n.status {
-                        Status::Modified => (id, 0),
-                        Status::Renamed if n.similarity < 100 => {
-                            (tree.find(n.rename_from.as_deref()?)?, 0)
+                    match n.status {
+                        Status::Modified => {
+                            let (old, new) = (n.entries[0].as_ref()?, n.entries[1].as_ref()?);
+                            (small(old) && small(new))
+                                .then(|| (id, tree.pane_path(id, 0), tree.pane_path(id, 1)))
                         }
-                        _ => return None,
-                    };
-                    let old = tree.node(old_id).entries[old_pane].as_ref()?;
-                    let new = n.entries[1].as_ref()?;
-                    if !small(old) || !small(new) {
-                        return None;
+                        Status::Renamed if n.similarity < 100 => {
+                            let old_id = tree.find(n.rename_from.as_deref()?)?;
+                            let old = tree.node(old_id).entries[0].as_ref()?;
+                            let new = n.entries[1].as_ref()?;
+                            (small(old) && small(new))
+                                .then(|| (id, tree.pane_path(old_id, 0), tree.pane_path(id, 1)))
+                        }
+                        Status::Added => {
+                            let new = n.entries[1].as_ref()?;
+                            small(new).then(|| (id, None, tree.pane_path(id, 1)))
+                        }
+                        Status::Removed => {
+                            let old = n.entries[0].as_ref()?;
+                            small(old).then(|| (id, tree.pane_path(id, 0), None))
+                        }
+                        _ => None,
                     }
-                    Some((id, tree.pane_path(old_id, old_pane)?, tree.pane_path(id, 1)?))
                 })
                 .collect()
         };
@@ -1087,7 +1100,7 @@ impl Inner {
                     if self.is_cancelled() {
                         return None;
                     }
-                    Some((*id, self.line_stats_for(a, b)?))
+                    Some((*id, self.line_stats_for(a.as_deref(), b.as_deref())?))
                 })
                 .collect();
             if results.is_empty() {
@@ -1107,10 +1120,17 @@ impl Inner {
         }
     }
 
-    /// Line diff stats of pane 0 path `a` vs pane 1 path `b`; None for binary/unreadable.
-    fn line_stats_for(&self, a: &str, b: &str) -> Option<DiffStats> {
-        let x = self.sources[0].read(a).ok()?;
-        let y = self.sources[1].read(b).ok()?;
+    /// Line diff stats of pane 0 path `a` vs pane 1 path `b` (None = empty side); None for
+    /// binary/unreadable files.
+    fn line_stats_for(&self, a: Option<&str>, b: Option<&str>) -> Option<DiffStats> {
+        let read = |pane: usize, p: Option<&str>| -> Option<Vec<u8>> {
+            match p {
+                Some(p) => self.sources[pane].read(p).ok(),
+                None => Some(Vec::new()),
+            }
+        };
+        let x = read(0, a)?;
+        let y = read(1, b)?;
         let max = self.opts.max_text_size;
         if x.len() as u64 > max || y.len() as u64 > max || looks_binary(&x) || looks_binary(&y) {
             return None;
@@ -1121,6 +1141,11 @@ impl Inner {
             let tb = TextFile::from_bytes(y);
             if ta.is_binary() || tb.is_binary() {
                 return None;
+            }
+            if a.is_none() || b.is_none() {
+                // One side empty: no diff needed.
+                let changes = u32::from(ta.line_count() + tb.line_count() > 0);
+                return Some(DiffStats { added: tb.line_count(), removed: ta.line_count(), changes });
             }
             Some(diff_texts(&ta, &tb, &DiffOptions::default()).stats)
         }))
@@ -1191,7 +1216,7 @@ impl Inner {
                 && small(&entries[0])
                 && small(&entries[1])
             {
-                lines = self.line_stats_for(&a, &b);
+                lines = self.line_stats_for(Some(&a), Some(&b));
             }
         }
         if self.is_cancelled() {

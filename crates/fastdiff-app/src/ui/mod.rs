@@ -29,7 +29,9 @@ use tree_view::TreeView;
 
 pub fn run(request: Request, args: Args) {
     let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    log::info!("starting application");
     app.run(move |cx: &mut App| {
+        log::info!("application running");
         gpui_component::init(cx);
         actions::bind(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -46,6 +48,7 @@ pub fn run(request: Request, args: Args) {
             let ws = cx.new(|cx| Workspace::new(request, args, window, cx));
             cx.new(|cx| Root::new(ws, window, cx))
         });
+        log::info!("window opened: {}", window.is_ok());
         if let Err(e) = window {
             eprintln!("fastdiff: cannot open window: {e:#}");
             cx.quit();
@@ -59,6 +62,36 @@ pub fn run(request: Request, args: Args) {
         .detach();
         cx.activate(true);
     });
+}
+
+/// Follow the OS light/dark preference and use the system's UI and monospace fonts.
+fn apply_system_look(window: &mut Window, cx: &mut App) {
+    gpui_component::Theme::sync_system_appearance(Some(window), cx);
+    let (ui, mono) = system_fonts();
+    gpui_component::Theme::update(cx, |t| {
+        t.font_family = ui.into();
+        t.mono_font_family = mono.into();
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn system_fonts() -> (String, String) {
+    ("Segoe UI".into(), "Cascadia Mono".into())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn system_fonts() -> (String, String) {
+    let fc = |pattern: &str, fallback: &str| {
+        std::process::Command::new("fc-match")
+            .args(["-f", "%{family[0]}", pattern])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    (fc("sans-serif", "Noto Sans"), fc("monospace", "DejaVu Sans Mono"))
 }
 
 enum TabView {
@@ -99,7 +132,17 @@ pub struct Workspace {
 
 impl Workspace {
     fn new(request: Request, args: Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut this = Self { tabs: Vec::new(), active: 0, args, _subs: Vec::new() };
+        apply_system_look(window, cx);
+        let appearance_sub = cx.observe_window_appearance(window, |_, window, cx| {
+            gpui_component::Theme::sync_system_appearance(Some(window), cx);
+        });
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.check_external_changes(cx);
+            }
+        });
+        let mut this =
+            Self { tabs: Vec::new(), active: 0, args, _subs: vec![appearance_sub, activation_sub] };
         this.open(request, window, cx);
         this
     }
@@ -172,6 +215,18 @@ impl Workspace {
         if let Some(Tab { view: TabView::Tree(tree), .. }) = self.tabs.get(self.active) {
             tree.update(cx, |t, cx| t.step_file(forward, cx));
             let _ = window;
+        }
+    }
+
+    /// Reload files of the active tab that changed on disk (on window activation).
+    fn check_external_changes(&mut self, cx: &mut Context<Self>) {
+        let file = match self.tabs.get(self.active).map(|t| &t.view) {
+            Some(TabView::File(f)) => Some(f.clone()),
+            Some(TabView::Tree(t)) => t.read(cx).file_view().cloned(),
+            _ => None,
+        };
+        if let Some(f) = file {
+            f.update(cx, |f, cx| f.check_external_changes(cx));
         }
     }
 

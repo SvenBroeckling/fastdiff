@@ -177,6 +177,19 @@ pub struct FileDiffView {
     focus: FocusHandle,
     generation: u64,
     highlighters: Rc<Vec<Option<SyntaxHighlighter>>>,
+    stamps: Vec<Option<(u64, std::time::SystemTime)>>,
+    restore_scroll: Option<f32>,
+}
+
+/// Size and mtime of the local files behind `specs` (None for non-local sides).
+fn file_stamps(specs: &[FileSpec]) -> Vec<Option<(u64, std::time::SystemTime)>> {
+    specs
+        .iter()
+        .map(|s| {
+            let m = std::fs::metadata(s.local_path()?).ok()?;
+            Some((m.len(), m.modified().ok()?))
+        })
+        .collect()
 }
 
 impl Focusable for FileDiffView {
@@ -210,6 +223,8 @@ impl FileDiffView {
             focus: cx.focus_handle(),
             generation: 0,
             highlighters: Rc::new(Vec::new()),
+            stamps: Vec::new(),
+            restore_scroll: None,
         };
         this.reload(cx);
         this
@@ -225,6 +240,7 @@ impl FileDiffView {
 
     /// Reload files from disk/sources and recompute.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.stamps = file_stamps(&self.specs);
         self.generation += 1;
         let generation = self.generation;
         let specs = self.specs.clone();
@@ -261,6 +277,17 @@ impl FileDiffView {
             });
         })
         .detach();
+    }
+
+    /// Reload (keeping the scroll position) if a file changed on disk since it was loaded.
+    pub fn check_external_changes(&mut self, cx: &mut Context<Self>) {
+        if self.loading || file_stamps(&self.specs) == self.stamps {
+            return;
+        }
+        if self.model.is_some() {
+            self.restore_scroll = Some(self.scroll_y);
+        }
+        self.reload(cx);
     }
 
     /// Parse all panes for syntax highlighting in the background.
@@ -331,6 +358,11 @@ impl FileDiffView {
     fn set_model(&mut self, model: Arc<DiffModel>) {
         self.model = Some(model);
         self.realign();
+        if let Some(y) = self.restore_scroll.take() {
+            self.current = None;
+            self.scroll_y = y.min(self.max_scroll());
+            return;
+        }
         // Jump to the first change.
         self.current = None;
         if !self.spans.is_empty() {
@@ -563,6 +595,7 @@ impl FileDiffView {
             .gap_1()
             .px_2()
             .py_1()
+            .overflow_hidden()
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
@@ -590,6 +623,8 @@ impl FileDiffView {
             .child(
                 div()
                     .text_sm()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .min_w(px(70.))
                     .child(if changes == 0 && !self.loading {
                         "no changes".to_string()
