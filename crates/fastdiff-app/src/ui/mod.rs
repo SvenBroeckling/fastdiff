@@ -32,11 +32,11 @@ use gpui_component::{
 
 use crate::cli::{self, Args};
 use crate::config::{self, Bookmark, Origin};
-use crate::input::Request;
+use crate::input::{FileSpec, Request};
 use actions::*;
 use file_view::FileDiffView;
 use start::{StartEvent, StartView};
-use tree_view::TreeView;
+use tree_view::{TreeEvent, TreeView};
 
 // Icons beyond gpui-kit's default set (the full Lucide catalog would add 7 MB).
 gpui_kit_assets::icon_assets!(ExtraIcons, [BetweenHorizontalStart, Columns2, FoldVertical, Pilcrow, Rows2, Space, TextWrap, ListTree, List, Eye, EyeOff, ChevronsUpDown, ChevronsDownUp, Scale, RefreshCw, CaseSensitive, Search]);
@@ -245,6 +245,11 @@ impl Workspace {
                 let quick = self.args.quick;
                 let key = origin.clone();
                 let view = cx.new(|cx| TreeView::new(spec, key, quick, file_opts, window, cx));
+                let sub = cx.subscribe_in(&view, window, |this, _, ev: &TreeEvent, window, cx| {
+                    let TreeEvent::OpenInTab { files, labels, origin, path } = ev;
+                    this.open_file_tab(files.clone(), labels.clone(), origin.clone(), path.clone(), window, cx);
+                });
+                self._subs.push(sub);
                 let title = view.read(cx).title();
                 Tab { title: title.into(), view: TabView::Tree(view), origin: origin.clone() }
             }
@@ -264,6 +269,40 @@ impl Workspace {
         self.tabs[self.active].view.focus(window, cx);
         window.set_window_title(&format!("{} — fastdiff", self.tabs[self.active].title));
         cx.notify();
+    }
+
+    /// A file of a folder or git comparison in a tab of its own, opened in the background
+    /// (middle click, like a browser).
+    fn open_file_tab(
+        &mut self,
+        files: Vec<FileSpec>,
+        labels: Vec<String>,
+        origin: Option<Origin>,
+        path: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file_opts = self.file_options(cx);
+        let title = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let view = cx.new(|cx| {
+            let mut v = FileDiffView::new(files, labels, file_opts, cx);
+            v.set_bookmark_key(origin, Some(path));
+            v
+        });
+        // No origin: the tab is not a stored comparison of its own (recent list, dedup).
+        self.tabs.insert(self.active + 1, Tab { title: title.into(), view: TabView::File(view), origin: None });
+        cx.notify();
+    }
+
+    /// Alt+1: from the comparison to the file list and back.
+    fn focus_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Tab { view: TabView::Tree(t), .. }) = self.tabs.get(self.active) {
+            let (list, comparison) = t.read(cx).focus_handles(cx);
+            match comparison {
+                Some(c) if list.is_focused(window) => window.focus(&c, cx),
+                _ => window.focus(&list, cx),
+            }
+        }
     }
 
     /// Open a stored comparison, or switch to its tab if it is already open.
@@ -653,6 +692,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &ToggleWrap, _, cx| state::update_settings(cx, |s| s.wrap_lines = !s.wrap_lines)))
             .on_action(cx.listener(|_, _: &ToggleVim, _, cx| state::update_settings(cx, |s| s.vim_mode = !s.vim_mode)))
             .on_action(cx.listener(|this, _: &GotoFile, window, cx| this.goto_file(window, cx)))
+            .on_action(cx.listener(|this, _: &FocusNavigation, window, cx| this.focus_navigation(window, cx)))
             .on_action(cx.listener(|this, _: &FindText, window, cx| this.find_text(window, cx)))
             .on_action(cx.listener(|this, a: &SetMark, window, cx| this.set_mark(a.0, window, cx)))
             .on_action(cx.listener(|this, a: &JumpMark, window, cx| this.jump_mark(a.0, window, cx)))

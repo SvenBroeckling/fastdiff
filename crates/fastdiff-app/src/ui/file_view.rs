@@ -1099,16 +1099,22 @@ impl FileDiffView {
         cx.notify();
     }
 
-    fn switch_pane(&mut self, to: impl FnOnce(usize, usize) -> usize, cx: &mut Context<Self>) {
-        if self.is_unified() {
-            return;
-        }
-        let panes = self.specs.len();
+    /// Vim Ctrl+W h/l/w: move the cursor to another pane. `to(pane, panes)` gives the new
+    /// pane, `None` leaves the comparison for the file list (in a folder or git comparison).
+    fn switch_pane(&mut self, to: impl FnOnce(usize, usize) -> Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let panes = if self.is_unified() { 1 } else { self.specs.len() };
         if self.selection.is_none() {
             self.move_cursor(0, cx);
         }
-        if let Some(sel) = &mut self.selection {
-            sel.pane = to(sel.pane, panes).min(panes - 1);
+        let pane = self.selection.map_or(0, |s| if self.is_unified() { 0 } else { s.pane });
+        match to(pane, panes) {
+            Some(p) if !self.is_unified() => {
+                if let Some(sel) = &mut self.selection {
+                    sel.pane = p.min(panes - 1);
+                }
+            }
+            Some(_) => {}
+            None => window.dispatch_action(Box::new(FocusList), cx),
         }
         cx.notify();
     }
@@ -1901,9 +1907,9 @@ impl Render for FileDiffView {
             .on_action(cx.listener(|this, _: &WordNext, _, cx| this.move_col(word_start_after, true, cx)))
             .on_action(cx.listener(|this, _: &WordPrev, _, cx| this.move_col(word_start_before, false, cx)))
             .on_action(cx.listener(|this, _: &WordEnd, _, cx| this.move_col(word_end_after, true, cx)))
-            .on_action(cx.listener(|this, _: &PaneLeft, _, cx| this.switch_pane(|p, _| p.saturating_sub(1), cx)))
-            .on_action(cx.listener(|this, _: &PaneRight, _, cx| this.switch_pane(|p, _| p + 1, cx)))
-            .on_action(cx.listener(|this, _: &PaneNext, _, cx| this.switch_pane(|p, n| (p + 1) % n, cx)))
+            .on_action(cx.listener(|this, _: &PaneLeft, window, cx| this.switch_pane(|p, _| p.checked_sub(1), window, cx)))
+            .on_action(cx.listener(|this, _: &PaneRight, window, cx| this.switch_pane(|p, n| Some((p + 1).min(n - 1)), window, cx)))
+            .on_action(cx.listener(|this, _: &PaneNext, window, cx| this.switch_pane(|p, n| (p + 1 < n).then_some(p + 1), window, cx)))
             .on_action(cx.listener(|this, _: &SearchWordForward, _, cx| this.search_word(false, cx)))
             .on_action(cx.listener(|this, _: &SearchWordBackward, _, cx| this.search_word(true, cx)))
             .on_action(cx.listener(|this, _: &FindForward, window, cx| this.open_find_bar(false, window, cx)))

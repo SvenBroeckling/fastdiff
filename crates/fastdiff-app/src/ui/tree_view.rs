@@ -41,6 +41,13 @@ struct TreeRow {
     depth: u16,
 }
 
+pub enum TreeEvent {
+    /// Open a file of the comparison in a tab of its own (middle click).
+    OpenInTab { files: Vec<FileSpec>, labels: Vec<String>, origin: Option<Origin>, path: String },
+}
+
+impl gpui::EventEmitter<TreeEvent> for TreeView {}
+
 pub struct TreeView {
     spec: TreeSpec,
     opts: CompareOptions,
@@ -393,10 +400,29 @@ impl TreeView {
     }
 
     fn open_node(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        let Some((specs, labels, file_path)) = self.file_specs(id) else { return };
+        let opts = self.file_opts.clone();
+        let origin = self.origin.clone();
+        self.file_view = Some(cx.new(|cx| {
+            let mut v = FileDiffView::new(specs, labels, opts, cx);
+            v.set_bookmark_key(origin, Some(file_path));
+            v
+        }));
+    }
+
+    /// Middle click: the file in a tab of its own.
+    fn open_in_tab(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if let Some((files, labels, path)) = self.file_specs(id) {
+            cx.emit(TreeEvent::OpenInTab { files, labels, origin: self.origin.clone(), path });
+        }
+    }
+
+    /// The panes of file `id`: specs, labels and the path (None for folders).
+    fn file_specs(&self, id: NodeId) -> Option<(Vec<FileSpec>, Vec<String>, String)> {
         let tree = self.session.tree();
         let n = tree.node(id);
         if n.is_dir() {
-            return;
+            return None;
         }
         let panes = self.spec.sources.len();
         let reference = if panes == 3 { 1 } else { 0 };
@@ -424,15 +450,23 @@ impl TreeView {
                 }
             }
         }
-        let file_path = n.path.clone();
-        drop(tree);
-        let opts = self.file_opts.clone();
-        let origin = self.origin.clone();
-        self.file_view = Some(cx.new(|cx| {
-            let mut v = FileDiffView::new(specs, labels, opts, cx);
-            v.set_bookmark_key(origin, Some(file_path));
-            v
-        }));
+        Some((specs, labels, n.path.clone()))
+    }
+
+    /// Alt+1: the file list's focus and the open comparison's, if any.
+    pub fn focus_handles(&self, cx: &App) -> (FocusHandle, Option<FocusHandle>) {
+        (self.focus.clone(), self.file_view.as_ref().map(|fv| fv.focus_handle(cx)))
+    }
+
+    /// Focus the open comparison (Alt+1 back, vim Ctrl+W l); false without one.
+    pub fn focus_comparison(&self, window: &mut Window, cx: &mut App) -> bool {
+        match &self.file_view {
+            Some(fv) => {
+                window.focus(&fv.focus_handle(cx), cx);
+                true
+            }
+            None => false,
+        }
     }
 
     fn toggle(&mut self, id: NodeId, cx: &mut Context<Self>) {
@@ -539,9 +573,11 @@ impl TreeView {
                 }
             };
             let removed = n.status == Status::Removed;
+            let debug_path = &n.path;
             out.push(
                 h_flex()
                     .id(("row", ix))
+                    .debug_selector(|| format!("tree-row:{debug_path}"))
                     .h(rems(1.9))
                     .w_full()
                     .px_2()
@@ -559,11 +595,34 @@ impl TreeView {
                             this.select(id, !is_dir, cx);
                         }),
                     )
+                    .when(!is_dir, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| this.open_in_tab(id, cx)),
+                        )
+                    })
                     .child(div().w(rems(row.depth as f32 * 1.15)).flex_none())
                     .child(
                         div()
+                            .id(("chevron", ix))
+                            .debug_selector(|| format!("tree-chevron:{debug_path}"))
                             .w(rems(1.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
                             .flex_none()
+                            .when(is_dir, |el| {
+                                // One click on the chevron opens or closes the folder.
+                                el.cursor_pointer().on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &gpui::MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        window.focus(&this.focus, cx);
+                                        this.toggle(id, cx);
+                                        this.select(id, false, cx);
+                                    }),
+                                )
+                            })
                             .when(is_dir, |el| {
                                 el.child(
                                     Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
@@ -902,9 +961,11 @@ impl Render for TreeView {
             .on_action(cx.listener(|this, _: &ExpandAll, _, cx| this.set_all_expanded(true, cx)))
             .on_action(cx.listener(|this, _: &CollapseAll, _, cx| this.set_all_expanded(false, cx)))
             .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.move_selection(isize::MAX / 2, cx)))
-            .on_action(cx.listener(|this, _: &FocusList, window, cx| {
-                window.focus(&this.focus, cx);
-                cx.notify();
+            .on_action(cx.listener(|this, _: &PaneRight, window, cx| {
+                this.focus_comparison(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PaneNext, window, cx| {
+                this.focus_comparison(window, cx);
             }))
             .on_action(cx.listener(|this, _: &Collapse, _, cx| {
                 if let Some(id) = this.selected {
@@ -977,9 +1038,19 @@ impl Render for TreeView {
                 .into_any_element(),
         };
 
-        h_resizable("tree-split")
-            .child(resizable_panel().size(px(460.0)).size_range(px(240.0)..px(1400.0)).child(left))
-            .child(resizable_panel().child(right))
+        // On the root, so the comparison (beside the list, not inside it) reaches it too:
+        // vim Ctrl+W h from the left pane.
+        div()
+            .size_full()
+            .on_action(cx.listener(|this, _: &FocusList, window, cx| {
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }))
+            .child(
+                h_resizable("tree-split")
+                    .child(resizable_panel().size(px(460.0)).size_range(px(240.0)..px(1400.0)).child(left))
+                    .child(resizable_panel().child(right)),
+            )
     }
 }
 
@@ -1037,6 +1108,98 @@ mod ui_tests {
         });
         cx.simulate_keystrokes("ctrl-shift-[");
         assert_eq!(names(&view, cx), vec!["x", "x/y", "x/y/f.txt", "z"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn chevron_click_and_middle_click(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("fastdiff-tree-test-click-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (side, text) in [("a", "one\n"), ("b", "two\n")] {
+            std::fs::create_dir_all(dir.join(side).join("x")).unwrap();
+            std::fs::write(dir.join(side).join("x/f.txt"), text).unwrap();
+        }
+        crate::ui::test_app(cx, |_| {});
+        let spec = TreeSpec {
+            sources: vec![Arc::new(fastdiff_tree::FsSource::new(dir.join("a"))), Arc::new(fastdiff_tree::FsSource::new(dir.join("b")))],
+            repo: None,
+            title: "test".into(),
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| TreeView::new(spec, None, false, DiffOptions::default(), window, cx));
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let o = opened.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, ev: &TreeEvent, _| {
+                let TreeEvent::OpenInTab { path, .. } = ev;
+                o.borrow_mut().push(path.clone());
+            })
+        });
+        cx.update(|_, cx| view.update(cx, |v, _| v.session.wait()));
+        let rows = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| cx.notify(view.entity_id()));
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let v = view.read(cx);
+                let tree = v.session.tree();
+                v.rows.iter().map(|r| tree.node(r.id).path.clone()).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(rows(cx), vec!["x", "x/f.txt"]);
+        let none = gpui::Modifiers::default();
+        let chevron = cx.debug_bounds("tree-chevron:x").expect("chevron drawn").center();
+        cx.simulate_click(chevron, none);
+        assert_eq!(rows(cx), vec!["x"], "one click on the chevron closes the folder");
+        cx.simulate_click(chevron, none);
+        assert_eq!(rows(cx), vec!["x", "x/f.txt"], "and opens it again");
+        let file = cx.debug_bounds("tree-row:x/f.txt").expect("row drawn").center();
+        cx.simulate_mouse_down(file, gpui::MouseButton::Middle, none);
+        cx.run_until_parked();
+        assert_eq!(*opened.borrow(), vec!["x/f.txt".to_string()], "middle click opens a tab");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn vim_ctrl_w_moves_between_list_and_comparison(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("fastdiff-tree-test-w-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (side, text) in [("a", "one\n"), ("b", "two\n")] {
+            std::fs::create_dir_all(dir.join(side)).unwrap();
+            std::fs::write(dir.join(side).join("f.txt"), text).unwrap();
+        }
+        crate::ui::test_app(cx, |s| s.vim_mode = true);
+        let spec = TreeSpec {
+            sources: vec![Arc::new(fastdiff_tree::FsSource::new(dir.join("a"))), Arc::new(fastdiff_tree::FsSource::new(dir.join("b")))],
+            repo: None,
+            title: "test".into(),
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| TreeView::new(spec, None, false, DiffOptions::default(), window, cx));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.session.wait();
+                v.rebuild_rows();
+                let id = v.session.tree().find("f.txt").unwrap();
+                v.select(id, true, cx);
+            });
+            let focus = view.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        cx.run_until_parked();
+        let focused = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let (list, file) = view.read(cx).focus_handles(cx);
+                (list.is_focused(window), file.is_some_and(|f| f.is_focused(window)))
+            })
+        };
+        assert_eq!(focused(cx), (true, false));
+        cx.simulate_keystrokes("ctrl-w l");
+        assert_eq!(focused(cx), (false, true), "Ctrl+W l: into the comparison");
+        cx.simulate_keystrokes("ctrl-w l");
+        assert_eq!(focused(cx), (false, true), "Ctrl+W l in the last pane stays");
+        cx.simulate_keystrokes("ctrl-w h");
+        assert_eq!(focused(cx), (false, true), "Ctrl+W h: to the left pane first");
+        cx.simulate_keystrokes("ctrl-w h");
+        assert_eq!(focused(cx), (true, false), "Ctrl+W h in the left pane: back to the list");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -84,7 +84,7 @@ directories.
 - Optional line wrapping (Alt+Z).
 - Optional vim keys (Settings › Keyboard): `hjkl`, `w b e`, `0 ^ $`, `gg G`, Ctrl+D/U/F/B,
   `]c [c` for changes, `/ ?` with `n N`, `* #`, `V` and `y`, `m{a-z}` marks (saved as
-  bookmarks) and `'{a-z}` to jump back, `gt gT`, Ctrl+W h/l.
+  bookmarks) and `'{a-z}` to jump back, `gt gT`, Ctrl+W h/l/w (also between the file list and the comparison).
 - Translucent, blurred window background like Zed, on compositors that support
   `ext-background-effect` or KDE blur (niri, KDE, Hyprland) and on Windows 11.
 
@@ -106,6 +106,8 @@ The bundled themes and their licenses are listed in
 | Alt+↓ / Alt+↑, Ctrl+D / Ctrl+E, F7 / Shift+F7 | next / previous change |
 | Alt+Shift+↓ / Alt+Shift+↑ | next / previous changed file |
 | ↑ ↓ ← → Enter | move, collapse, expand, open in the file tree |
+| Alt+1 | file list ↔ comparison |
+| Middle click (file list) | open the file in a new tab |
 | ↑ ↓ ← →, Home / End, Ctrl+← / → | move the cursor in a file comparison |
 | Shift+↑ / ↓, Shift+Page Up / Down | select lines (Ctrl+C copies them) |
 | Ctrl+↑ / ↓ | scroll without moving the cursor |
