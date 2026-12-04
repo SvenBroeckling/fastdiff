@@ -153,6 +153,12 @@ pub struct Settings {
     pub review_intro_seen: bool,
     /// Review mode: draw read changed lines faint.
     pub review_dim_read: bool,
+    /// Review report: code excerpts under flags and notes.
+    pub report_excerpts: bool,
+    /// Review report: leave out agent notes.
+    pub report_no_agent_notes: bool,
+    /// Review report: only what is still open.
+    pub report_open_only: bool,
 }
 
 
@@ -197,6 +203,9 @@ impl Default for Settings {
             gutter_icons: true,
             review_intro_seen: false,
             review_dim_read: false,
+            report_excerpts: true,
+            report_no_agent_notes: false,
+            report_open_only: false,
         }
     }
 }

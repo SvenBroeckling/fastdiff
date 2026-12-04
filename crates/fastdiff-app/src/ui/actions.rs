@@ -207,6 +207,11 @@ pub struct OpenBookmark(pub usize);
 #[action(namespace = fastdiff, no_json)]
 pub struct SetReadingOrder(pub usize);
 
+/// Review › Show: 0 unread only, 1 flagged only, 2 changed since the last round.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fastdiff, no_json)]
+pub struct ShowOnly(pub usize);
+
 /// Open recent comparison number `.0`.
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = fastdiff, no_json)]
@@ -298,8 +303,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("alt-f", OpenMenu(0), ws),
         KeyBinding::new("alt-e", OpenMenu(1), ws),
         KeyBinding::new("alt-v", OpenMenu(2), ws),
-        KeyBinding::new("alt-b", OpenMenu(3), ws),
-        KeyBinding::new("alt-h", OpenMenu(4), ws),
+        KeyBinding::new("alt-r", OpenMenu(3), ws),
+        KeyBinding::new("alt-b", OpenMenu(4), ws),
+        KeyBinding::new("alt-h", OpenMenu(5), ws),
         KeyBinding::new("escape", CloseCommandLine, Some("CommandLine > Input")),
         KeyBinding::new("up", CommandHistoryPrev, Some("CommandLine > Input")),
         KeyBinding::new("down", CommandHistoryNext, Some("CommandLine > Input")),
@@ -464,7 +470,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Enter, middle click (file list)", "Keep the file open in a tab of its own"),
     ("Ctrl+Enter (Go to file, Find)", "Open the file / the match in a new tab"),
     ("Escape", "Close a dialog"),
-    ("Alt+F, Alt+E, Alt+V, Alt+B, Alt+H", "Open the File, Edit, View, Bookmarks, Help menu"),
+    ("Alt+F, Alt+E, Alt+V, Alt+R, Alt+B, Alt+H", "Open the File, Edit, View, Review, Bookmarks, Help menu"),
     ("J / K, Ctrl+↓ / ↑ (file list)", "Scroll the comparison, the file list keeps the focus"),
     ("Middle click (tab)", "Close the tab"),
     ("Drag a tab", "Move the tab"),

@@ -93,6 +93,43 @@ impl Workspace {
 
     /// Review › Save Report… / Copy Report as Markdown: the same report as
     /// `fastdiff --review-report`, from the stored state (pending credit is written first).
+    /// Review › Save Report…: the options (remembered), then the file name.
+    pub fn save_report_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tree().is_none() {
+            window.push_notification("The report covers folder and git comparisons.", cx);
+            return;
+        }
+        let ws = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            use gpui_component::checkbox::Checkbox;
+            let s = state::settings(cx);
+            let ws = ws.clone();
+            dialog
+                .title("Save Review Report")
+                .w(px(520.0))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().text_sm().text_color(cx.theme().muted_foreground).child(
+                            "A Markdown report of the change: coverage, the guide, flags and notes, findings, what was not read, and a table per file. The same as fastdiff --review-report.",
+                        ))
+                        .child(Checkbox::new("rep-excerpts").label("Code excerpts under flags and notes").checked(s.report_excerpts).on_click(|v, _, cx| {
+                            state::update_settings(cx, |s| s.report_excerpts = *v)
+                        }))
+                        .child(Checkbox::new("rep-agents").label("Agent notes").checked(!s.report_no_agent_notes).on_click(|v, _, cx| {
+                            state::update_settings(cx, |s| s.report_no_agent_notes = !*v)
+                        }))
+                        .child(Checkbox::new("rep-open").label("Open items only").checked(s.report_open_only).on_click(|v, _, cx| {
+                            state::update_settings(cx, |s| s.report_open_only = *v)
+                        })),
+                )
+                .footer(h_flex().w_full().justify_end().gap_2().child(Button::new("rep-save").primary().label("Save…").on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    let _ = ws.update(cx, |w, cx| w.review_report(false, window, cx));
+                })))
+        });
+    }
+
     pub fn review_report(&mut self, copy: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tree) = self.active_tree() else {
             window.push_notification("The report covers folder and git comparisons.", cx);
@@ -107,10 +144,12 @@ impl Workspace {
         let store = super::annotations::store(cx);
         let cwd = origin.repo.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
         let args = crate::cli::Args { paths: origin.paths.clone(), cached: origin.cached, repo: origin.repo.clone(), ..Default::default() };
+        let s = state::settings(cx);
+        let report_opts = fastdiff_review::report::Options { excerpts: s.report_excerpts, agent_notes: !s.report_no_agent_notes, open_only: s.report_open_only };
         let task = gpui::AppContext::background_spawn(cx, async move {
             let cmp = crate::headless_review::Comparison::resolve(&args, &cwd, Default::default())?;
             let a = cmp.analyze();
-            let opts = fastdiff_review::report::Options { excerpts: true, ..Default::default() };
+            let opts = report_opts;
             anyhow::Ok((crate::headless_review::report_markdown(&cmp, &a, store.as_deref(), opts), cwd))
         });
         window.push_notification("Writing the review report…", cx);
@@ -139,6 +178,47 @@ impl Workspace {
             let _ = cx.update(|window, cx| window.push_notification(msg, cx));
         })
         .detach();
+    }
+
+    /// Review › Show › …: limit the file list to the files with unread lines, with flags, or
+    /// changed since the last round. The same entry again shows all files.
+    pub fn show_only(&mut self, what: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = self.active_tree() else { return };
+        let review = tree.read(cx).review.clone();
+        let (why, empty) = match what {
+            0 => ("(all their lines are read)", "Every changed line is read."),
+            1 => ("(no flags)", "Nothing is flagged."),
+            _ => ("(unchanged since the last round)", "Nothing changed since the last round, or no round is finished yet."),
+        };
+        if tree.read(cx).only_why() == Some(why) {
+            tree.update(cx, |t, cx| t.set_only(None, cx));
+            return;
+        }
+        let r = review.read(cx);
+        let Some(a) = r.analysis.clone() else {
+            review.update(cx, |r, cx| r.ensure_analysis(cx));
+            window.push_notification("The comparison is still being analyzed; try again in a moment.", cx);
+            return;
+        };
+        let paths: Vec<String> = match what {
+            0 => a.files.iter().filter(|f| !f.generated && f.lines.iter().any(|l| r.line_read(l.hash, l.cost) < l.cost * 0.999)).map(|f| f.path.clone()).collect(),
+            1 => {
+                let mut p: Vec<String> = r.flags.iter().map(|f| f.path.clone()).collect();
+                p.sort();
+                p.dedup();
+                p
+            }
+            _ => match &r.since {
+                Some((_, seen)) => a.files.iter().filter(|f| f.lines.iter().any(|l| !seen.contains(&l.hash))).map(|f| f.path.clone()).collect(),
+                None => Vec::new(),
+            },
+        };
+        if paths.is_empty() {
+            window.push_notification(empty, cx);
+            return;
+        }
+        tree.update(cx, |t, cx| t.set_only_why(Some(paths), why, cx));
+        self.sync_review_menu(cx);
     }
 
     /// Review › Trail: where go to definition and the review lists led, to go back to any of

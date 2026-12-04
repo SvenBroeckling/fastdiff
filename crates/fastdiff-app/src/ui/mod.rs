@@ -597,7 +597,7 @@ impl Workspace {
                     let rel = rel.to_string_lossy().replace('\\', "/");
                     let pane = 1;
                     tree.update(cx, |t, cx| {
-                        t.set_only(Some(vec![rel.clone()]), cx);
+                        t.set_only_why(Some(vec![rel.clone()]), "(showing the file you opened)", cx);
                         t.reveal(rel, line.map(|l| (pane, l)), cx);
                     });
                 }
@@ -803,7 +803,16 @@ impl Workspace {
     /// Switch to tab `ix`, leaving the focus where it is.
     fn select_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
+            // Focus in the tab that goes away would be left on a view no longer on screen,
+            // where keys and menu actions reach nothing: it moves along to the new tab.
+            let had_focus = ix != self.active && self.active_file_view(cx).is_some_and(|f| f.focus_handle(cx).contains_focused(window, cx));
             self.active = ix;
+            if had_focus {
+                match self.active_file_view(cx) {
+                    Some(f) => window.focus(&f.focus_handle(cx), cx),
+                    None => self.focus_list(window, cx),
+                }
+            }
             window.set_window_title(&format!("{} — fastdiff", self.tabs[ix].title));
             cx.notify();
         }
@@ -1363,7 +1372,12 @@ impl Render for Workspace {
                 if let Some(o) = fastdiff_review::order::Order::ALL.get(a.0) {
                     review::set_reading_order(*o, cx);
                     this.sync_review_menu(cx);
-                    window.push_notification(format!("Reading order: {}. The Unread buffer follows it.", o.label()), cx);
+                    let note = if *o == fastdiff_review::order::Order::Chapters {
+                        " Chapters come from an agent's reading guide (set_review_guide); without one, the order falls back to dependencies."
+                    } else {
+                        ""
+                    };
+                    window.push_notification(format!("Reading order: {}. The Unread buffer follows it.{note}", o.label()), cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleDimRead, _, cx| {
@@ -1427,7 +1441,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ScrollPreviewDown, _, cx| this.scroll_preview(5.0, cx)))
             .on_action(cx.listener(|this, _: &ScrollPreviewUp, _, cx| this.scroll_preview(-5.0, cx)))
             .on_action(cx.listener(|this, _: &ShowOverview, window, cx| this.show_overview(window, cx)))
-            .on_action(cx.listener(|this, _: &SaveReviewReport, window, cx| this.review_report(false, window, cx)))
+            .on_action(cx.listener(|this, a: &ShowOnly, window, cx| this.show_only(a.0, window, cx)))
+            .on_action(cx.listener(|this, _: &SaveReviewReport, window, cx| this.save_report_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &CopyReviewReport, window, cx| this.review_report(true, window, cx)))
             .on_action(cx.listener(|this, _: &ShowTrail, window, cx| {
                 this.active_tree().inspect(|t| t.update(cx, |t, _| t.trail.dedup()));
@@ -1794,6 +1809,14 @@ mod ui_tests {
         settle(cx);
         let md = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())).unwrap_or_default();
         assert!(md.starts_with('#') && md.contains("a.rs") && md.contains("b.rs"), "{md}");
+        // Review › Show › Unread Only limits the file list; the same entry again shows all.
+        let only = |cx: &mut VisualTestContext| cx.update(|_, cx| ws.read(cx).active_tree().unwrap().read(cx).only_why().map(str::to_string));
+        cx.dispatch_action(ShowOnly(0));
+        settle(cx);
+        assert_eq!(only(cx).as_deref(), Some("(all their lines are read)"));
+        cx.dispatch_action(ShowOnly(0));
+        settle(cx);
+        assert_eq!(only(cx), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1832,8 +1855,12 @@ mod ui_tests {
         cx.simulate_keystrokes("escape");
         assert_eq!(open(cx), None);
         assert!(state(&ws, cx).2, "the focus is back in the file list");
-        cx.simulate_keystrokes("alt-h");
-        assert_eq!(open(cx), Some(4), "Alt+H opens Help");
+        // File, Edit, View, Review, Bookmarks, Help.
+        for (keys, ix, name) in [("alt-r", 3, "Review"), ("alt-b", 4, "Bookmarks"), ("alt-h", 5, "Help")] {
+            cx.simulate_keystrokes("escape");
+            cx.simulate_keystrokes(keys);
+            assert_eq!(open(cx), Some(ix), "{keys} opens {name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -208,7 +208,7 @@ guides.
   comparison without leaving the list, like yazi's preview.
 - Tabs like in a browser: middle click closes, drag and drop reorders. Closing the last tab
   leaves a new comparison instead of closing the window.
-- Menus open from the keyboard: Alt+F, Alt+E, Alt+V, Alt+B, Alt+H. F1 lists all shortcuts;
+- Menus open from the keyboard: Alt+F, Alt+E, Alt+V, Alt+R, Alt+B, Alt+H. F1 lists all shortcuts;
   typing filters the list.
 - Go to definition without a language server (F12, Ctrl+click, vim `gd`; back with Alt+← or
   Ctrl+O): tree-sitter finds local variables in scope and the definitions in the file, then in

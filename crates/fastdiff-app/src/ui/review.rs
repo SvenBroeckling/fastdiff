@@ -60,6 +60,11 @@ pub fn reading_order(cx: &App) -> fastdiff_review::order::Order {
     cx.try_global::<Registry>().and_then(|r| r.2.order).unwrap_or(fastdiff_review::order::Order::Dependencies)
 }
 
+/// The order the user picked in Review › Reading Order, if any.
+pub fn chosen_reading_order(cx: &App) -> Option<fastdiff_review::order::Order> {
+    cx.try_global::<Registry>().and_then(|r| r.2.order)
+}
+
 pub fn set_reading_order(order: fastdiff_review::order::Order, cx: &mut App) {
     if cx.has_global::<Registry>() {
         cx.global_mut::<Registry>().2.order = Some(order);

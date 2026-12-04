@@ -177,7 +177,7 @@ impl Render for OverviewView {
                         let paths = paths.clone();
                         let _ = ws.update(cx, |w, cx| {
                             if let Some(t) = w.active_tree() {
-                                t.update(cx, |t, cx| t.set_only(Some(paths), cx));
+                                t.update(cx, |t, cx| t.set_only_why(Some(paths), "outside this group", cx));
                             }
                         });
                     })

@@ -88,6 +88,8 @@ pub struct BufferInfo {
 /// The reader's state, copied for the background pass.
 struct State {
     order: fastdiff_review::order::Order,
+    /// The newest agent guide's chapters, for the Chapters order.
+    chapters: Vec<Vec<(u32, u32)>>,
     read: HashSet<u64>,
     flags: Vec<(u64, String)>,
     since: Option<HashSet<u64>>,
@@ -100,8 +102,17 @@ impl State {
         let read = a
             .map(|a| a.files.iter().flat_map(|f| &f.lines).filter(|l| r.line_read(l.hash, l.cost) >= l.cost * 0.999).map(|l| l.hash).collect())
             .unwrap_or_default();
+        let chapters = match (a, r.guides(cx).into_iter().next()) {
+            (Some(a), Some((_, g))) => g.chapter_units(a),
+            _ => Vec::new(),
+        };
         State {
-            order: super::review::reading_order(cx),
+            // An agent's guide sets the order until the user picks one.
+            order: match super::review::chosen_reading_order(cx) {
+                None if !chapters.is_empty() => fastdiff_review::order::Order::Chapters,
+                _ => super::review::reading_order(cx),
+            },
+            chapters,
             read,
             flags: r.flags.iter().map(|f| (f.hash, f.kind.clone())).collect(),
             since: r.since.as_ref().map(|(_, s)| s.clone()),
@@ -130,7 +141,7 @@ fn picks(source: &Source, a: &Analysis, texts: &[[Option<TextFile>; 2]], st: &St
     match source {
         Source::Unread => {
             let risk = if st.order == Order::Risk { fastdiff_review::order::risk(a, &|_| 0) } else { Vec::new() };
-            for (f, u) in order(a, st.order, &[], &risk) {
+            for (f, u) in order(a, st.order, &st.chapters, &risk) {
                 let (f, u) = (f as usize, u as usize);
                 let fr = &a.files[f];
                 if fr.generated {

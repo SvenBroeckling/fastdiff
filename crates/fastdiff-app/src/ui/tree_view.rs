@@ -70,6 +70,8 @@ pub struct TreeView {
     /// Set by an agent (MCP `show_diff` with `files`): only these paths (files, or folders
     /// with everything below) are listed until the user shows all again.
     only: Option<Vec<String>>,
+    /// Why files are hidden, after "N files hidden": "by the agent", "(read)", ….
+    only_why: String,
     /// Files the `only` set hides (for the "N files hidden" bar).
     hidden: usize,
     /// Unresolved annotations per file path of the comparison (badges in the list).
@@ -160,6 +162,7 @@ impl TreeView {
             flat: settings.flat_list,
             show_same: settings.show_identical,
             only: None,
+            only_why: String::new(),
             hidden: 0,
             note_counts: HashMap::new(),
             filter_input,
@@ -476,6 +479,16 @@ impl TreeView {
 
     /// Show only `paths` (files, or folders with everything below), None for all files.
     pub fn set_only(&mut self, paths: Option<Vec<String>>, cx: &mut Context<Self>) {
+        self.set_only_why(paths, "by the agent", cx);
+    }
+
+    /// The reason the "files hidden" bar gives, e.g. Review › Show › Unread Only.
+    pub fn only_why(&self) -> Option<&str> {
+        self.only.as_ref().map(|_| self.only_why.as_str())
+    }
+
+    pub fn set_only_why(&mut self, paths: Option<Vec<String>>, why: &str, cx: &mut Context<Self>) {
+        self.only_why = why.to_string();
         self.only = paths.map(|v| v.into_iter().map(|p| p.trim_matches('/').to_string()).collect());
         self.rebuild_rows();
         if let Some(only) = &self.only {
@@ -557,7 +570,7 @@ impl TreeView {
                         .min_w_0()
                         .truncate()
                         .text_color(theme.muted_foreground)
-                        .child(format!("{n} file{} hidden by the agent", if n == 1 { "" } else { "s" })),
+                        .child(format!("{n} file{} hidden {}", if n == 1 { "" } else { "s" }, self.only_why)),
                 )
                 .child(
                     Button::new("show-all-files")

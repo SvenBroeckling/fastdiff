@@ -153,10 +153,16 @@ pub fn build(cx: &App) -> Vec<Menu> {
             MenuItem::Separator,
             MenuItem::action("Save Report…", SaveReviewReport),
             MenuItem::action("Copy Report as Markdown", CopyReviewReport),
-            MenuItem::submenu(Menu::new("Reading Order").items(fastdiff_review::order::Order::ALL.iter().enumerate().filter(|(_, o)| **o != fastdiff_review::order::Order::Chapters).map(|(i, o)| {
+            MenuItem::submenu(Menu::new("Reading Order").items(fastdiff_review::order::Order::ALL.iter().enumerate().map(|(i, o)| {
                 MenuItem::action(o.label(), SetReadingOrder(i)).checked(super::review::reading_order(cx) == *o)
             }))),
-            MenuItem::action("Dim Read Lines", ToggleDimRead).checked(s.review_dim_read),
+            MenuItem::submenu(Menu::new("Show").items([
+                MenuItem::action("Unread Only", ShowOnly(0)),
+                MenuItem::action("Flagged Only", ShowOnly(1)),
+                MenuItem::action("Since Last Round", ShowOnly(2)),
+                MenuItem::Separator,
+                MenuItem::action("Dim Read Lines", ToggleDimRead).checked(s.review_dim_read),
+            ])),
             MenuItem::action("Which Commit Changed This Line?", WhichCommit),
             MenuItem::separator(),
             MenuItem::action("Finish Round", FinishRound),
