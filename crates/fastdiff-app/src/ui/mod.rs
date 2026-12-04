@@ -3,6 +3,7 @@
 mod actions;
 pub mod annotations;
 pub mod review;
+pub mod buffer;
 pub mod review_ui;
 mod gutter;
 mod tour;
@@ -256,6 +257,9 @@ impl Workspace {
                 "inline" => Box::new(ToggleInline),
                 "palette" => Box::new(CommandPalette),
                 "annotations" => Box::new(ShowAnnotations),
+                "review" => Box::new(ToggleReviewMode),
+                "unread" => Box::new(OpenUnreadBuffer),
+                "findings" => Box::new(OpenFindingsBuffer),
                 _ => Box::new(About),
             };
             cx.defer_in(window, move |_, window, cx| {
@@ -385,6 +389,19 @@ impl Workspace {
             ix,
             Tab { title: title.into(), view: TabView::File(view), origin: None, tree: Some(tree.clone()), path: Some(path) },
         );
+        self.select_tab(ix, window, cx);
+    }
+
+    /// A view of `tree` in a tab of its own (buffers); the same `key` again replaces that tab.
+    fn add_tab_for_tree(&mut self, tree: &Entity<TreeView>, view: Entity<FileDiffView>, title: String, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = Tab { title: title.into(), view: TabView::File(view), origin: None, tree: Some(tree.clone()), path: Some(key.clone()) };
+        if let Some(ix) = self.tabs.iter().position(|t| t.tree.as_ref() == Some(tree) && t.path.as_ref() == Some(&key)) {
+            self.tabs[ix] = tab;
+            self.select_tab(ix, window, cx);
+            return;
+        }
+        let ix = (self.active + 1).min(self.tabs.len());
+        self.tabs.insert(ix, tab);
         self.select_tab(ix, window, cx);
     }
 
@@ -1247,6 +1264,18 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &CommandPalette, window, cx| palette::open(window, cx)))
             .on_action(cx.listener(|_, _: &ShowTours, window, cx| tour::open_list(cx.entity().downgrade(), window, cx)))
             .on_action(cx.listener(|this, _: &ToggleReviewMode, window, cx| this.toggle_review_mode(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenUnreadBuffer, window, cx| this.open_buffer(buffer::Source::Unread, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenFlaggedBuffer, window, cx| this.open_buffer(buffer::Source::Flagged, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenFindingsBuffer, window, cx| this.open_buffer(buffer::Source::Findings, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSinceBuffer, window, cx| this.open_buffer(buffer::Source::Since, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenPinboard, window, cx| this.open_buffer(buffer::Source::Pinboard, window, cx)))
+            .on_action(cx.listener(|this, _: &SearchChanges, window, cx| this.search_changes(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSymbolBuffer, window, cx| {
+                match this.active_file_view(cx).and_then(|f| f.read(cx).word_at_cursor()) {
+                    Some(w) => this.open_buffer(buffer::Source::Symbol(w), window, cx),
+                    None => window.push_notification("Put the cursor on a name first.", cx),
+                }
+            }))
             .on_action(cx.listener(|this, _: &ReviewCoverage, window, cx| this.review_action(review_ui::ReviewAction::Coverage, window, cx)))
             .on_action(cx.listener(|this, _: &ReviewHelp, window, cx| this.review_action(review_ui::ReviewAction::Coverage, window, cx)))
             .on_action(cx.listener(|this, _: &FinishRound, window, cx| this.review_action(review_ui::ReviewAction::FinishRound, window, cx)))
@@ -1559,6 +1588,63 @@ mod ui_tests {
         cx.run_until_parked();
         let (confirmed, flags) = cx.update(|_, cx| (review.read(cx).confirmed.len(), review.read(cx).flags.len()));
         assert_eq!((confirmed, flags), (0, 1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn buffers_stack_excerpts_and_open_their_files(cx: &mut TestAppContext) {
+        let files = [
+            ("a.rs", "fn one() {\n    old_a();\n}\n", "fn one() {\n    new_a();\n}\n"),
+            ("b.rs", "fn two() {\n    old_b();\n}\n", "fn two() {\n    new_b();\n    one();\n}\n"),
+        ];
+        let (ws, cx, dir) = tree_workspace(cx, "buffers", &files, false);
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..10 {
+                cx.executor().advance_clock(std::time::Duration::from_millis(300));
+                cx.run_until_parked();
+            }
+        };
+        cx.dispatch_action(OpenUnreadBuffer);
+        settle(cx);
+        let (titles, text) = cx.update(|_, cx| {
+            let w = ws.read(cx);
+            let f = w.active_file_view(cx).unwrap();
+            let b = f.read(cx).buffer().map(|b| b.built.new.clone()).unwrap_or_default();
+            (w.tabs.iter().map(|t| t.title.to_string()).collect::<Vec<_>>(), b)
+        });
+        assert!(titles.contains(&"Unread".to_string()), "{titles:?}");
+        assert!(text.contains("── a.rs › one") && text.contains("── b.rs › two"), "{text}");
+        assert!(text.contains("new_a();") && text.contains("new_b();"));
+        // Enter on a line of b.rs opens b.rs at that line.
+        let fv = cx.update(|_, cx| ws.read(cx).active_file_view(cx).unwrap());
+        cx.update(|window, cx| {
+            let fh = fv.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        // Side by side, so rows are the lines of the new text.
+        cx.dispatch_action(ToggleInline);
+        cx.run_until_parked();
+        let row = text.lines().position(|l| l.contains("new_b")).unwrap();
+        cx.simulate_keystrokes("ctrl-home");
+        for _ in 0..row {
+            cx.simulate_keystrokes("down");
+        }
+        cx.simulate_keystrokes("p");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        let here = cx.update(|_, cx| ws.read(cx).active_location(cx));
+        assert!(format!("{here:?}").contains("b.rs"), "{here:?}");
+        // The pinned unit is on the pinboard; a symbol buffer finds definition and use.
+        cx.dispatch_action(OpenPinboard);
+        settle(cx);
+        let text = cx.update(|_, cx| ws.read(cx).active_file_view(cx).unwrap().read(cx).buffer().map(|b| b.built.new.clone()).unwrap_or_default());
+        assert!(text.contains("b.rs › two") && !text.contains("a.rs"), "{text}");
+        cx.update(|window, cx| ws.update(cx, |w, cx| w.open_buffer(buffer::Source::Symbol("one".into()), window, cx)));
+        settle(cx);
+        let text = cx.update(|_, cx| ws.read(cx).active_file_view(cx).unwrap().read(cx).buffer().map(|b| b.built.new.clone()).unwrap_or_default());
+        let (d, u) = (text.find("defines one"), text.find("uses one"));
+        assert!(d.is_some() && u.is_some() && d < u, "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

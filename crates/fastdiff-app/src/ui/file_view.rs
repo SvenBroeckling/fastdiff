@@ -408,6 +408,8 @@ pub struct FileDiffView {
     review_marks: (u64, usize, Option<Arc<Vec<Vec<u8>>>>),
     _review_sub: Option<Subscription>,
     _review_task: gpui::Task<()>,
+    /// A review buffer: excerpts of many files stacked into this view's two texts.
+    buffer: Option<Arc<super::buffer::BufferInfo>>,
 }
 
 /// Size and mtime of the local files behind `specs` (None for non-local sides).
@@ -489,6 +491,7 @@ impl FileDiffView {
             review_marks: (u64::MAX, 0, None),
             _review_sub: None,
             _review_task: gpui::Task::ready(()),
+            buffer: None,
         };
         this.unified = state::settings(cx).inline_view && this.specs.len() == 2;
         if cx.has_global::<super::annotations::Notes>() {
@@ -561,6 +564,7 @@ impl FileDiffView {
                 FileSpec::Path(p) => syntax::language_for(&p.to_string_lossy()),
                 FileSpec::Source { path, .. } => syntax::language_for(path),
                 FileSpec::Blank => None,
+                FileSpec::Memory { syntax, .. } => syntax.as_deref().and_then(syntax::language_for),
             })
             .collect();
         // Use any detected language for all panes (e.g. a temp file without extension).
@@ -837,6 +841,95 @@ impl FileDiffView {
         self.review_for = 0;
     }
 
+    /// Show a review buffer: its line identities count for `review`.
+    pub fn set_buffer(&mut self, info: Arc<super::buffer::BufferInfo>, review: Entity<super::review::Review>, cx: &mut Context<Self>) {
+        self.fold = false;
+        // Excerpts from many files read better in one column at full width.
+        self.unified = true;
+        self.set_review(review, cx);
+        let fr = info.built.review.clone();
+        let mut idx: Vec<Vec<u32>> = (0..2).map(|s| vec![u32::MAX; info.built.origin[s].len()]).collect();
+        for (i, l) in fr.lines.iter().enumerate() {
+            if let Some(slot) = idx[l.side.index()].get_mut(l.line as usize) {
+                *slot = i as u32;
+            }
+        }
+        self.review_idx = Arc::new(idx);
+        self.review_file = Some(Arc::new(fr));
+        self.review_for = usize::MAX;
+        self.review_marks.0 = u64::MAX;
+        self.buffer = Some(info);
+        cx.notify();
+    }
+
+    pub fn buffer(&self) -> Option<&Arc<super::buffer::BufferInfo>> {
+        self.buffer.as_ref()
+    }
+
+    /// The identifier under the cursor.
+    pub fn word_at_cursor(&self) -> Option<String> {
+        let (pane, line, col) = self.cursor_location()?;
+        let text = self.line_text(pane, line)?;
+        let chars: Vec<char> = text.chars().collect();
+        let is_w = |c: char| c.is_alphanumeric() || c == '_';
+        let mut s = (col as usize).min(chars.len());
+        if s == chars.len() || !is_w(chars[s]) {
+            if s > 0 && is_w(chars[s - 1]) {
+                s -= 1;
+            } else {
+                return None;
+            }
+        }
+        let mut e = s;
+        while s > 0 && is_w(chars[s - 1]) {
+            s -= 1;
+        }
+        while e < chars.len() && is_w(chars[e]) {
+            e += 1;
+        }
+        Some(chars[s..e].iter().collect())
+    }
+
+    /// p: pin the unit at the cursor to the comparison's pinboard (again: unpin it).
+    fn pin_unit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(review), Some(fr)) = (self.review.clone(), self.review_file.clone()) else {
+            window.push_notification("Pinning works in folder and git comparisons.", cx);
+            return;
+        };
+        let Some(i) = self.review_cursor_line() else {
+            window.push_notification("Put the cursor on a changed line to pin its unit.", cx);
+            return;
+        };
+        let l = &fr.lines[i];
+        let unit = &fr.units[l.unit as usize];
+        let path = match &self.buffer {
+            Some(b) => b.built.real(l.side, l.line).and_then(|(f, _)| b.paths.get(f).cloned()),
+            None => Some(self.review_path()),
+        };
+        let Some(path) = path else { return };
+        let name = if unit.symbol.is_empty() { path.clone() } else { unit.symbol.clone() };
+        let on = review.update(cx, |r, cx| r.toggle_pin(&path, unit.hash, cx));
+        window.push_notification(if on { format!("Pinned: {name} (Review › Open Buffer › Pinboard)") } else { format!("Unpinned: {name}") }, cx);
+    }
+
+    /// Enter / gf in a buffer: the cursor line's file in the comparison, at that line.
+    fn open_excerpt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(info) = self.buffer.clone() else { return };
+        let Some((pane, line, _)) = self.cursor_location() else { return };
+        let side = if pane == 0 { fastdiff_review::Side::Old } else { fastdiff_review::Side::New };
+        let target = info.built.real(side, line).or_else(|| {
+            // On a header or note: the excerpt's first line.
+            let n = info.built.excerpt_at(side, line)?;
+            let e = &info.built.excerpts[n];
+            Some((e.file, if pane == 0 { e.old.start } else { e.new.start }))
+        });
+        if let Some((file, real)) = target
+            && let Some(path) = info.paths.get(file)
+        {
+            window.dispatch_action(Box::new(RevealDefinition { path: path.clone(), pane, line: real }), cx);
+        }
+    }
+
     pub fn review(&self) -> Option<&Entity<super::review::Review>> {
         self.review.as_ref()
     }
@@ -1000,7 +1093,7 @@ impl FileDiffView {
     /// Find the review of this view's comparison (kept tabs and file comparisons find it by
     /// their origin) and, in review mode, analyze this view's file.
     fn sync_review(&mut self, cx: &mut Context<Self>) {
-        if self.specs.len() != 2 {
+        if self.specs.len() != 2 || self.buffer.is_some() {
             return;
         }
         if self.review.is_none() {
@@ -1238,7 +1331,7 @@ impl FileDiffView {
                     FileSpec::Source { src, path } => {
                         self.note_roots.get(i).cloned().flatten().map(|r| r.join(path)).or_else(|| src.local_path(path))
                     }
-                    FileSpec::Blank => None,
+                    FileSpec::Blank | FileSpec::Memory { .. } => None,
                 };
                 p.and_then(|p| fastdiff_annotations::normalize_path(&p).ok())
             })
@@ -2850,6 +2943,7 @@ impl Render for FileDiffView {
             panes: self.specs.len(),
             highlighters: self.highlighters.clone(),
             highlight_theme: theme.highlight_theme.clone(),
+            buffer: self.buffer.clone(),
         };
 
         let body = if let Some(err) = &self.error {
@@ -2892,7 +2986,14 @@ impl Render for FileDiffView {
         let find_bar = self.render_find_bar(cx);
         v_flex()
             .id("file-diff")
-            .key_context(if self.vim { "FileDiff vim" } else { "FileDiff" })
+            .key_context(match (self.vim, self.buffer.is_some()) {
+                (true, true) => "FileDiff vim buffer",
+                (true, false) => "FileDiff vim",
+                (false, true) => "FileDiff buffer",
+                (false, false) => "FileDiff",
+            })
+            .on_action(cx.listener(|this, _: &OpenExcerpt, window, cx| this.open_excerpt(window, cx)))
+            .on_action(cx.listener(|this, _: &PinUnit, window, cx| this.pin_unit(window, cx)))
             .track_focus(&self.focus)
             .size_full()
             .on_action(cx.listener(|this, _: &NextChange, _, cx| {
@@ -3036,6 +3137,7 @@ struct NoteMark {
 
 /// Everything the painter needs, captured at render time.
 struct PaintState {
+    buffer: Option<Arc<super::buffer::BufferInfo>>,
     wrap: Option<Arc<Wrap>>,
     /// Wrapping is on (repaint once the text width is known).
     wrap_wanted: bool,
@@ -3318,6 +3420,10 @@ impl PaintState {
                     continue;
                 };
                 let x0 = metrics.pane_x(0);
+                if self.paint_buffer_row(side, line, x0, pane_w, lane_w, gutter_w, y, h, row_h, window, cx) {
+                    ri += 1;
+                    continue;
+                }
                 if let Some(bg) = c.cell_bg(row.kind, true, side, 2) {
                     window.paint_quad(fill(row_bounds(x0, pane_w), bg));
                 }
@@ -3332,10 +3438,10 @@ impl PaintState {
                 }
                 self.paint_notes(&model, side, line, x0, pane_w, gutter_w, y, h, &text, window, cx);
                 if let Some(l) = row.lines[0] {
-                    paint_num(window, cx, l, x0 + lane_w + num_w - char_w, y, c.muted_fg);
+                    paint_num(window, cx, self.real_num(0, l), x0 + lane_w + num_w - char_w, y, c.muted_fg);
                 }
                 if let Some(l) = row.lines[1] {
-                    paint_num(window, cx, l, x0 + lane_w + 2.0 * num_w - char_w, y, c.muted_fg);
+                    paint_num(window, cx, self.real_num(1, l), x0 + lane_w + 2.0 * num_w - char_w, y, c.muted_fg);
                 }
                 self.paint_state_lane(side, line, x0 + gutter_w, y, h, char_w, window);
                 let sign = match row.kind {
@@ -3386,6 +3492,9 @@ impl PaintState {
                     }
                     continue;
                 };
+                if self.paint_buffer_row(pane, line, px0, pane_w, lane_w, gutter_w, y, h, row_h, window, cx) {
+                    continue;
+                }
                 let is_marked = marked(pane, line);
                 if is_marked && lane_w == 0.0 {
                     window.paint_quad(fill(row_bounds(px0, 3.0), c.accent));
@@ -3396,7 +3505,7 @@ impl PaintState {
                     self.paint_lane(&only[..row.lines.len()], px0, lane_w, y, h, row_h, window, cx);
                 }
                 self.paint_notes(&model, pane, line, px0, pane_w, gutter_w, y, h, &text, window, cx);
-                paint_num(window, cx, line, px0 + lane_w + num_w - char_w, y, if is_marked { c.accent } else { c.muted_fg });
+                paint_num(window, cx, self.real_num(pane, line), px0 + lane_w + num_w - char_w, y, if is_marked { c.accent } else { c.muted_fg });
                 self.paint_state_lane(pane, line, px0 + gutter_w, y, h, char_w, window);
                 let ranges: &[Range<usize>] = inline.as_ref().map(|r| r[pane].as_slice()).unwrap_or(&[]);
                 self.paint_text(&model, pane, line, ranges, px0 + gutter_w, y, &text, cursor_col, c.strong_for(row.kind, pane, panes), window, cx);
@@ -3442,6 +3551,67 @@ impl PaintState {
         }
 
         self.paint_overview(bounds, row_h, window);
+    }
+
+    /// The line number to show: in a buffer the file's own line.
+    fn real_num(&self, pane: usize, line: u32) -> u32 {
+        let Some(b) = &self.buffer else { return line };
+        match b.built.origin.get(pane).and_then(|o| o.get(line as usize)) {
+            Some(fastdiff_review::buffer::Origin::Line { line, .. }) => *line,
+            _ => line,
+        }
+    }
+
+    /// Buffers: header, note and gap rows are painted here (true), file lines are not.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_buffer_row(
+        &self,
+        pane: usize,
+        line: u32,
+        x0: f32,
+        pane_w: f32,
+        lane_w: f32,
+        gutter_w: f32,
+        y: f32,
+        h: f32,
+        row_h: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        use fastdiff_review::buffer::{Origin, Role};
+        let Some(b) = &self.buffer else { return false };
+        let Some(o) = b.built.origin.get(pane).and_then(|o| o.get(line as usize)).copied() else { return false };
+        let c = &self.colors;
+        let model = self.model.as_ref();
+        let text: String = model.map(|m| m.files[pane].line(line).trim_end().to_string()).unwrap_or_default();
+        let paint = |window: &mut Window, cx: &mut App, s: &str, x: f32, color: Hsla| {
+            let run = TextRun { len: s.len(), font: self.font.clone(), color, background_color: None, underline: None, strikethrough: None };
+            let shaped = window.text_system().shape_line(s.to_string().into(), self.font_size, &[run], None);
+            let clip = Bounds::new(point(px(x0), px(y)), size(px(pane_w), px(h)));
+            window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+                let _ = shaped.paint(point(px(x), px(y)), px(row_h), TextAlign::Left, None, window, cx);
+            });
+        };
+        match o {
+            Origin::Line { .. } => return false,
+            Origin::Gap => {}
+            Origin::Header(n) => {
+                let role = b.built.excerpts.get(n as usize).map(|e| e.role);
+                let bg = match role {
+                    Some(Role::Outside) => c.conflict.opacity(0.35),
+                    _ => c.fold_bg,
+                };
+                window.paint_quad(fill(Bounds::new(point(px(x0), px(y)), size(px(pane_w), px(h))), bg));
+                window.paint_quad(fill(Bounds::new(point(px(x0), px(y + h - 1.0)), size(px(pane_w), px(1.0))), c.border));
+                let s = text.trim_start_matches("── ");
+                paint(window, cx, s, x0 + lane_w + 6.0, if role == Some(Role::Changed) { c.fg } else { c.muted_fg });
+            }
+            Origin::Note(_) => {
+                window.paint_quad(fill(Bounds::new(point(px(x0), px(y)), size(px(pane_w), px(h))), c.fold_bg.opacity(0.5)));
+                paint(window, cx, text.trim_start(), x0 + gutter_w, c.muted_fg);
+            }
+        }
+        true
     }
 
     /// Review mode: the 3 px state lane just left of the text, accent while a changed line is

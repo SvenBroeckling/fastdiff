@@ -212,9 +212,12 @@ pub struct Review {
     share_dirty: bool,
     /// Bumped on every change, so views know when to repaint.
     pub version: u64,
+    pins_mem: Vec<(String, u64)>,
     _analysis: Task<()>,
     _flush: Option<Task<()>>,
 }
+
+const PINBOARD: &str = "Pinboard";
 
 impl Review {
     fn new(key: String, label: String, cx: &mut Context<Self>) -> Self {
@@ -237,6 +240,7 @@ impl Review {
             total: Share::default(),
             share_dirty: true,
             version: 0,
+            pins_mem: Vec::new(),
             _analysis: Task::ready(()),
             _flush: None,
         };
@@ -338,6 +342,57 @@ impl Review {
 
     pub fn has_source(&self) -> bool {
         self.source.is_some()
+    }
+
+    /// The comparison's files and diff options (None while the list is still scanning).
+    pub fn jobs(&self, cx: &App) -> Option<(Vec<Job>, DiffOptions)> {
+        let (source, opts) = self.source.as_ref()?;
+        Some((source(cx)?, opts.clone()))
+    }
+
+    /// Analyze without turning review mode on (buffers need the units).
+    pub fn ensure_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.analysis.is_none() && !self.analyzing {
+            self.analyze(cx);
+        }
+    }
+
+    /// The pinboard: (path, unit hash) in pin order.
+    pub fn pins(&self, cx: &App) -> Vec<(String, u64)> {
+        let (Some(store), Some(s)) = (Self::store(cx), &self.session) else { return self.pins_mem.clone() };
+        store
+            .pinboards(s.id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(n, _)| n == PINBOARD)
+            .and_then(|(_, body)| serde_json::from_str(&body).ok())
+            .unwrap_or_default()
+    }
+
+    /// Pin a unit (again: unpin it). Returns true when it is pinned now.
+    pub fn toggle_pin(&mut self, path: &str, unit: u64, cx: &mut Context<Self>) -> bool {
+        let mut pins = self.pins(cx);
+        let on = if let Some(i) = pins.iter().position(|(p, u)| p == path && *u == unit) {
+            pins.remove(i);
+            false
+        } else {
+            pins.push((path.to_string(), unit));
+            true
+        };
+        if self.session.is_none()
+            && let Some(store) = Self::store(cx)
+        {
+            // Pinning keeps the pinboard; review mode stays as it is.
+            self.session = store.review_session(&self.key, &self.label).ok();
+        }
+        match (Self::store(cx), &self.session) {
+            (Some(store), Some(s)) => {
+                let _ = store.save_pinboard(s.id, PINBOARD, &serde_json::to_string(&pins).unwrap_or_default());
+            }
+            _ => self.pins_mem = pins,
+        }
+        self.changed(cx);
+        on
     }
 
     /// (Re)analyze the comparison in the background.

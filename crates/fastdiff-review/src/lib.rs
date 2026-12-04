@@ -5,6 +5,7 @@
 //! Everything here is a pure function of texts, diffs and syntax items handed in by the caller,
 //! so it can be tested headless and used by `fastdiff --review-status` without a window.
 
+pub mod buffer;
 pub mod noise;
 pub mod order;
 pub mod report;
@@ -99,7 +100,7 @@ pub enum Noise {
 }
 
 /// The smallest thing that can be read: a hunk, split at syntax item boundaries.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Unit {
     /// Enclosing symbol path, outermost first, e.g. `Settings › load`; empty at top level.
     pub symbol: String,

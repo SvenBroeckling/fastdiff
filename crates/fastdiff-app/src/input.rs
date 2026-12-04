@@ -15,6 +15,9 @@ pub enum FileSpec {
     Source { src: SharedSource, path: String },
     /// Empty pane (file does not exist on this side).
     Blank,
+    /// Text made by fastdiff (a review buffer); `syntax` names a file whose type sets the
+    /// syntax highlighting.
+    Memory { label: String, bytes: std::sync::Arc<[u8]>, syntax: Option<String> },
 }
 
 impl FileSpec {
@@ -23,6 +26,7 @@ impl FileSpec {
             FileSpec::Path(p) => p.display().to_string(),
             FileSpec::Source { src, path } => format!("{}:{}", src.label(), path),
             FileSpec::Blank => "(none)".into(),
+            FileSpec::Memory { label, .. } => label.clone(),
         }
     }
 
@@ -31,6 +35,7 @@ impl FileSpec {
             FileSpec::Path(p) => std::fs::read(p),
             FileSpec::Source { src, path } => src.read(path),
             FileSpec::Blank => Ok(Vec::new()),
+            FileSpec::Memory { bytes, .. } => Ok(bytes.to_vec()),
         }
     }
 
@@ -38,7 +43,7 @@ impl FileSpec {
         match self {
             FileSpec::Path(p) => Some(p.clone()),
             FileSpec::Source { src, path } => src.local_path(path),
-            FileSpec::Blank => None,
+            FileSpec::Blank | FileSpec::Memory { .. } => None,
         }
     }
 }
