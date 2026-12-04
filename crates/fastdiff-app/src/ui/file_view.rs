@@ -1014,7 +1014,7 @@ impl FileDiffView {
         }
         let ratio = read / total;
         let pct = if read >= total * 0.999 { 100 } else { ((ratio * 100.0).floor() as u32).min(99) };
-        Some((format!("{pct} % read"), ratio))
+        Some((format!("{pct} % of the file read"), ratio))
     }
 
     /// ]u / [u: the next changed line that is not read yet (wraps; then the next file).
@@ -2832,7 +2832,7 @@ impl FileDiffView {
                     .flex_none()
                     .whitespace_nowrap()
                     .ml_1()
-                    .child(if changes == 0 && !self.loading { "no changes".to_string() } else { format!("{pos} changes") }),
+                    .child(if changes == 0 && !self.loading { "no changes".to_string() } else { format!("{pos} change{}", if changes == 1 && !pos.contains('/') { "" } else { "s" }) }),
             )
             .when_some(stats, |el, s| {
                 el.child(
@@ -3785,11 +3785,17 @@ impl PaintState {
         if self.items.is_empty() || first == 0 {
             return;
         }
+        // The band ends where a row ends, so no half row shows below it.
+        let mut last = first;
+        while last + 1 < self.align.rows.len() && (self.vtop(last + 1) - self.scroll_y) * row_h < row_h - 0.5 {
+            last += 1;
+        }
+        let band = ((self.vtop(last + 1) - self.scroll_y) * row_h).max(row_h);
         let c = &self.colors;
         let panes: Vec<usize> = if self.unified { vec![1] } else { (0..self.panes.min(self.items.len())).collect() };
         for p in panes {
             // The first line of this pane on screen.
-            let Some(line) = self.align.rows[first..].iter().take(200).find_map(|r| r.lines.get(p).copied().flatten()) else { continue };
+            let Some(line) = self.align.rows[(last + 1).min(self.align.rows.len())..].iter().take(200).find_map(|r| r.lines.get(p).copied().flatten()) else { continue };
             let Some(item) = self.items.get(p).into_iter().flatten().filter(|it| it.lines.start < line && line < it.lines.end && it.lines.end - it.lines.start > 3).min_by_key(|it| it.lines.end - it.lines.start) else {
                 continue;
             };
@@ -3797,17 +3803,20 @@ impl PaintState {
             let text = file.line(item.lines.start).trim_end().replace('\t', "    ");
             let x0 = metrics.pane_x(if self.unified { 0 } else { p });
             let w = metrics.pane_w;
-            window.paint_quad(fill(Bounds::new(point(px(x0), px(top)), size(px(w), px(row_h))), c.fold_bg));
-            window.paint_quad(fill(Bounds::new(point(px(x0), px(top + row_h - 1.0)), size(px(w), px(1.0))), c.border));
+            // Opaque first (the window may be translucent), so the line below doesn't show through.
+            window.paint_quad(fill(Bounds::new(point(px(x0), px(top)), size(px(w), px(band))), cx.theme().background.opacity(1.0)));
+            window.paint_quad(fill(Bounds::new(point(px(x0), px(top)), size(px(w), px(band))), c.fold_bg));
+            window.paint_quad(fill(Bounds::new(point(px(x0), px(top + band - 1.0)), size(px(w), px(1.0))), c.border));
+            let ty = top + (band - row_h) / 2.0;
             let num = (item.lines.start + 1).to_string();
             let run = |s: &str, color: Hsla| TextRun { len: s.len(), font: self.font.clone(), color, background_color: None, underline: None, strikethrough: None };
             let shaped = window.text_system().shape_line(num.clone().into(), self.font_size, &[run(&num, c.muted_fg)], None);
             let nx = x0 + gutter_w - metrics.char_w * 1.5 - f32::from(shaped.width);
-            let _ = shaped.paint(point(px(nx.max(x0 + lane_w)), px(top)), px(row_h), TextAlign::Left, None, window, cx);
-            let clip = Bounds::new(point(px(x0 + gutter_w), px(top)), size(px((w - gutter_w).max(0.0)), px(row_h)));
+            let _ = shaped.paint(point(px(nx.max(x0 + lane_w)), px(ty)), px(row_h), TextAlign::Left, None, window, cx);
+            let clip = Bounds::new(point(px(x0 + gutter_w), px(top)), size(px((w - gutter_w).max(0.0)), px(band)));
             let shaped = window.text_system().shape_line(text.clone().into(), self.font_size, &[run(&text, c.fg)], None);
             window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
-                let _ = shaped.paint(point(px(x0 + gutter_w), px(top)), px(row_h), TextAlign::Left, None, window, cx);
+                let _ = shaped.paint(point(px(x0 + gutter_w), px(ty)), px(row_h), TextAlign::Left, None, window, cx);
             });
         }
     }
@@ -4073,7 +4082,14 @@ impl PaintState {
                     let b = text.as_bytes();
                     let mut i = 0;
                     while i < b.len() {
-                        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                        if b[i] == b'"' {
+                            // A name inside a string is text, not the code the change defined.
+                            i += 1;
+                            while i < b.len() && b[i] != b'"' {
+                                i += if b[i] == b'\\' { 2 } else { 1 };
+                            }
+                            i += 1;
+                        } else if b[i].is_ascii_alphabetic() || b[i] == b'_' {
                             let s = i;
                             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                                 i += 1;

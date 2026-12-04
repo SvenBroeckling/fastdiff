@@ -383,7 +383,7 @@ fn short_path(a: &Analysis, f: u32) -> String {
 }
 
 /// Names too common to tie units together.
-const GENERIC: &[&str] = &[
+pub const GENERIC: &[&str] = &[
     "new", "default", "from", "into", "fmt", "len", "get", "set", "clone", "next", "iter", "map", "run", "init",
     "main", "test", "self", "Self", "None", "Some", "Ok", "Err", "value", "data", "name", "path", "line", "text",
     "index", "items", "item", "key", "id", "kind", "result", "error", "args", "opts", "options", "config", "state",

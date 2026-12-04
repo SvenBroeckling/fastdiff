@@ -227,6 +227,23 @@ impl TreeView {
         self.origin.as_ref()
     }
 
+    /// The sides' names, short: the last path parts that tell them apart (`syn-3.0.6`, not
+    /// `~/.cargo/registry/src/…/syn-3.0.6`). Git revisions keep their names.
+    pub fn short_labels(&self) -> Vec<String> {
+        let full: Vec<String> = self.spec.sources.iter().map(|s| s.label()).collect();
+        let parts: Vec<Vec<&str>> = full.iter().map(|l| l.split(['/', '\\']).filter(|p| !p.is_empty()).collect()).collect();
+        let longest = parts.iter().map(Vec::len).max().unwrap_or(0);
+        for n in 1..=longest {
+            let tail = |p: &Vec<&str>| p[p.len().saturating_sub(n)..].join("/");
+            let names: Vec<String> = parts.iter().map(tail).collect();
+            let distinct = names.iter().collect::<std::collections::HashSet<_>>().len() == names.len();
+            if distinct || n == longest {
+                return names.into_iter().zip(&full).map(|(n, f)| if n.is_empty() { f.clone() } else { n }).collect();
+            }
+        }
+        full
+    }
+
     /// The files both sides have unchanged: (path, the new side's file), for "callers outside
     /// the diff". Empty while scanning.
     pub fn unchanged_files(&self) -> Vec<(String, FileSpec)> {
@@ -618,15 +635,32 @@ impl TreeView {
     }
 
     fn select_first_change(&mut self, cx: &mut Context<Self>) {
-        let tree = self.session.tree();
-        let first = self
-            .rows
-            .iter()
-            .find(|r| !tree.node(r.id).is_dir() && tree.node(r.id).status.is_different())
-            .map(|r| r.id);
-        drop(tree);
-        if let Some(id) = first {
-            self.select(id, true, cx);
+        // A change only inside collapsed folders (a new `.github/`): open the first changed
+        // folder until a changed file shows. Lazy folders finish later and come back here.
+        for _ in 0..32 {
+            let tree = self.session.tree();
+            // The first changed file, or the first changed folder that is still closed.
+            let first = self
+                .rows
+                .iter()
+                .find(|r| {
+                    let n = tree.node(r.id);
+                    n.status.is_different() && (!n.is_dir() || !self.is_expanded(&tree, r.id))
+                })
+                .map(|r| r.id);
+            let Some(id) = first else { return };
+            let dir = tree.node(id).is_dir();
+            let lazy = tree.node(id).lazy;
+            drop(tree);
+            if !dir {
+                self.select(id, true, cx);
+                return;
+            }
+            self.expanded.insert(id, true);
+            if lazy {
+                self.session.expand_lazy(id);
+            }
+            self.rebuild_rows();
         }
     }
 
@@ -692,6 +726,7 @@ impl TreeView {
         let reference = if panes == 3 { 1 } else { 0 };
         let mut specs = Vec::with_capacity(panes);
         let mut labels = Vec::with_capacity(panes);
+        let names = self.short_labels();
         for i in 0..panes {
             let src = self.spec.sources[i].clone();
             let entry = n.entries[i].as_ref();
@@ -705,11 +740,11 @@ impl TreeView {
             let is_file = |k: EntryKind| matches!(k, EntryKind::File | EntryKind::Symlink);
             match path {
                 Some(p) if entry.is_none_or(|e| is_file(e.kind)) => {
-                    labels.push(format!("{}  ·  {}", src.label(), p));
+                    labels.push(format!("{}  ·  {}", names[i], p));
                     specs.push(FileSpec::Source { src, path: p });
                 }
                 _ => {
-                    labels.push(format!("{}  ·  (missing)", src.label()));
+                    labels.push(format!("{}  ·  (missing)", names[i]));
                     specs.push(FileSpec::Blank);
                 }
             }
@@ -1264,8 +1299,11 @@ impl TreeView {
             .child(div().flex_1().child("Name"))
             .child(div().text_right().child("Lines"))
             .child(div().w(px(26.0)))
-            .children(sources.iter().filter(|_| self.show_sizes()).map(|s| {
-                div().w(px(64.0)).text_right().truncate().child(SharedString::from(s.label()))
+            .children(self.short_labels().into_iter().zip(sources.iter()).filter(|_| self.show_sizes()).map(|(name, s)| {
+                div().id(SharedString::from(format!("col-{name}"))).w(px(64.0)).text_right().truncate().child(SharedString::from(name)).tooltip({
+                    let full = s.label();
+                    move |window, cx| gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                })
             }))
     }
 }

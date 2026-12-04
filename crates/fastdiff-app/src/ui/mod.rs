@@ -1704,6 +1704,19 @@ mod ui_tests {
         let (total, analyzed) = cx.update(|_, cx| (review.update(cx, |r, _| r.total()), review.read(cx).analysis.is_some()));
         assert!(analyzed, "the comparison is analyzed");
         assert_eq!((total.read, total.percent()), (0.0, Some(0)));
+        // The same comparison opened again with its review on: the new list must not be read
+        // while it is being built (this panicked).
+        let again = cx.update(|window, cx| {
+            let spec = TreeSpec {
+                sources: vec![Arc::new(fastdiff_tree::FsSource::new(dir.join("a"))), Arc::new(fastdiff_tree::FsSource::new(dir.join("b")))],
+                repo: None,
+                title: "test".into(),
+            };
+            cx.new(|cx| tree_view::TreeView::new(spec, None, false, Default::default(), window, cx))
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| again.read(cx).review.read(cx).mode()), "the second view shares the review");
+        drop(again);
         // The previewed file is read while it is on screen and the user is active.
         let fv = cx.update(|_, cx| ws.read(cx).active_file_view(cx).unwrap());
         cx.run_until_parked();

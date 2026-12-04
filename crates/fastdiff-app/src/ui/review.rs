@@ -211,7 +211,10 @@ pub fn identifier_marks(a: &Analysis) -> HashMap<String, u8> {
             }
         }
     }
-    seen.into_iter().filter(|(n, (_, c))| n.chars().count() > 2 && *c <= 3).map(|(n, (w, _))| (n, w)).collect()
+    seen.into_iter()
+        .filter(|(n, (_, c))| n.chars().count() > 2 && *c <= 3 && !fastdiff_review::order::GENERIC.contains(&n.as_str()))
+        .map(|(n, (w, _))| (n, w))
+        .collect()
 }
 
 /// Read share of a set of lines: Σ min(credit, cost) / Σ cost.
@@ -410,9 +413,16 @@ impl Review {
     /// How to list the comparison's files (the file list or a file view registers this).
     pub fn set_source(&mut self, source: JobSource, opts: DiffOptions, cx: &mut Context<Self>) {
         self.source = Some((source, opts));
-        if self.mode() && self.analysis.is_none() {
-            self.analyze(cx);
-        }
+        // Later, not now: the source reads the file list, which may be the view being built
+        // right now (a comparison opened again with its review mode still on).
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |r, cx| {
+                if r.mode() && r.analysis.is_none() {
+                    r.analyze(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn has_source(&self) -> bool {
