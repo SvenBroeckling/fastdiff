@@ -26,6 +26,8 @@ pub struct Notes {
     /// Bumped on every change; views observe this global and read the notes again.
     pub version: u64,
     db_version: i64,
+    /// The note a running tour shows in its card (the strip below the comparison leaves it out).
+    pub tour_note: Option<i64>,
 }
 
 impl Global for Notes {}
@@ -40,11 +42,22 @@ pub fn init(cx: &mut App) {
         }
     };
     let db_version = store.as_ref().and_then(|s| s.data_version().ok()).unwrap_or(0);
-    cx.set_global(Notes { store, version: 0, db_version });
+    cx.set_global(Notes { store, version: 0, db_version, tour_note: None });
 }
 
 pub fn store(cx: &App) -> Option<Arc<Store>> {
     cx.try_global::<Notes>().and_then(|n| n.store.clone())
+}
+
+/// The note the tour card shows now, or None.
+pub fn set_tour_note(id: Option<i64>, cx: &mut App) {
+    if cx.try_global::<Notes>().is_some_and(|n| n.tour_note != id) {
+        cx.update_global::<Notes, _>(|n, _| n.tour_note = id);
+    }
+}
+
+pub fn tour_note(cx: &App) -> Option<i64> {
+    cx.try_global::<Notes>().and_then(|n| n.tour_note)
 }
 
 /// Tell the views that annotations changed.
@@ -161,10 +174,11 @@ impl ListDelegate for NotesDelegate {
                             .text_color(theme.muted_foreground)
                             .truncate()
                             .child(format!(
-                                "{} · {}{}",
+                                "{} · {}{}{}",
                                 short(&a.path),
                                 a.author,
-                                a.topic.as_ref().map(|t| format!(" · {t}")).unwrap_or_default()
+                                a.topic.as_ref().map(|t| format!(" · {t}")).unwrap_or_default(),
+                                a.step.map(|n| format!(" · step {n}")).unwrap_or_default()
                             )),
                     ),
             ),
@@ -254,6 +268,7 @@ pub fn open_add(target: Target, window: &mut Window, cx: &mut App) {
                 kind: Kind::Note,
                 author: "you".into(),
                 topic: None,
+                step: None,
             };
             if let Err(e) = store.add(new) {
                 log::warn!("annotation: {e}");

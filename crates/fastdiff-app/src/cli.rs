@@ -34,8 +34,9 @@ AI agents (MCP):
   HTTP, after turning it on in Settings > MCP Server (no login: anyone who reaches the address
   can use it, so keep it on 127.0.0.1):
     claude mcp add --transport http fastdiff http://127.0.0.1:7457/mcp
-  Tools: diff, show_diff, show_file, get_view, add_annotations, list_annotations,
+  Tools: diff, show_diff, show_file, get_view, show_tour, add_annotations, list_annotations,
   update_annotation, delete_annotations. Prompts: review, explain, tour.
+  Agents can make tours: notes in order, shown one at a time in a card with Back and Next.
 
 In the window:
   F1 lists all keys (type to filter), Ctrl+Shift+P runs any command, Ctrl+P goes to a file.

@@ -916,7 +916,10 @@ impl FileDiffView {
                     priority: kind.priority(),
                     action: GutterAction::ShowNote(a.id),
                     color: super::annotations::kind_color(a.kind, cx),
-                    label: format!("{}: {}  ({})", a.kind, super::annotations::gist(&a.body), a.author),
+                    label: match a.step {
+                        Some(n) => format!("Step {n} · {}: {}  ({})", a.kind, super::annotations::gist(&a.body), a.author),
+                        None => format!("{}: {}  ({})", a.kind, super::annotations::gist(&a.body), a.author),
+                    },
                 }
             })
             .collect();
@@ -1140,7 +1143,8 @@ impl FileDiffView {
     }
 
     fn render_note_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let notes = self.cursor_notes();
+        let shown_in_tour = super::annotations::tour_note(cx);
+        let notes: Vec<_> = self.cursor_notes().into_iter().filter(|a| Some(a.id) != shown_in_tour).collect();
         if notes.is_empty() {
             return None;
         }
@@ -1550,6 +1554,11 @@ impl FileDiffView {
     }
 
     fn exit_visual(&mut self, cx: &mut Context<Self>) {
+        // Nothing selected: Esc goes on to the workspace (it closes a running tour).
+        if !self.visual && self.selection.is_none_or(|s| s.anchor == s.head) {
+            cx.propagate();
+            return;
+        }
         self.visual = false;
         if let Some(sel) = &mut self.selection {
             sel.anchor = sel.head;

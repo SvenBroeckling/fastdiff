@@ -3,6 +3,7 @@
 mod actions;
 pub mod annotations;
 mod gutter;
+mod tour;
 mod bookmarks;
 mod colors;
 mod command;
@@ -195,6 +196,9 @@ pub struct Workspace {
     menu_key: (u64, config::ThemeMode, bool, bool, bool),
     /// Fractional Ctrl+wheel distance not yet turned into a zoom step.
     zoom_acc: f32,
+    /// The tour being shown, if any (the card on the right).
+    pub(crate) tour: Option<tour::Tour>,
+    tour_runs: u64,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -228,8 +232,14 @@ impl Workspace {
             history_pos: 0,
             menu_key,
             zoom_acc: 0.0,
+            tour: None,
+            tour_runs: 0,
             _subs: vec![appearance_sub, activation_sub, state_sub],
         };
+        if cx.has_global::<annotations::Notes>() {
+            // Notes of the running tour changed (an agent added steps): read them again.
+            this._subs.push(cx.observe_global::<annotations::Notes>(|this, cx| this.reload_tour(cx)));
+        }
         this.open(request, origin, window, cx);
         // Debug builds: open a dialog at startup for screenshots (FASTDIFF_DEBUG_OPEN=settings|…).
         #[cfg(debug_assertions)]
@@ -406,8 +416,12 @@ impl Workspace {
                 "selected_file": t.here(cx).map(|(p, _)| p),
             })
         });
+        let tour = self.tour.as_ref().map(|t| {
+            serde_json::json!({ "topic": t.topic, "step": t.index + 1, "steps": t.steps.len(), "annotation": t.current().map(|a| a.id) })
+        });
         serde_json::json!({
             "tabs": tabs,
+            "tour": tour,
             "comparison": tree,
             "file": self.active_file_view(cx).map(|f| f.read(cx).view_info()),
         })
@@ -497,6 +511,62 @@ impl Workspace {
             Some(ix) => self.activate(ix, window, cx),
             None => self.open(req, Some(origin), window, cx),
         }
+    }
+
+    // --- Tours ------------------------------------------------------------------------------
+
+    /// Start the tour of `topic` at `step` (1-based; default the first). Returns (step, steps).
+    pub fn start_tour(&mut self, topic: &str, step: Option<u32>, window: &mut Window, cx: &mut Context<Self>) -> Option<(usize, usize)> {
+        let steps = tour::steps(topic, cx);
+        if steps.is_empty() {
+            window.push_notification(format!("The topic {topic} has no tour steps."), cx);
+            return None;
+        }
+        let index = step.and_then(|s| steps.iter().position(|a| a.step >= Some(s))).unwrap_or(0);
+        self.tour_runs += 1;
+        let n = steps.len();
+        self.tour = Some(tour::Tour { topic: topic.to_string(), steps, index, run: self.tour_runs });
+        self.show_tour_step(window, cx);
+        Some((index + 1, n))
+    }
+
+    pub fn tour_step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = &mut self.tour else { return };
+        let next = (t.index as isize + delta).clamp(0, t.steps.len() as isize - 1) as usize;
+        if next != t.index {
+            t.index = next;
+            self.show_tour_step(window, cx);
+        }
+    }
+
+    pub fn close_tour(&mut self, cx: &mut Context<Self>) {
+        self.tour = None;
+        annotations::set_tour_note(None, cx);
+        cx.notify();
+    }
+
+    fn show_tour_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.tour.as_ref().and_then(|t| t.current()).cloned();
+        annotations::set_tour_note(current.as_ref().map(|a| a.id), cx);
+        if let Some(a) = current {
+            self.goto_annotation(&a, false, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn reload_tour(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &mut self.tour else { return };
+        let current = t.current().map(|a| a.id);
+        t.steps = tour::steps(&t.topic, cx);
+        if t.steps.is_empty() {
+            self.tour = None;
+            annotations::set_tour_note(None, cx);
+        } else if let Some(i) = current.and_then(|id| t.steps.iter().position(|a| a.id == id)) {
+            t.index = i;
+        } else {
+            t.index = t.index.min(t.steps.len() - 1);
+        }
+        cx.notify();
     }
 
     /// The folders on disk of the open comparisons.
@@ -1032,10 +1102,13 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(state::rem_size(state::settings(cx)));
         let content = self.tabs.get(self.active).map(|t| t.view.element(cx));
+        let tour_card = self.tour.as_ref().map(|t| tour::render(t, cx.entity().downgrade(), cx));
         let main = v_flex()
             .size_full()
+            .relative()
             .when(self.tabs.len() > 1, |el| el.child(self.render_tabs(cx)))
-            .child(div().flex_1().min_h_0().children(content));
+            .child(div().flex_1().min_h_0().children(content))
+            .children(tour_card);
         // The navigator of a folder or git comparison stays beside all of its tabs.
         let body = match self.active_tree() {
             Some(tree) => h_resizable("workspace-split")
@@ -1111,6 +1184,17 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, a: &JumpMark, window, cx| this.jump_mark(a.0, window, cx)))
             .on_action(cx.listener(|_, _: &ShowShortcuts, window, cx| shortcuts::open(window, cx)))
             .on_action(cx.listener(|_, _: &CommandPalette, window, cx| palette::open(window, cx)))
+            .on_action(cx.listener(|_, _: &ShowTours, window, cx| tour::open_list(cx.entity().downgrade(), window, cx)))
+            .on_action(cx.listener(|this, _: &NextTourStep, window, cx| this.tour_step(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevTourStep, window, cx| this.tour_step(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTour, _, cx| {
+                // Esc closes the tour only while one runs; otherwise it goes on as before.
+                if this.tour.is_some() {
+                    this.close_tour(cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ShowAnnotations, window, cx| {
                 let dirs = this.open_dirs(cx);
                 annotations::open_list(cx.entity().downgrade(), dirs, window, cx)
@@ -1458,6 +1542,7 @@ mod ui_tests {
             kind: fastdiff_annotations::Kind::Explanation,
             author: "test".into(),
             topic: Some("t".into()),
+            step: None,
         };
         store.add(note(2, "Upper case now. Because.")).unwrap();
         store.add(note(4, "The end.")).unwrap();
@@ -1511,6 +1596,7 @@ mod ui_tests {
                     kind,
                     author: "test".into(),
                     topic: Some("gutter-test".into()),
+                    step: None,
                 })
                 .unwrap()
         };
@@ -1550,6 +1636,55 @@ mod ui_tests {
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
         cx.simulate_keystrokes("escape");
         let _ = store.delete_where(&fastdiff_annotations::Filter { topic: Some("gutter-test".into()), include_resolved: true, ..Default::default() });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn agents_give_a_tour(cx: &mut TestAppContext) {
+        let files = [("x.rs", "a\nb\nc\n", "a\nB\nc\n"), ("y.rs", "1\n2\n", "1\n3\n")];
+        let (ws, cx, dir) = tree_workspace(cx, "tour", &files, false);
+        let call = |cx: &mut VisualTestContext, name: &str, args: serde_json::Value| {
+            let r = std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool(name, &args, cx));
+            cx.run_until_parked();
+            r
+        };
+        let b = dir.join("b");
+        let _ = call(cx, "delete_annotations", serde_json::json!({ "topic": "tour-test" }));
+        // Without steps there is no tour.
+        assert!(call(cx, "show_tour", serde_json::json!({ "topic": "tour-test" })).is_err());
+        // Steps in the order given: y.rs first, then x.rs; a second call goes on after them.
+        call(cx, "add_annotations", serde_json::json!({ "cwd": b, "topic": "tour-test", "tour": true, "notes": [
+            { "file": "y.rs", "line": 2, "body": "Start here." },
+            { "file": "x.rs", "line": 2, "body": "Then this." }] }))
+        .unwrap();
+        call(cx, "add_annotations", serde_json::json!({ "cwd": b, "topic": "tour-test", "tour": true, "notes": [
+            { "file": "x.rs", "line": 3, "body": "And this." }] }))
+        .unwrap();
+        let r = call(cx, "show_tour", serde_json::json!({ "topic": "tour-test" })).unwrap();
+        assert!(matches!(&r, fastdiff_mcp::ToolResult::Ok(t) if t == "Showing step 1 of 3 of the tour tour-test."));
+        let here = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let w = ws.read(cx);
+                let t = w.tour.as_ref().map(|t| (t.index, t.steps.len()));
+                let f = w.active_file_view(cx).and_then(|f| f.read(cx).cursor_location().map(|c| c.1));
+                let file = w.active_tree().and_then(|t| t.read(cx).here(cx)).map(|h| h.0);
+                (t, file, f)
+            })
+        };
+        assert_eq!(here(cx), (Some((0, 3)), Some("y.rs".into()), Some(1)));
+        assert!(cx.debug_bounds("tour-next").is_some(), "the card is shown");
+        cx.simulate_keystrokes("alt-.");
+        assert_eq!(here(cx), (Some((1, 3)), Some("x.rs".into()), Some(1)));
+        cx.simulate_keystrokes("alt-.");
+        assert_eq!(here(cx).0, Some((2, 3)));
+        cx.simulate_keystrokes("alt-,");
+        assert_eq!(here(cx).0, Some((1, 3)));
+        let view = call(cx, "get_view", serde_json::json!({})).unwrap();
+        assert!(matches!(&view, fastdiff_mcp::ToolResult::Json(v) if v["tour"]["step"] == 2));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(here(cx).0, None, "Esc closes the tour");
+        call(cx, "delete_annotations", serde_json::json!({ "topic": "tour-test" })).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

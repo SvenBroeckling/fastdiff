@@ -409,6 +409,7 @@ fn located(
         created: 0,
         updated: 0,
         resolved: false,
+        step: None,
     };
     locate(
         &a,
@@ -463,4 +464,52 @@ fn locate_cases() {
     // Empty file.
     let l = located("a", 3, 4, &[]);
     assert_eq!((l.line, l.end_line, l.stale), (1, 1, true));
+}
+
+#[test]
+fn tour_steps() {
+    let store = Store::open_in_memory().unwrap();
+    let mut n = NewAnnotation {
+        path: std::env::temp_dir().join("tour.rs"),
+        line: 3,
+        body: "first".into(),
+        author: "agent".into(),
+        topic: Some("tour".into()),
+        step: Some(1),
+        ..Default::default()
+    };
+    let a = store.add(n.clone()).unwrap();
+    assert_eq!(a.step, Some(1));
+    n.step = None;
+    n.body = "loose".into();
+    assert_eq!(store.add(n).unwrap().step, None);
+    let b = store.update(a.id, Change { step: Some(4), ..Default::default() }).unwrap();
+    assert_eq!(b.step, Some(4));
+    let c = store.update(a.id, Change { step: Some(0), ..Default::default() }).unwrap();
+    assert_eq!(c.step, None, "0 takes the note out of the tour");
+}
+
+#[test]
+fn version_1_databases_get_the_step_column() {
+    let dir = std::env::temp_dir().join(format!("fd-ann-v1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("annotations.db");
+    let _ = std::fs::remove_file(&path);
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE annotations (id INTEGER PRIMARY KEY, path TEXT NOT NULL, side TEXT,
+               line INTEGER NOT NULL, end_line INTEGER NOT NULL, anchor TEXT NOT NULL DEFAULT '',
+               body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'note', author TEXT NOT NULL, topic TEXT,
+               created INTEGER NOT NULL, updated INTEGER NOT NULL, resolved INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO annotations (path, line, end_line, body, author, created, updated)
+               VALUES ('/x.rs', 1, 1, 'old', 'me', 0, 0);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let all = store.list(&Filter::default()).unwrap();
+    assert_eq!((all.len(), all[0].step), (1, None));
+    let _ = std::fs::remove_dir_all(&dir);
 }

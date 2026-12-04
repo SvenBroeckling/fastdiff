@@ -215,7 +215,8 @@ fn server_info() -> ServerInfo {
             "end_line": {"type": "integer", "minimum": 1},
             "side": {"type": "string", "enum": ["old", "new"], "description": "\"old\": lines that exist only in the old version (old line numbers)."},
             "kind": {"type": "string", "enum": ["explanation", "issue", "suggestion", "question", "note"]},
-            "body": {"type": "string"}
+            "body": {"type": "string"},
+            "step": {"type": "integer", "minimum": 1, "description": "Position in the tour of the topic. Usually leave it out and set tour: true."}
         },
         "required": ["file", "line", "body"]
     });
@@ -262,6 +263,16 @@ fn server_info() -> ServerInfo {
         ),
         tool("get_view", "What the user sees", text::GET_VIEW, true, json!({"type": "object", "properties": {}})),
         tool(
+            "show_tour",
+            "Start a tour",
+            text::SHOW_TOUR,
+            false,
+            json!({"type": "object", "properties": {
+                "topic": {"type": "string", "description": "The topic whose notes have steps."},
+                "step": {"type": "integer", "minimum": 1, "description": "Start here (default: the first step)."}
+            }, "required": ["topic"]}),
+        ),
+        tool(
             "add_annotations",
             "Annotate lines",
             text::ADD_ANNOTATIONS,
@@ -270,7 +281,8 @@ fn server_info() -> ServerInfo {
                 "notes": {"type": "array", "items": note},
                 "cwd": {"type": "string"},
                 "topic": {"type": "string"},
-                "author": {"type": "string", "description": "Your name, shown with the notes."}
+                "author": {"type": "string", "description": "Your name, shown with the notes."},
+                "tour": {"type": "boolean", "description": "Make the notes, in the order given, the steps of a tour of the topic (after its existing steps). Needs topic."}
             }, "required": ["notes"]}),
         ),
         tool(
@@ -292,7 +304,8 @@ fn server_info() -> ServerInfo {
                 "id": {"type": "integer"}, "body": {"type": "string"},
                 "kind": {"type": "string", "enum": ["explanation", "issue", "suggestion", "question", "note"]},
                 "line": {"type": "integer", "minimum": 1}, "end_line": {"type": "integer", "minimum": 1},
-                "resolved": {"type": "boolean"}
+                "resolved": {"type": "boolean"},
+                "step": {"type": "integer", "minimum": 0, "description": "New tour step; 0 takes the note out of the tour."}
             }, "required": ["id"]}),
         ),
         tool(
@@ -467,12 +480,21 @@ pub(crate) fn call_tool(name: &str, args: &Value, cx: &mut App) -> Result<ToolRe
                     Ok(ToolResult::Ok(format!("Showing {}", path.display())))
                 }
                 "get_view" => Ok(ToolResult::Json(ws.read(cx).view_info(cx))),
+                "show_tour" => {
+                    let topic = s(&args, "topic").ok_or("topic is required")?;
+                    let shown = ws.update(cx, |w, cx| w.start_tour(&topic, u(&args, "step"), window, cx));
+                    window.activate_window();
+                    match shown {
+                        Some((i, n)) => Ok(ToolResult::Ok(format!("Showing step {i} of {n} of the tour {topic}."))),
+                        None => Err(format!("the topic {topic} has no notes with steps; add them with tour: true")),
+                    }
+                }
                 _ => Err(String::new()),
             });
             match result {
                 Some(Err(e)) if e.is_empty() => annotation_call(name, &args, cx),
                 Some(r) => r,
-                None if matches!(name, "show_diff" | "show_file" | "get_view") => Err("No fastdiff window is open.".into()),
+                None if matches!(name, "show_diff" | "show_file" | "get_view" | "show_tour") => Err("No fastdiff window is open.".into()),
                 None => annotation_call(name, &args, cx),
             }
         }
@@ -546,6 +568,24 @@ fn annotation_call(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult,
             let notes = args.get("notes").and_then(Value::as_array).ok_or("notes is required")?;
             let author = s(args, "author").unwrap_or_else(|| "agent".into());
             let topic = s(args, "topic");
+            let tour = b(args, "tour");
+            if tour && topic.is_none() {
+                return Err("tour: true needs a topic".into());
+            }
+            // Steps go after the topic's existing ones.
+            let mut next_step = match (&topic, tour) {
+                (Some(t), true) => {
+                    store
+                        .list(&Filter { topic: Some(t.clone()), include_resolved: true, ..Default::default() })
+                        .map_err(err)?
+                        .iter()
+                        .filter_map(|a| a.step)
+                        .max()
+                        .unwrap_or(0)
+                        + 1
+                }
+                _ => 1,
+            };
             let mut ids = Vec::new();
             for n in notes {
                 let file = s(n, "file").ok_or("every note needs a file")?;
@@ -572,6 +612,14 @@ fn annotation_call(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult,
                         kind: kind(n)?.unwrap_or_default(),
                         author: author.clone(),
                         topic: topic.clone(),
+                        step: match u(n, "step") {
+                            Some(st) => Some(st),
+                            None if tour => {
+                                next_step += 1;
+                                Some(next_step - 1)
+                            }
+                            None => None,
+                        },
                     })
                     .map_err(err)?;
                 ids.push(a.id);
@@ -597,6 +645,7 @@ fn annotation_call(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult,
                 line: u(args, "line"),
                 end_line: u(args, "end_line"),
                 resolved: args.get("resolved").and_then(Value::as_bool),
+                step: u(args, "step"),
                 ..Default::default()
             };
             ToolResult::Json(json!(store.update(id, change).map_err(err)?))
@@ -637,7 +686,17 @@ mod tests {
         let names: Vec<_> = info.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
             names,
-            ["diff", "show_diff", "show_file", "get_view", "add_annotations", "list_annotations", "update_annotation", "delete_annotations"]
+            [
+                "diff",
+                "show_diff",
+                "show_file",
+                "get_view",
+                "show_tour",
+                "add_annotations",
+                "list_annotations",
+                "update_annotation",
+                "delete_annotations"
+            ]
         );
         let review = info.prompts.iter().find(|p| p.name == "review").unwrap();
         let mut a = Map::new();

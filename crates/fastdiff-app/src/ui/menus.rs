@@ -83,6 +83,10 @@ pub fn build(cx: &App) -> Vec<Menu> {
         ]),
         Menu::new("View").items([
             MenuItem::action("Command Palette…", CommandPalette),
+            MenuItem::action("Tours…", ShowTours),
+            MenuItem::action("Next Tour Step", NextTourStep),
+            MenuItem::action("Previous Tour Step", PrevTourStep),
+            MenuItem::action("Close Tour", CloseTour),
             MenuItem::separator(),
             MenuItem::action("Next Change", NextChange),
             MenuItem::action("Previous Change", PrevChange),

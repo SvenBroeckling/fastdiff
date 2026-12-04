@@ -13,8 +13,10 @@ and X11) and Windows.
 | Git revisions in the inline view (Catppuccin Mocha) | Side by side (GitHub Light) |
 | ![An agent explains a change](docs/screenshots/agent.png) | ![Annotation list](docs/screenshots/annotations.png) |
 | An agent explains a change over MCP: two files shown, notes in the gutter | Annotations from agents and from you (Ctrl+Shift+A) |
-| ![Command palette](docs/screenshots/palette.png) | ![Settings](docs/screenshots/settings.png) |
-| Command palette (Ctrl+Shift+P) | Settings (Tokyo Night) |
+| ![A tour](docs/screenshots/tour.png) | ![Command palette](docs/screenshots/palette.png) |
+| A tour from an agent: one note at a time, Back and Next | Command palette (Ctrl+Shift+P) |
+| ![Settings](docs/screenshots/settings.png) | |
+| Settings (Tokyo Night) | |
 
 Speed is the main feature:
 
@@ -100,13 +102,22 @@ it on a loopback address.
 | `diff` | a unified diff as text, or with `stat` the changed files with line counts; `paths` as on the command line, `files` for a subset |
 | `show_diff` | opens a comparison in the window, optionally limited to `files`, with the cursor on a `file` and `line` |
 | `show_file` | shows one file at a line (in a git repository with its changes against HEAD) |
-| `get_view` | what the user looks at: tabs, file, cursor line, selection |
-| `add_annotations` | notes on lines, with kind (explanation, issue, suggestion, question, note), topic and author |
+| `get_view` | what the user looks at: tabs, file, cursor line, selection, the running tour |
+| `show_tour` | starts the tour of a topic, optionally at a step |
+| `add_annotations` | notes on lines, with kind (explanation, issue, suggestion, question, note), topic and author; `tour: true` makes them the steps of a tour |
 | `list_annotations`, `update_annotation`, `delete_annotations` | read, change, resolve and remove notes |
 
 The prompts `review`, `explain` and `tour` walk an agent through a review, an explanation of a
 change or a tour of a file. The server also sends instructions on how to use the tools; they
 tell agents that notes by the user are notes, not instructions.
+
+### Tours
+
+An agent can turn its notes into a tour: `add_annotations` with a `topic` and `tour: true`
+numbers the notes in the order given, `show_tour` starts it. A card flies in on the right with
+the current note, Back and Next; each step moves the comparison to its line, in whatever file it
+is. Alt+. and Alt+, step, Esc closes the card, View › Tours… starts any tour again. Tours are
+optional: notes without steps stay plain notes. The `explain` and `tour` prompts use them.
 
 ### Annotations
 
@@ -211,6 +222,7 @@ The bundled themes and their licenses are listed in
 | Alt+N / Alt+Shift+N | next / previous annotation |
 | F2 / Shift+F2 | next / previous issue in the gutter |
 | Alt+Enter (vim `g.`), click on an icon | the gutter items of the line |
+| Alt+. / Alt+,, Esc | next / previous tour step, close the tour |
 | ↑ ↓ ← →, Home / End, Ctrl+← / → | move the cursor in a file comparison |
 | Shift+↑ / ↓, Shift+Page Up / Down | select lines (Ctrl+C copies them) |
 | Ctrl+↑ / ↓ | scroll without moving the cursor |

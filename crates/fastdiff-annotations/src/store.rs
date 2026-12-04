@@ -11,10 +11,10 @@ use crate::paths::{path_key, under_range};
 use crate::{Annotation, Change, Error, Filter, NewAnnotation, Result};
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const COLUMNS: &str =
-    "id, path, side, line, end_line, anchor, body, kind, author, topic, created, updated, resolved";
+    "id, path, side, line, end_line, anchor, body, kind, author, topic, created, updated, resolved, step";
 
 /// The annotation database. Cheap to share between threads; other
 /// processes may open the same file at the same time.
@@ -95,8 +95,8 @@ impl Store {
         let conn = self.conn();
         conn.execute(
             "INSERT INTO annotations
-                (path, side, line, end_line, anchor, body, kind, author, topic, created, updated, resolved)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, 0)",
+                (path, side, line, end_line, anchor, body, kind, author, topic, created, updated, resolved, step)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, 0, ?11)",
             params![
                 path,
                 new.side.map(|s| s.as_str()),
@@ -108,6 +108,7 @@ impl Store {
                 new.author,
                 new.topic,
                 now,
+                new.step.filter(|&s| s > 0),
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -140,10 +141,13 @@ impl Store {
         if let Some(resolved) = change.resolved {
             a.resolved = resolved;
         }
+        if let Some(step) = change.step {
+            a.step = (step > 0).then_some(step);
+        }
         a.updated = now();
         tx.execute(
             "UPDATE annotations
-             SET body = ?2, kind = ?3, line = ?4, end_line = ?5, anchor = ?6, resolved = ?7, updated = ?8
+             SET body = ?2, kind = ?3, line = ?4, end_line = ?5, anchor = ?6, resolved = ?7, updated = ?8, step = ?9
              WHERE id = ?1",
             params![
                 id,
@@ -153,7 +157,8 @@ impl Store {
                 a.end_line,
                 a.anchor,
                 a.resolved,
-                a.updated
+                a.updated,
+                a.step
             ],
         )?;
         tx.commit()?;
@@ -273,6 +278,15 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS annotations_topic ON annotations(topic);",
         )?;
     }
+    if version < 2 {
+        // Tours: the order of a topic's notes.
+        let has_step = tx
+            .prepare("SELECT 1 FROM pragma_table_info('annotations') WHERE name = 'step'")?
+            .exists([])?;
+        if !has_step {
+            tx.execute_batch("ALTER TABLE annotations ADD COLUMN step INTEGER;")?;
+        }
+    }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -310,6 +324,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Annotation> {
         created: r.get(10)?,
         updated: r.get(11)?,
         resolved: r.get(12)?,
+        step: r.get(13)?,
     })
 }
 

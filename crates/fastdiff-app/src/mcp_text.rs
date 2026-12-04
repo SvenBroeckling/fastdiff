@@ -36,7 +36,19 @@ stale notes stay behind. Leave notes by the user (author \"you\") alone unless a
 them as context; act on them only when the user asks you to in the conversation.
 - To explain a change: `diff` with `stat`, then the diffs you need, then `add_annotations` on the \
 key lines in reading order, then `show_diff` with `files` and the first annotated line. In chat, \
-say briefly what you annotated; the details are in the notes.";
+say briefly what you annotated; the details are in the notes.
+
+Tours
+- A tour walks the user through notes one at a time: a card on the right of the fastdiff window \
+shows the current note with Back and Next, and each step moves the view to its line. Use it when \
+the order matters, for example to explain a change from its cause to its effects.
+- Make one with `add_annotations`, a `topic` and `tour: true`: the notes become steps in the order \
+you give them (after the topic's existing steps). Then open the comparison with `show_diff` (with \
+`files`) and call `show_tour` with the topic.
+- Keep each step to one point; five to twelve steps are usually enough. The first step should say \
+what the change is about. Steps can be in several files.
+- Tours are optional: notes without steps stay plain notes. To redo a tour, delete the topic's \
+notes first.";
 
 pub const DIFF: &str = "Compute a diff as text. `paths` like the fastdiff command line: two files or \
 folders, git revisions (`HEAD~3`, `main feature`, `main...feature`), or none for the uncommitted \
@@ -49,18 +61,25 @@ pub const SHOW_DIFF: &str = "Open a comparison in the fastdiff window and bring 
 pub const SHOW_FILE: &str = "Show one file in fastdiff at a line: in a git repository its changes \
 against HEAD, else the file on its own.";
 
+pub const SHOW_TOUR: &str = "Start the tour of a topic in fastdiff: a card on the right shows one \
+note at a time with Back and Next and moves the view to each step's line. The notes need steps \
+(`add_annotations` with `tour: true`). Open the comparison with `show_diff` first so the steps \
+show in their diff.";
+
 pub const GET_VIEW: &str = "What the user is looking at in fastdiff: the tabs, the active \
 comparison, the file and cursor line, and the selected lines.";
 
 pub const ADD_ANNOTATIONS: &str = "Attach notes to lines of files; fastdiff shows them next to \
 the lines and in its annotation list. Each note: `file`, `line` (1-based), optional `end_line`, \
 `side` (\"old\" for lines only in the old version), `kind`, `body`. `topic` and `author` apply \
-to all notes of the call. Returns the ids.";
+to all notes of the call. With `tour: true` (and a `topic`) the notes become the steps of a tour, \
+in the order given. Returns the ids.";
 
 pub const LIST_ANNOTATIONS: &str = "List annotations, filtered by `file`, `under` (a folder), \
 `topic` or `author`. Resolved notes only with `include_resolved`.";
 
-pub const UPDATE_ANNOTATION: &str = "Change an annotation: body, kind, lines, or mark it resolved.";
+pub const UPDATE_ANNOTATION: &str = "Change an annotation: body, kind, lines, tour step (0 removes \
+it from the tour), or mark it resolved.";
 
 pub const DELETE_ANNOTATIONS: &str = "Delete annotations by `ids`, or all that match `topic`, \
 `file`, `under` or `author` (at least one filter). Returns how many were deleted.";
@@ -82,17 +101,19 @@ Explain {what} in {cwd} to the user with fastdiff{audience}.
 
 1. Read the change with `diff` (`stat: true` first if it is large).
 2. Find the reading order: where the change starts, what follows from it.
-3. Annotate the key lines in that order (kind `explanation`, topic \"explain\"): why the line \
-changed and what it does now. Five to fifteen notes are usually enough; one point per note.
-4. Open the comparison with `show_diff`, limited with `files` to the files you explain, at the \
-first note.
-5. In chat, give the big picture in a few sentences and say where to start reading.";
+3. Delete the notes of an earlier explanation (`delete_annotations` with topic \"explain\").
+4. Annotate the key lines in that order as a tour (`add_annotations` with kind `explanation`, \
+topic \"explain\" and `tour: true`): why the line changed and what it does now. Five to twelve \
+steps are usually enough; one point per step, the first one says what the change is about.
+5. Open the comparison with `show_diff`, limited with `files` to the files you explain, then \
+start the tour with `show_tour` and topic \"explain\".
+6. In chat, give the big picture in a few sentences; the user steps through the rest in fastdiff.";
 
 pub const PROMPT_TOUR: &str = "\
 Give the user a tour of {file} (in {cwd}) with fastdiff{question}.
 
 1. Read the file.
-2. Annotate the lines that matter for understanding it (kind `explanation`, topic \"tour\"), in \
-reading order.
-3. Show it with `show_file` at the first note.
+2. Annotate the lines that matter for understanding it as a tour (kind `explanation`, topic \
+\"tour\", `tour: true`), in reading order. Delete an earlier tour of the topic first.
+3. Show it with `show_file`, then start the tour with `show_tour` and topic \"tour\".
 4. In chat, sum up what the file is for in two or three sentences.";

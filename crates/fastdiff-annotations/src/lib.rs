@@ -151,6 +151,9 @@ pub struct Annotation {
     /// Unix seconds.
     pub updated: i64,
     pub resolved: bool,
+    /// Position in the tour of its topic (1-based); `None`: not part of a tour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
 }
 
 impl Annotation {
@@ -176,6 +179,9 @@ pub struct NewAnnotation {
     pub kind: Kind,
     pub author: String,
     pub topic: Option<String>,
+    /// Position in the tour of `topic` (1-based).
+    #[serde(default)]
+    pub step: Option<u32>,
 }
 
 /// Changes for [`Store::update`]; `None` keeps the stored value.
@@ -189,6 +195,8 @@ pub struct Change {
     /// New anchor text, usually given together with `line`.
     pub anchor: Option<String>,
     pub resolved: Option<bool>,
+    /// New tour step; `Some(0)` takes the note out of the tour.
+    pub step: Option<u32>,
 }
 
 /// Selects annotations for [`Store::list`] and [`Store::delete_where`].
