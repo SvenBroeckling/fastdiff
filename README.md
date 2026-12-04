@@ -257,7 +257,7 @@ guides.
   within lines are highlighted, syntax is colored with tree-sitter.
 - Folder and git comparison: a tree or flat list that fills while the scan runs, with +/− line
   counts per file and folder, rename detection and a file filter.
-- Main menu (File, Edit, View, Bookmarks, Help), open dialogs for files, folders and
+- Main menu (File, Edit, View, Review, Bookmarks, Help), open dialogs for files, folders and
   repositories, and a list of recent comparisons.
 - Named bookmarks on files and lines (Ctrl+B), also inside folder and git comparisons. They
   show in the gutter and open the comparison again from the Bookmarks menu.
