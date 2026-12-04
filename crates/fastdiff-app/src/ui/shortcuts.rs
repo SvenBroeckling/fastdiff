@@ -93,6 +93,6 @@ mod tests {
         assert!(matches("CTRL+P", "Ctrl+P", "Go to file"));
         assert!(!matches("tab zoom", "Middle click (tab)", "Close the tab"));
         let n = SHORTCUTS.iter().filter(|(k, w)| matches("definition", k, w)).count();
-        assert_eq!(n, 3);
+        assert_eq!(n, 4);
     }
 }

@@ -68,6 +68,7 @@ pub fn build(cx: &App) -> Vec<Menu> {
             MenuItem::action("Go to File…", GotoFile),
             MenuItem::action("Go to Definition", GotoDefinition),
             MenuItem::action("Go to Definition in New Tab", GotoDefinitionInTab),
+            MenuItem::action("Peek Definition", PeekDefinition),
             MenuItem::action("Back", JumpBack),
             MenuItem::action("Forward", JumpForward),
             MenuItem::action("Filter Files", FocusFilter),
@@ -147,6 +148,7 @@ pub fn build(cx: &App) -> Vec<Menu> {
                 MenuItem::action("Symbol at Cursor", OpenSymbolBuffer),
             ])),
             MenuItem::action("Search Changes…", SearchChanges),
+            MenuItem::action("Trail…", ShowTrail),
             MenuItem::submenu(Menu::new("Reading Order").items(fastdiff_review::order::Order::ALL.iter().enumerate().filter(|(_, o)| **o != fastdiff_review::order::Order::Chapters).map(|(i, o)| {
                 MenuItem::action(o.label(), SetReadingOrder(i)).checked(super::review::reading_order(cx) == *o)
             }))),

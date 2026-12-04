@@ -410,6 +410,11 @@ pub struct FileDiffView {
     _review_task: gpui::Task<()>,
     /// A review buffer: excerpts of many files stacked into this view's two texts.
     buffer: Option<Arc<super::buffer::BufferInfo>>,
+    /// Syntax items (functions, impls, …) per pane, for the sticky header; for model `items.0`.
+    items: (usize, Arc<Vec<Vec<fastdiff_review::Item>>>),
+    _items_task: gpui::Task<()>,
+    /// The running lookup shows the definition in a peek instead of jumping.
+    peek_pending: bool,
 }
 
 /// Size and mtime of the local files behind `specs` (None for non-local sides).
@@ -492,6 +497,9 @@ impl FileDiffView {
             _review_sub: None,
             _review_task: gpui::Task::ready(()),
             buffer: None,
+            items: (0, Arc::new(Vec::new())),
+            _items_task: gpui::Task::ready(()),
+            peek_pending: false,
         };
         this.unified = state::settings(cx).inline_view && this.specs.len() == 2;
         if cx.has_global::<super::annotations::Notes>() {
@@ -1143,6 +1151,46 @@ impl FileDiffView {
 
     /// Find the review of this view's comparison (kept tabs and file comparisons find it by
     /// their origin) and, in review mode, analyze this view's file.
+    /// The syntax items of the panes, read in the background when the files change.
+    fn sync_items(&mut self, cx: &mut Context<Self>) {
+        let Some(model) = self.model.clone() else { return };
+        let key = Arc::as_ptr(&model) as usize;
+        if self.items.0 == key || self.buffer.is_some() {
+            return;
+        }
+        self.items.0 = key;
+        let names: Vec<String> = self
+            .specs
+            .iter()
+            .map(|s| match s {
+                FileSpec::Path(p) => p.to_string_lossy().into_owned(),
+                FileSpec::Source { path, .. } => path.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        let fallback = names.iter().find(|n| syntax::language_for(n).is_some()).cloned().unwrap_or_default();
+        let task = cx.background_spawn(async move {
+            model
+                .files
+                .iter()
+                .enumerate()
+                .map(|(p, f)| {
+                    let n = names.get(p).filter(|n| syntax::language_for(n).is_some()).unwrap_or(&fallback);
+                    if n.is_empty() || f.line_count() > 50_000 { Vec::new() } else { super::review::items_for(n, f) }
+                })
+                .collect::<Vec<_>>()
+        });
+        self._items_task = cx.spawn(async move |this, cx| {
+            let items = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.items.0 == key {
+                    this.items.1 = Arc::new(items);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
     fn sync_review(&mut self, cx: &mut Context<Self>) {
         if self.specs.len() != 2 || self.buffer.is_some() {
             return;
@@ -2235,13 +2283,88 @@ impl FileDiffView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
+            let peek = this.update(cx, |this, _| std::mem::take(&mut this.peek_pending)).unwrap_or(false);
             let _ = this.update_in(cx, |this, window, cx| match result {
                 None => window.push_notification("No name under the cursor.", cx),
+                Some((word, defs)) if peek && !defs.is_empty() => this.peek(word, defs, pane, window, cx),
                 Some((word, defs)) => match defs.len() {
                     0 => window.push_notification(format!("No definition found for `{word}`."), cx),
                     1 => this.go_definition(&defs[0], pane, new_tab, window, cx),
                     _ => super::definitions::open(cx.entity(), word, pane, defs, new_tab, window, cx),
                 },
+            });
+        })
+        .detach();
+    }
+
+    /// Alt+F12: show the definition where the cursor stays: its item (up to 40 lines) in a
+    /// window with Go There; Esc closes it.
+    fn peek(&mut self, word: String, defs: Vec<Definition>, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui::StatefulInteractiveElement as _;
+        let def = defs[0].clone();
+        let more = defs.len() - 1;
+        let here = self.model.as_ref().and_then(|m| m.files.get(pane).cloned());
+        let src = match self.specs.get(pane) {
+            Some(FileSpec::Source { src, .. }) => Some(src.clone()),
+            _ => None,
+        };
+        let path = def.path.clone();
+        let name = path.clone().or_else(|| self.file_path.clone()).unwrap_or_else(|| self.labels.get(pane).cloned().unwrap_or_default());
+        let task = cx.background_spawn(async move {
+            let text: Arc<TextFile> = match (&path, src) {
+                (None, _) => here?,
+                (Some(p), Some(src)) => Arc::new(TextFile::from_bytes(src.read(p).ok()?)),
+                (Some(_), None) => return None,
+            };
+            let items = super::review::items_for(path.as_deref().unwrap_or("x.rs"), &text);
+            let end = items
+                .iter()
+                .filter(|it| it.lines.start <= def.line && def.line < it.lines.end)
+                .min_by_key(|it| it.lines.end - it.lines.start)
+                .map_or(def.line + 12, |it| it.lines.end)
+                .min(def.line + 40)
+                .min(text.line_count());
+            let start = items.iter().filter(|it| it.lines.start <= def.line && def.line < it.lines.end).map(|it| it.lines.start).max().unwrap_or(def.line).max(def.line.saturating_sub(3));
+            Some((start..end).map(|l| (l, text.line(l).trim_end().replace('\t', "    "))).collect::<Vec<_>>())
+        });
+        let this = cx.entity().downgrade();
+        let def2 = defs[0].clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let Some(lines) = task.await else { return };
+            let _ = cx.update(|window, cx| {
+                let title = format!("{word} · {}:{}{}", name.rsplit('/').next().unwrap_or(&name), def2.line + 1, if more > 0 { format!(" · {more} more") } else { String::new() });
+                window.open_dialog(cx, move |dialog, _, cx| {
+                    let theme = cx.theme();
+                    let mono = theme.mono_font_family.clone();
+                    let rows = lines.iter().map(|(l, t)| {
+                        gpui_component::h_flex()
+                            .gap_3()
+                            .when(*l == def2.line, |el| el.bg(theme.accent.opacity(0.25)))
+                            .child(div().w(px(48.0)).flex_none().text_right().text_color(theme.muted_foreground).child((l + 1).to_string()))
+                            .child(div().whitespace_nowrap().child(if t.is_empty() { " ".to_string() } else { t.clone() }))
+                    });
+                    let (this, def) = (this.clone(), def2.clone());
+                    dialog
+                        .title(title.clone())
+                        .w(px(860.0))
+                        .child(
+                            gpui_component::v_flex()
+                                .id("peek")
+                                .max_h(px(560.0))
+                                .overflow_y_scroll()
+                                .font_family(mono)
+                                .text_sm()
+                                .children(rows),
+                        )
+                        .footer(
+                            gpui_component::h_flex().w_full().justify_end().gap_2().child(
+                                Button::new("peek-go").label("Go There").primary().on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = this.update(cx, |v, cx| v.go_definition(&def, pane, false, window, cx));
+                                }),
+                            ),
+                        )
+                });
             });
         })
         .detach();
@@ -2954,6 +3077,7 @@ impl Render for FileDiffView {
             self.refresh_notes(cx);
         }
         self.sync_review(cx);
+        self.sync_items(cx);
         let review_marks = self.review_marks(cx);
         self.gutter = Rc::new(self.gutter_items(&marks, cx));
         let cursor = self.selection.map(|s| (s.head, s.pane, s.col));
@@ -2980,6 +3104,13 @@ impl Render for FileDiffView {
             marks,
             review_marks,
             dim_read: settings.review_dim_read.then(|| theme.background.opacity(0.55)),
+            items: self.items.1.clone(),
+            ident_marks: self
+                .review
+                .as_ref()
+                .map(|r| r.read(cx).marks.clone())
+                .filter(|m| !m.is_empty())
+                .map(|m| (m, [theme.green, theme.blue, theme.red])),
             notes: self.notes.clone(),
             gutter: self.gutter.clone(),
             row_index: self.gutter_rows(),
@@ -3168,6 +3299,10 @@ impl Render for FileDiffView {
             .on_action(cx.listener(|this, _: &CloseFindBar, window, cx| this.close_find_bar(false, window, cx)))
             .on_action(cx.listener(|this, _: &GotoDefinition, window, cx| this.goto_definition(false, window, cx)))
             .on_action(cx.listener(|this, _: &GotoDefinitionInTab, window, cx| this.goto_definition(true, window, cx)))
+            .on_action(cx.listener(|this, _: &PeekDefinition, window, cx| {
+                this.peek_pending = true;
+                this.goto_definition(false, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &JumpBack, _, cx| this.jump_back(false, cx)))
             .on_action(cx.listener(|this, _: &AddAnnotation, window, cx| this.annotate(window, cx)))
             .on_action(cx.listener(|this, _: &NextAnnotation, _, cx| this.step_note(false, cx)))
@@ -3224,6 +3359,9 @@ struct PaintState {
     review_marks: Option<Arc<Vec<Vec<u8>>>>,
     /// Review › Dim Read Lines: veil over read changed lines.
     dim_read: Option<Hsla>,
+    items: Arc<Vec<Vec<fastdiff_review::Item>>>,
+    /// Names the change added (1), changed (2) or removed (3), with their underline colors.
+    ident_marks: Option<(Arc<std::collections::HashMap<String, u8>>, [Hsla; 3])>,
     notes: Arc<Vec<Vec<NoteMark>>>,
     gutter: Rc<Vec<GutterItem>>,
     /// Display row of each line, per pane (overview ticks).
@@ -3623,7 +3761,52 @@ impl PaintState {
             }
         }
 
+        self.paint_sticky(&model, &metrics, first, gutter_w, lane_w, top, row_h, window, cx);
         self.paint_overview(bounds, row_h, window);
+    }
+
+    /// Sticky header: inside a long function, its first line stays at the top of the pane.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_sticky(
+        &self,
+        model: &DiffModel,
+        metrics: &Metrics,
+        first: usize,
+        gutter_w: f32,
+        lane_w: f32,
+        top: f32,
+        row_h: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.items.is_empty() || first == 0 {
+            return;
+        }
+        let c = &self.colors;
+        let panes: Vec<usize> = if self.unified { vec![1] } else { (0..self.panes.min(self.items.len())).collect() };
+        for p in panes {
+            // The first line of this pane on screen.
+            let Some(line) = self.align.rows[first..].iter().take(200).find_map(|r| r.lines.get(p).copied().flatten()) else { continue };
+            let Some(item) = self.items.get(p).into_iter().flatten().filter(|it| it.lines.start < line && line < it.lines.end && it.lines.end - it.lines.start > 3).min_by_key(|it| it.lines.end - it.lines.start) else {
+                continue;
+            };
+            let Some(file) = model.files.get(p) else { continue };
+            let text = file.line(item.lines.start).trim_end().replace('\t', "    ");
+            let x0 = metrics.pane_x(if self.unified { 0 } else { p });
+            let w = metrics.pane_w;
+            window.paint_quad(fill(Bounds::new(point(px(x0), px(top)), size(px(w), px(row_h))), c.fold_bg));
+            window.paint_quad(fill(Bounds::new(point(px(x0), px(top + row_h - 1.0)), size(px(w), px(1.0))), c.border));
+            let num = (item.lines.start + 1).to_string();
+            let run = |s: &str, color: Hsla| TextRun { len: s.len(), font: self.font.clone(), color, background_color: None, underline: None, strikethrough: None };
+            let shaped = window.text_system().shape_line(num.clone().into(), self.font_size, &[run(&num, c.muted_fg)], None);
+            let nx = x0 + gutter_w - metrics.char_w * 1.5 - f32::from(shaped.width);
+            let _ = shaped.paint(point(px(nx.max(x0 + lane_w)), px(top)), px(row_h), TextAlign::Left, None, window, cx);
+            let clip = Bounds::new(point(px(x0 + gutter_w), px(top)), size(px((w - gutter_w).max(0.0)), px(row_h)));
+            let shaped = window.text_system().shape_line(text.clone().into(), self.font_size, &[run(&text, c.fg)], None);
+            window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+                let _ = shaped.paint(point(px(x0 + gutter_w), px(top)), px(row_h), TextAlign::Left, None, window, cx);
+            });
+        }
     }
 
     /// Dim Read Lines: a veil over a changed line that is read.
@@ -3882,6 +4065,32 @@ impl PaintState {
                 };
                 for h in &dl.highlights {
                     quad(window, h, strong);
+                }
+                if let Some((marks, colors)) = &self.ident_marks {
+                    let b = text.as_bytes();
+                    let mut i = 0;
+                    while i < b.len() {
+                        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+                            let s = i;
+                            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                                i += 1;
+                            }
+                            if let Some(&k) = marks.get(&text[s..i]) {
+                                let color = colors[(k as usize).clamp(1, 3) - 1];
+                                for r in col_ranges(text, std::slice::from_ref(&(s..i)), col_start, cols, self.tab_width) {
+                                    let hx = tx + g.x_shift + r.start as f32 * g.char_w;
+                                    let hw = (r.end - r.start) as f32 * g.char_w;
+                                    window.paint_quad(fill(Bounds::new(point(px(hx), px(sy + g.row_h - 2.0)), size(px(hw), px(1.5))), color.opacity(0.8)));
+                                }
+                            }
+                        } else if b[i].is_ascii_digit() {
+                            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                                i += 1;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
                 }
                 for m in found {
                     let current = self.cursor_match == Some((pane, line, m.range.start));

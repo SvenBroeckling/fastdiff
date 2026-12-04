@@ -186,6 +186,29 @@ pub fn analyze_pair(path: &str, old: Option<&TextFile>, new: Option<&TextFile>, 
     })
 }
 
+/// What the change did to each name it defines (see [`Review::marks`]). Short names and names
+/// defined in several places (`new`, `len`) are left out: marking them would say nothing.
+pub fn identifier_marks(a: &Analysis) -> HashMap<String, u8> {
+    let mut seen: HashMap<String, (u8, u32)> = HashMap::new();
+    for f in a.files.iter().filter(|f| !f.generated) {
+        for u in &f.units {
+            let what = match (u.old.is_empty(), u.new.is_empty()) {
+                (true, false) => 1,
+                (false, true) => 3,
+                _ => 2,
+            };
+            for d in &u.defines {
+                let e = seen.entry(d.clone()).or_insert((what, 0));
+                if e.0 != what {
+                    e.0 = 2;
+                }
+                e.1 += 1;
+            }
+        }
+    }
+    seen.into_iter().filter(|(n, (_, c))| n.chars().count() > 2 && *c <= 3).map(|(n, (w, _))| (n, w)).collect()
+}
+
 /// Read share of a set of lines: Σ min(credit, cost) / Σ cost.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Share {
@@ -242,6 +265,8 @@ pub struct Review {
     /// Bumped on every change, so views know when to repaint.
     pub version: u64,
     pins_mem: Vec<(String, u64)>,
+    /// Names this change defines, by what it did to them: 1 added, 2 changed, 3 removed.
+    pub marks: Arc<HashMap<String, u8>>,
     _analysis: Task<()>,
     _flush: Option<Task<()>>,
 }
@@ -270,6 +295,7 @@ impl Review {
             share_dirty: true,
             version: 0,
             pins_mem: Vec::new(),
+            marks: Arc::new(HashMap::new()),
             _analysis: Task::ready(()),
             _flush: None,
         };
@@ -442,6 +468,7 @@ impl Review {
             let analysis = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.by_path = analysis.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+                this.marks = Arc::new(identifier_marks(&analysis));
                 this.analysis = Some(Arc::new(analysis));
                 this.analyzing = false;
                 this.changed(cx);

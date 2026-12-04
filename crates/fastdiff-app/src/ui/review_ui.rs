@@ -91,6 +91,67 @@ impl Workspace {
         });
     }
 
+    /// Review › Trail: where go to definition and the review lists led, to go back to any of
+    /// it or keep it as a pinboard.
+    pub fn show_trail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = self.active_tree() else {
+            window.push_notification("The trail belongs to folder and git comparisons.", cx);
+            return;
+        };
+        let trail = tree.read(cx).trail.clone();
+        if trail.is_empty() {
+            window.push_notification("The trail is empty: it grows as you follow definitions (F12) and open places from buffers.", cx);
+            return;
+        }
+        let review = tree.read(cx).review.clone();
+        let ws = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let theme = cx.theme().clone();
+            let rows = trail.iter().enumerate().map(|(i, (path, pane, line))| {
+                let ws = ws.clone();
+                let (p, pane, line) = (path.clone(), *pane, *line);
+                Button::new(("trail", i))
+                    .ghost()
+                    .w_full()
+                    .justify_start()
+                    .label(format!("{}. {path}:{}{}", i + 1, line + 1, if pane == 0 { " (old)" } else { "" }))
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        let _ = ws.update(cx, |w, cx| w.reveal_in_comparison(p.clone(), pane, line, window, cx));
+                    })
+            });
+            let (review, trail2) = (review.clone(), trail.clone());
+            dialog
+                .title("Trail")
+                .w(px(720.0))
+                .child(div().text_sm().text_color(theme.muted_foreground).child("The places go to definition and the buffers led to in this comparison, oldest first."))
+                .child(v_flex().gap_1().children(rows))
+                .footer(h_flex().w_full().justify_end().child(Button::new("trail-pin").label("Pin the Changed Places").on_click(move |_, window, cx| {
+                    let mut n = 0;
+                    review.update(cx, |r, cx| {
+                        let pins = r.pins(cx);
+                        let units: Vec<(String, u64)> = trail2
+                            .iter()
+                            .filter_map(|(path, pane, line)| {
+                                let (_, fr) = r.file(path)?;
+                                let side = if *pane == 0 { fastdiff_review::Side::Old } else { fastdiff_review::Side::New };
+                                let u = fr.units.iter().find(|u| if side == fastdiff_review::Side::Old { u.old.contains(line) } else { u.new.contains(line) })?;
+                                Some((path.clone(), u.hash))
+                            })
+                            .collect();
+                        for (p, h) in units {
+                            if !pins.contains(&(p.clone(), h)) && !r.pins(cx).contains(&(p.clone(), h)) {
+                                r.toggle_pin(&p, h, cx);
+                                n += 1;
+                            }
+                        }
+                    });
+                    window.close_dialog(cx);
+                    window.push_notification(if n == 0 { "No changed places on the trail to pin (the comparison may still be analyzing).".to_string() } else { format!("Pinned {n} places (Review › Open Buffer › Pinboard).") }, cx);
+                })))
+        });
+    }
+
     pub fn review_action(&mut self, what: ReviewAction, window: &mut Window, cx: &mut Context<Self>) {
         self.with_review(window, cx, |r, window, cx| {
             if !r.read(cx).mode() && !matches!(what, ReviewAction::Coverage) {
@@ -264,6 +325,7 @@ pub fn open_coverage(review: Entity<Review>, window: &mut Window, cx: &mut App) 
             .child(para("A changed line (added, removed or replaced) counts as read when it was on screen long enough while you were using this window. The reading speed sets how long: at normal speed about two lines a second, shared by everything visible, so a full screen takes about half a minute, and lines near the cursor are read first. Unchanged lines don't count."))
             .child(para("Nothing counts while the window is in the background or a dialog is open, after a minute without input, or while you scroll faster than half a screen a second."))
             .child(para("When the code changes, changed lines count as unread again; lines that stayed the same keep their state. A short closing brace costs less than a long condition; moved code, pure renames, formatting and generated files cost almost nothing."))
+            .child(para("Names this change added are underlined green, changed ones blue, removed ones red, so you see whether a call goes to known code or to code the change just wrote. Inside a long function its first line stays at the top."))
             .child(para("It measures what was on screen, not what you understood. Confirm a unit with x when you have checked it, and flag lines with ? (unclear) or ! (concern) to come back to them. The state lane beside the line numbers shows it: bright while unread, faint once read."));
         let actions = h_flex()
             .gap_2()

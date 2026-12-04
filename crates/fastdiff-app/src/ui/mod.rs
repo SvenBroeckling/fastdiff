@@ -1406,6 +1406,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ScrollPreviewDown, _, cx| this.scroll_preview(5.0, cx)))
             .on_action(cx.listener(|this, _: &ScrollPreviewUp, _, cx| this.scroll_preview(-5.0, cx)))
             .on_action(cx.listener(|this, _: &ShowOverview, window, cx| this.show_overview(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowTrail, window, cx| {
+                this.active_tree().inspect(|t| t.update(cx, |t, _| t.trail.dedup()));
+                this.show_trail(window, cx)
+            }))
             .on_action(cx.listener(|this, a: &RevealDefinition, window, cx| {
                 let Some(tree) = this.active_tree() else { return };
                 let from = this.active_location(cx);
@@ -1607,6 +1611,12 @@ mod ui_tests {
         // The changed main.rs is previewed; into the comparison, on the call (line 2), gd.
         cx.simulate_keystrokes("ctrl-w l");
         assert_eq!(open_file(cx).map(|l| l.0), Some("src/main.rs".into()));
+        // Alt+F12 peeks: a window with the definition, the view stays.
+        cx.simulate_keystrokes("^ alt-f12");
+        assert!(dialog_open(cx), "the peek opens");
+        assert_eq!(open_file(cx).map(|l| l.0), Some("src/main.rs".into()), "the view stays");
+        cx.simulate_keystrokes("escape");
+        assert!(!dialog_open(cx));
         cx.simulate_keystrokes("^ g d");
         assert_eq!(open_file(cx), Some(("src/args.rs".into(), Some((1, 1)))), "the definition's line");
         cx.simulate_keystrokes("ctrl-o");

@@ -63,6 +63,8 @@ pub struct TreeView {
     /// Go to definition across files: (path, pane and line) to go back / forward to.
     jumps_back: Vec<(String, Option<(usize, u32)>)>,
     jumps_fwd: Vec<(String, Option<(usize, u32)>)>,
+    /// Every place go to definition and the review lists led to, oldest first (Review › Trail).
+    pub trail: Vec<(String, usize, u32)>,
     flat: bool,
     show_same: bool,
     /// Set by an agent (MCP `show_diff` with `files`): only these paths (files, or folders
@@ -154,6 +156,7 @@ impl TreeView {
             expand_default: None,
             jumps_back: Vec::new(),
             jumps_fwd: Vec::new(),
+            trail: Vec::new(),
             flat: settings.flat_list,
             show_same: settings.show_identical,
             only: None,
@@ -694,11 +697,24 @@ impl TreeView {
         cx: &mut Context<Self>,
     ) {
         if let Some(here) = from {
+            if let (p, Some((hp, hl))) = &here {
+                self.add_trail(p.clone(), *hp, *hl);
+            }
             self.jumps_back.push(here);
             self.jumps_fwd.clear();
         }
+        self.add_trail(path.clone(), pane, line);
         self.reveal(path, Some((pane, line)), cx);
         self.focus_comparison_later(window, cx);
+    }
+
+    fn add_trail(&mut self, path: String, pane: usize, line: u32) {
+        if self.trail.last() != Some(&(path.clone(), pane, line)) {
+            self.trail.push((path, pane, line));
+            if self.trail.len() > 200 {
+                self.trail.remove(0);
+            }
+        }
     }
 
     /// Back (or forward) across files after go to definition; `here` is the tab's file and
