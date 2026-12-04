@@ -34,7 +34,7 @@ jobs:
               awk -v v="${TAG#v}" '/^## /{p = ($2 == v); if (p) print "## Changes in " v; next} p' changelog.md
               printf '\n## Downloads\n\n'
               echo '- **Linux:** `fastdiff-*-x86_64.AppImage` (make it executable and run it) or `fastdiff-*-x86_64-linux.tar.gz`, glibc 2.35 or newer'
-              echo '- **Debian / Ubuntu:** `fastdiff_*~debian*.deb` for Debian stable, `fastdiff_*~ubuntu*.deb` for the current Ubuntu LTS, install with `sudo apt install ./fastdiff_*.deb`'
+              echo '- **Debian / Ubuntu:** `fastdiff_*debian*.deb` for Debian stable, `fastdiff_*ubuntu*.deb` for the current Ubuntu LTS, install with `sudo apt install ./fastdiff_*.deb`'
               echo '- **Windows:** `fastdiff-*-x86_64-windows.zip`, unpack and run `fastdiff.exe`'
             } > notes.md
             # JSON string: escape backslashes, quotes and tabs, join the lines with \n.
