@@ -35,7 +35,36 @@ pub struct Job {
 pub type JobSource = Arc<dyn Fn(&App) -> Option<Vec<Job>>>;
 
 #[derive(Default)]
-struct Registry(HashMap<String, WeakEntity<Review>>, bool);
+struct Registry(HashMap<String, WeakEntity<Review>>, bool, UiState);
+
+/// Review settings of this window session.
+#[derive(Clone, Copy, Default)]
+struct UiState {
+    focus: bool,
+    order: Option<fastdiff_review::order::Order>,
+}
+
+/// Focus mode: only the code, Space confirms and moves on.
+pub fn focus_mode(cx: &App) -> bool {
+    cx.try_global::<Registry>().is_some_and(|r| r.2.focus)
+}
+
+pub fn set_focus_mode(on: bool, cx: &mut App) {
+    if cx.has_global::<Registry>() {
+        cx.global_mut::<Registry>().2.focus = on;
+    }
+}
+
+/// The order the Unread buffer and Next Unread follow.
+pub fn reading_order(cx: &App) -> fastdiff_review::order::Order {
+    cx.try_global::<Registry>().and_then(|r| r.2.order).unwrap_or(fastdiff_review::order::Order::Dependencies)
+}
+
+pub fn set_reading_order(order: fastdiff_review::order::Order, cx: &mut App) {
+    if cx.has_global::<Registry>() {
+        cx.global_mut::<Registry>().2.order = Some(order);
+    }
+}
 impl Global for Registry {}
 
 /// The last input in any window: keys, mouse movement, scrolling.

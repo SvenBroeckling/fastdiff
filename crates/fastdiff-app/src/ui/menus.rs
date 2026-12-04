@@ -59,6 +59,7 @@ pub fn build(cx: &App) -> Vec<Menu> {
         ]),
         Menu::new("Edit").items([
             MenuItem::action("Copy Lines", CopySelection),
+            MenuItem::action("Compare Selection with Clipboard", CompareWithClipboard),
             MenuItem::separator(),
             MenuItem::action("Find…", FindText),
             MenuItem::action("Find Next", FindNext),
@@ -124,6 +125,7 @@ pub fn build(cx: &App) -> Vec<Menu> {
         ]),
         Menu::new("Review").items([
             MenuItem::action("Review Mode", ToggleReviewMode).checked(review_mode),
+            MenuItem::action("Focus Mode", ToggleFocusMode).checked(super::review::focus_mode(cx)),
             MenuItem::separator(),
             MenuItem::action("Overview", ShowOverview),
             MenuItem::action("Coverage…", ReviewCoverage),
@@ -145,6 +147,11 @@ pub fn build(cx: &App) -> Vec<Menu> {
                 MenuItem::action("Symbol at Cursor", OpenSymbolBuffer),
             ])),
             MenuItem::action("Search Changes…", SearchChanges),
+            MenuItem::submenu(Menu::new("Reading Order").items(fastdiff_review::order::Order::ALL.iter().enumerate().filter(|(_, o)| **o != fastdiff_review::order::Order::Chapters).map(|(i, o)| {
+                MenuItem::action(o.label(), SetReadingOrder(i)).checked(super::review::reading_order(cx) == *o)
+            }))),
+            MenuItem::action("Dim Read Lines", ToggleDimRead).checked(s.review_dim_read),
+            MenuItem::action("Which Commit Changed This Line?", WhichCommit),
             MenuItem::separator(),
             MenuItem::action("Finish Round", FinishRound),
             MenuItem::separator(),

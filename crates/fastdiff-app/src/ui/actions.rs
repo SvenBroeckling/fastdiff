@@ -106,6 +106,11 @@ actions!(
         LineItems,
         LineAnnotations,
         ToggleReviewMode,
+        ToggleFocusMode,
+        FocusConfirmNext,
+        ToggleDimRead,
+        CompareWithClipboard,
+        WhichCommit,
         ShowOverview,
         OpenExcerpt,
         OpenUnreadBuffer,
@@ -191,6 +196,11 @@ pub struct JumpMark(pub char);
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = fastdiff, no_json)]
 pub struct OpenBookmark(pub usize);
+
+/// Review: read in this order (index into `fastdiff_review::order::Order::ALL`).
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fastdiff, no_json)]
+pub struct SetReadingOrder(pub usize);
 
 /// Open recent comparison number `.0`.
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -302,6 +312,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("shift-f2", PrevProblem, fd),
         KeyBinding::new("alt-enter", LineItems, fd),
         KeyBinding::new("ctrl-shift-r", ToggleReviewMode, ws),
+        KeyBinding::new("ctrl-alt-f", ToggleFocusMode, ws),
+        KeyBinding::new("space", FocusConfirmNext, Some("FileDiff && focusmode && !Input")),
         KeyBinding::new("enter", OpenExcerpt, Some("FileDiff && buffer && !Input")),
         KeyBinding::new("ctrl-shift-f", SearchChanges, ws),
         KeyBinding::new("p", PinUnit, Some("FileDiff && !vim && !Input")),
@@ -476,6 +488,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("vim: K", "The annotations of the cursor line"),
     ("Alt+. / Alt+,", "Next / previous step of a tour; Esc closes it"),
     ("Ctrl+Shift+R", "Review mode on / off for this comparison"),
+    ("Ctrl+Alt+F", "Focus mode: only the code; Space confirms the unit and goes to the next unread"),
     ("Ctrl+Shift+F", "Search the changed lines of all files; the hits open as one buffer"),
     ("p", "Pin the unit at the cursor to the pinboard (again: unpin)"),
     ("Enter (vim: gf)", "In a buffer: open the line in its own file"),

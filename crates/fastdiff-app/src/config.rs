@@ -151,6 +151,8 @@ pub struct Settings {
     /// The explanation of review mode was shown once (it opens the first time review mode is
     /// turned on).
     pub review_intro_seen: bool,
+    /// Review mode: draw read changed lines faint.
+    pub review_dim_read: bool,
 }
 
 
@@ -194,6 +196,7 @@ impl Default for Settings {
             show_annotations: true,
             gutter_icons: true,
             review_intro_seen: false,
+            review_dim_read: false,
         }
     }
 }

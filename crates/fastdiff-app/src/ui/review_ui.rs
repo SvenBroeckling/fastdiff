@@ -54,7 +54,7 @@ impl Workspace {
         self._subs.push(gpui::Subscription::new(move || drop(task)));
     }
 
-    fn sync_review_menu(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_review_menu(&mut self, cx: &mut Context<Self>) {
         super::menus::install(cx);
         self.menu_bar.update(cx, |m, cx| m.reload(cx));
     }

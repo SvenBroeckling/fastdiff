@@ -5,6 +5,7 @@ pub mod annotations;
 pub mod review;
 pub mod buffer;
 pub mod overview;
+pub mod review_git;
 pub mod review_ui;
 mod gutter;
 mod tour;
@@ -406,6 +407,22 @@ impl Workspace {
         let ix = (self.active + 1).min(self.tabs.len());
         self.tabs.insert(ix, tab);
         self.select_tab(ix, window, cx);
+    }
+
+    /// Edit › Compare Selection with Clipboard: the clipboard on the left, the selected lines
+    /// on the right, in a tab of their own.
+    fn compare_with_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.active_file_view(cx).and_then(|f| f.read(cx).selection_text()) else {
+            window.push_notification("Select lines first (Shift+↓ or a drag in the line numbers).", cx);
+            return;
+        };
+        let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            window.push_notification("The clipboard has no text.", cx);
+            return;
+        };
+        let mem = |label: &str, text: String| FileSpec::Memory { label: label.into(), bytes: std::sync::Arc::from(text.into_bytes()), syntax: None };
+        let files = vec![mem("Clipboard", clip.to_string()), mem("Selection", sel)];
+        self.open(Request::Files { files, labels: vec!["Clipboard".into(), "Selection".into()] }, None, window, cx);
     }
 
     /// Review › Overview: the overview in the comparison's own tab.
@@ -1203,6 +1220,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(state::rem_size(state::settings(cx)));
         let content = self.tabs.get(self.active).map(|t| t.view.element(cx));
+        let focus = review::focus_mode(cx);
         // A tour an agent just started may wait for its comparison to load: say so on the card.
         let tour_loading = self.tour.is_some()
             && (self.active_tree().is_some_and(|t| t.read(cx).is_scanning())
@@ -1219,11 +1237,26 @@ impl Render for Workspace {
         let main = v_flex()
             .size_full()
             .relative()
-            .when(self.tabs.len() > 1, |el| el.child(self.render_tabs(cx)))
+            .when(self.tabs.len() > 1 && !focus, |el| el.child(self.render_tabs(cx)))
+            .when(focus, |el| {
+                el.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_3()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(div().text_color(cx.theme().foreground).child("Focus mode"))
+                        .child("Space confirms the unit and goes to the next unread · ]u / Alt+U next unread · Ctrl+Alt+F leaves")
+                        .children(self.active_review(cx).and_then(|r| review_ui::status_text(&r, cx))),
+                )
+            })
             .child(div().flex_1().min_h_0().children(content))
             .children(tour_card);
         // The navigator of a folder or git comparison stays beside all of its tabs.
-        let body = match self.active_tree() {
+        let body = match self.active_tree().filter(|_| !focus) {
             Some(tree) => h_resizable("workspace-split")
                 .child(resizable_panel().size(px(460.0)).size_range(px(240.0)..px(1400.0)).child(tree))
                 .child(resizable_panel().child(main))
@@ -1299,6 +1332,30 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &CommandPalette, window, cx| palette::open(window, cx)))
             .on_action(cx.listener(|_, _: &ShowTours, window, cx| tour::open_list(cx.entity().downgrade(), window, cx)))
             .on_action(cx.listener(|this, _: &ToggleReviewMode, window, cx| this.toggle_review_mode(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleFocusMode, window, cx| {
+                let on = !review::focus_mode(cx);
+                review::set_focus_mode(on, cx);
+                this.sync_review_menu(cx);
+                if on && !this.active_review(cx).is_some_and(|r| r.read(cx).mode()) {
+                    window.push_notification("Focus mode works best with review mode on (Ctrl+Shift+R).", cx);
+                }
+                if let Some(f) = this.active_file_view(cx) {
+                    window.focus(&f.focus_handle(cx), cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, a: &SetReadingOrder, window, cx| {
+                if let Some(o) = fastdiff_review::order::Order::ALL.get(a.0) {
+                    review::set_reading_order(*o, cx);
+                    this.sync_review_menu(cx);
+                    window.push_notification(format!("Reading order: {}. The Unread buffer follows it.", o.label()), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDimRead, _, cx| {
+                state::update_settings(cx, |s| s.review_dim_read = !s.review_dim_read);
+                this.sync_review_menu(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CompareWithClipboard, window, cx| this.compare_with_clipboard(window, cx)))
             .on_action(cx.listener(|this, _: &OpenUnreadBuffer, window, cx| this.open_buffer(buffer::Source::Unread, window, cx)))
             .on_action(cx.listener(|this, _: &OpenFlaggedBuffer, window, cx| this.open_buffer(buffer::Source::Flagged, window, cx)))
             .on_action(cx.listener(|this, _: &OpenFindingsBuffer, window, cx| this.open_buffer(buffer::Source::Findings, window, cx)))

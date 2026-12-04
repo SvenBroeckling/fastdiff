@@ -82,6 +82,7 @@ pub struct BufferInfo {
 
 /// The reader's state, copied for the background pass.
 struct State {
+    order: fastdiff_review::order::Order,
     read: HashSet<u64>,
     flags: Vec<(u64, String)>,
     since: Option<HashSet<u64>>,
@@ -95,6 +96,7 @@ impl State {
             .map(|a| a.files.iter().flat_map(|f| &f.lines).filter(|l| r.line_read(l.hash, l.cost) >= l.cost * 0.999).map(|l| l.hash).collect())
             .unwrap_or_default();
         State {
+            order: super::review::reading_order(cx),
             read,
             flags: r.flags.iter().map(|f| (f.hash, f.kind.clone())).collect(),
             since: r.since.as_ref().map(|(_, s)| s.clone()),
@@ -122,7 +124,8 @@ fn picks(source: &Source, a: &Analysis, texts: &[[Option<TextFile>; 2]], st: &St
     let mut out = Vec::new();
     match source {
         Source::Unread => {
-            for (f, u) in order(a, Order::Dependencies, &[], &[]) {
+            let risk = if st.order == Order::Risk { fastdiff_review::order::risk(a, &|_| 0) } else { Vec::new() };
+            for (f, u) in order(a, st.order, &[], &risk) {
                 let (f, u) = (f as usize, u as usize);
                 let fr = &a.files[f];
                 if fr.generated {

@@ -132,6 +132,7 @@ impl Render for OverviewView {
         });
 
         // Groups.
+        let ws3 = self.workspace.clone();
         let risk = fastdiff_review::order::risk(&a, &|_| 0);
         let groups = a.groups.iter().enumerate().map(|(gi, g)| {
             let (mut read, mut total, mut n) = (0.0f32, 0.0f32, 0usize);
@@ -161,6 +162,23 @@ impl Render for OverviewView {
                         .child(if g.noise { "" } else if rk >= 8.0 { "high risk" } else if rk >= 4.0 { "medium risk" } else { "low risk" }),
                 )
                 .on_click(open(Source::Group(gi)))
+                .child({
+                    let ws = ws3.clone();
+                    let paths: Vec<String> = {
+                        let mut p: Vec<String> = g.units.iter().map(|&(f, _)| a.files[f as usize].path.clone()).collect();
+                        p.dedup();
+                        p
+                    };
+                    Button::new(("group-filter", gi)).xsmall().ghost().label("Only these files").tooltip("Show only this group's files in the file list").on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let paths = paths.clone();
+                        let _ = ws.update(cx, |w, cx| {
+                            if let Some(t) = w.active_tree() {
+                                t.update(cx, |t, cx| t.set_only(Some(paths), cx));
+                            }
+                        });
+                    })
+                })
         });
 
         // Noise set aside.

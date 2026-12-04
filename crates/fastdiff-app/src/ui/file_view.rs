@@ -890,6 +890,52 @@ impl FileDiffView {
         Some(chars[s..e].iter().collect())
     }
 
+    /// Space in focus mode: confirm the unit at the cursor, then the next unread line.
+    fn confirm_and_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(review), Some(fr)) = (self.review.clone(), self.review_file.clone()) else { return };
+        if let Some(i) = self.review_cursor_line() {
+            let hash = fr.units[fr.lines[i].unit as usize].hash;
+            if !review.read(cx).confirmed.contains(&hash) {
+                review.update(cx, |r, cx| r.set_confirmed(hash, true, cx));
+            }
+        }
+        self.step_unread(false, window, cx);
+    }
+
+    /// Which commit of a git comparison brought the cursor line (git blame within the range).
+    fn which_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((pane, line, _)) = self.cursor_location() else { return };
+        let origin = self.bookmark_key.as_ref().map(|(o, _)| o.clone());
+        let (Some(o), Some(path)) = (origin, self.file_path.clone()) else {
+            window.push_notification("Which commit: only in git comparisons.", cx);
+            return;
+        };
+        let Some(repo) = o.repo.clone() else {
+            window.push_notification("Which commit: only in git comparisons.", cx);
+            return;
+        };
+        if pane == 0 {
+            window.push_notification("Which commit: put the cursor on the new side.", cx);
+            return;
+        }
+        let range = match o.paths.as_slice() {
+            [] => "HEAD..".to_string(),
+            [one] if one.contains("...") => {
+                let (a, b) = one.split_once("...").unwrap_or((one, ""));
+                format!("{}..{}", crate::ui::review_git::merge_base(&repo, a, if b.is_empty() { "HEAD" } else { b }).unwrap_or_else(|| a.to_string()), b)
+            }
+            [one] if one.contains("..") => one.clone(),
+            [one] => format!("{one}.."),
+            [a, b, ..] => format!("{a}..{b}"),
+        };
+        let task = cx.background_spawn(async move { crate::ui::review_git::blame_line(&repo, &range, &path, line + 1) });
+        cx.spawn_in(window, async move |_, cx| {
+            let msg = task.await;
+            let _ = cx.update(|window, cx| window.push_notification(msg, cx));
+        })
+        .detach();
+    }
+
     /// p: pin the unit at the cursor to the comparison's pinboard (again: unpin it).
     fn pin_unit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(review), Some(fr)) = (self.review.clone(), self.review_file.clone()) else {
@@ -2445,7 +2491,14 @@ impl FileDiffView {
     }
 
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        let (Some(sel), Some(model)) = (self.selection, &self.model) else { return };
+        if let Some(out) = self.selection_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(out));
+        }
+    }
+
+    /// The text of the selected lines (the cursor line without a selection).
+    pub fn selection_text(&self) -> Option<String> {
+        let (Some(sel), Some(model)) = (self.selection, &self.model) else { return None };
         let mut out = String::new();
         for r in sel.rows() {
             let Some(row) = self.align.rows.get(r as usize) else { break };
@@ -2474,7 +2527,7 @@ impl FileDiffView {
                 }
             }
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(out));
+        Some(out)
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2926,6 +2979,7 @@ impl Render for FileDiffView {
             partners: self.partners.clone(),
             marks,
             review_marks,
+            dim_read: settings.review_dim_read.then(|| theme.background.opacity(0.55)),
             notes: self.notes.clone(),
             gutter: self.gutter.clone(),
             row_index: self.gutter_rows(),
@@ -2991,12 +3045,22 @@ impl Render for FileDiffView {
         let find_bar = self.render_find_bar(cx);
         v_flex()
             .id("file-diff")
-            .key_context(match (self.vim, self.buffer.is_some()) {
-                (true, true) => "FileDiff vim buffer",
-                (true, false) => "FileDiff vim",
-                (false, true) => "FileDiff buffer",
-                (false, false) => "FileDiff",
+            .key_context({
+                let mut k = gpui::KeyContext::default();
+                k.add("FileDiff");
+                if self.vim {
+                    k.add("vim");
+                }
+                if self.buffer.is_some() {
+                    k.add("buffer");
+                }
+                if super::review::focus_mode(cx) {
+                    k.add("focusmode");
+                }
+                k
             })
+            .on_action(cx.listener(|this, _: &FocusConfirmNext, window, cx| this.confirm_and_next(window, cx)))
+            .on_action(cx.listener(|this, _: &WhichCommit, window, cx| this.which_commit(window, cx)))
             .on_action(cx.listener(|this, _: &OpenExcerpt, window, cx| this.open_excerpt(window, cx)))
             .on_action(cx.listener(|this, _: &PinUnit, window, cx| this.pin_unit(window, cx)))
             .track_focus(&self.focus)
@@ -3120,7 +3184,7 @@ impl Render for FileDiffView {
             .on_action(cx.listener(|this, _: &LineAnnotations, window, cx| this.line_annotations(window, cx)))
             .on_action(cx.listener(|this, _: &PrevAnnotation, _, cx| this.step_note(true, cx)))
             .on_action(cx.listener(|this, _: &JumpForward, _, cx| this.jump_back(true, cx)))
-            .child(self.render_toolbar(cx))
+            .when(!super::review::focus_mode(cx), |el| el.child(self.render_toolbar(cx)))
             .child(self.render_headers(cx))
             .child(body)
             .children(self.render_hover(cx))
@@ -3158,6 +3222,8 @@ struct PaintState {
     marks: Vec<Vec<u32>>,
     /// Review mode: per pane and line, 0 unchanged, 1 unread, 2 partly read, 3 read.
     review_marks: Option<Arc<Vec<Vec<u8>>>>,
+    /// Review › Dim Read Lines: veil over read changed lines.
+    dim_read: Option<Hsla>,
     notes: Arc<Vec<Vec<NoteMark>>>,
     gutter: Rc<Vec<GutterItem>>,
     /// Display row of each line, per pane (overview ticks).
@@ -3473,6 +3539,7 @@ impl PaintState {
                 };
                 let cursor_col = cursor_here.map(|c| c.2);
                 self.paint_text(&model, side, line, &ranges, x0 + gutter_w, y, &text, cursor_col, c.strong_for(row.kind, side, 2), window, cx);
+                self.paint_dim(side, line, x0 + gutter_w, pane_w - gutter_w, y, h, window);
                 ri += 1;
                 continue;
             }
@@ -3514,6 +3581,7 @@ impl PaintState {
                 self.paint_state_lane(pane, line, px0 + gutter_w, y, h, char_w, window);
                 let ranges: &[Range<usize>] = inline.as_ref().map(|r| r[pane].as_slice()).unwrap_or(&[]);
                 self.paint_text(&model, pane, line, ranges, px0 + gutter_w, y, &text, cursor_col, c.strong_for(row.kind, pane, panes), window, cx);
+                self.paint_dim(pane, line, px0 + gutter_w, pane_w - gutter_w, y, h, window);
             }
 
             // Link strips between panes.
@@ -3556,6 +3624,15 @@ impl PaintState {
         }
 
         self.paint_overview(bounds, row_h, window);
+    }
+
+    /// Dim Read Lines: a veil over a changed line that is read.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_dim(&self, pane: usize, line: u32, x: f32, w: f32, y: f32, h: f32, window: &mut Window) {
+        let Some(veil) = self.dim_read else { return };
+        if self.review_marks.as_ref().and_then(|m| m.get(pane)?.get(line as usize).copied()) == Some(3) {
+            window.paint_quad(fill(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), veil));
+        }
     }
 
     /// The line number to show: in a buffer the file's own line.
