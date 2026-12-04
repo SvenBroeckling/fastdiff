@@ -129,7 +129,7 @@ pub(crate) fn is_local_origin(origin: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut id = String::with_capacity(32);
     for _ in 0..2 {
@@ -211,12 +211,11 @@ fn handle_request(mut request: Request, session: &Session) {
             let text = String::from_utf8_lossy(&body);
             let reply = match serde_json::from_str::<Value>(&text) {
                 Ok(message) => {
-                    if contains_initialize(&message) {
-                        common.push(header(SESSION_HEADER, &new_session_id()));
-                    } else if let Some(id) = &session_id {
+                    let id = if contains_initialize(&message) { Some(new_session_id()) } else { session_id.clone() };
+                    if let Some(id) = &id {
                         common.push(header(SESSION_HEADER, id));
                     }
-                    session.handle_value(message).map(|r| r.to_string())
+                    session.handle_value_from(message, id.as_deref()).map(|r| r.to_string())
                 }
                 // Gives the JSON-RPC parse error.
                 Err(_) => session.handle_text(&text),

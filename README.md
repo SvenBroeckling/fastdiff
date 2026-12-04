@@ -109,7 +109,8 @@ it on a loopback address.
 | `list_annotations`, `update_annotation`, `delete_annotations` | read, change, resolve and remove notes |
 
 The prompts `review`, `explain` and `tour` walk an agent through a review, an explanation of a
-change or a tour of a file. The server also sends instructions on how to use the tools; they
+change or a tour of a file; the review tools are below, under "Review from the command line and
+from agents". The server also sends instructions on how to use the tools; they
 tell agents that notes by the user are notes, not instructions.
 
 ### Tours
@@ -140,6 +141,40 @@ Ctrl+Shift+A lists all notes (type to filter; Enter goes there, Ctrl+Enter opens
 Alt+N / Alt+Shift+N go from note to note, F2 / Shift+F2 from issue to issue (from item to item
 when there are no issues), and a click on an icon or Alt+Enter (vim: `g.`) opens the notes of
 the line, where they can be resolved or deleted.
+
+### Review from the command line and from agents
+
+The review state of a comparison can be read without a window. The comparison is named like on
+the normal command line (revisions, folders, `--cached`) and finds the same review as the window.
+
+```
+fastdiff --review-status main..feature          61 % read, 22 % confirmed, 3 flagged, 140 lines not read
+fastdiff --review-report main..feature -o review.md
+```
+
+`--review-report` writes the review report as Markdown (to standard output without `-o`):
+summary and coverage per reader, the agent's intent and chapters, your flags and notes, agent
+notes, heuristic findings, what no human has read, the noise set aside and a table per file.
+Paths are relative to the repository and nothing is a link, so it can go straight into a pull
+request. `--excerpts` adds the code under flags and notes, `--open-only` leaves out what is done,
+`--no-agent-notes` the agents' notes. Without review mode it is still a write-up of the change,
+just without coverage. Both exit with 0, or 2 on error.
+
+Agents see and prepare the review over MCP:
+
+| Tool | What it does |
+|---|---|
+| `show_diff` with `review: true` | opens the comparison in review mode |
+| `get_review` | coverage per reader, unread and partly read units, the lines you flagged (location only), the guide's chapters with their coverage, findings, units changed since your last finished round |
+| `get_review_report` | the Markdown report, as above |
+| `set_review_guide` | the agent's intent, chapters in reading order (files and lines) and the changes to expect; answers with the hunks no chapter covers and the expected changes it can't find |
+| `diff` | counts as reading for the agent: every file it returns in full is read by that agent (named by `reader`, else client name and session) |
+| `get_view` | also says whether review mode is on and the coverage of the active comparison |
+
+Agent coverage is kept apart from yours: agents can't mark anything as read, confirmed or flagged
+for you. The prompts `guide` (an agent prepares its own change for your review) and `catch_up`
+(what changed since your last review) join `review` and `explain`, which now use review mode and
+guides.
 
 ## Features
 

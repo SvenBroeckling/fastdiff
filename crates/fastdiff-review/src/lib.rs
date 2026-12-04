@@ -6,6 +6,7 @@
 //! so it can be tested headless and used by `fastdiff --review-status` without a window.
 
 pub mod noise;
+pub mod guide;
 pub mod order;
 pub mod report;
 pub mod smells;

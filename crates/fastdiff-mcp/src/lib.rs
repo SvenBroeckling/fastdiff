@@ -116,6 +116,10 @@ pub struct ToolCall {
     pub name: String,
     /// The `arguments` object from the client (an empty object if missing).
     pub arguments: Value,
+    /// The client's `clientInfo.name` from `initialize`, if known.
+    pub client: Option<String>,
+    /// The connection (stdio) or HTTP session the call came from.
+    pub session: Option<String>,
     reply: Sender<ToolResult>,
 }
 
