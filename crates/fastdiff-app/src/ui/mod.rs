@@ -455,10 +455,25 @@ impl Workspace {
 
     /// The navigator previews another file: show the comparison's own tab (keeping the focus).
     fn show_preview(&mut self, tree: &Entity<TreeView>, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tabs.iter().position(|t| matches!(&t.view, TabView::Tree(v) if v == tree)) {
-            self.select_tab(ix, window, cx);
-        }
+        let ix = self.tree_tab(tree, cx);
+        self.select_tab(ix, window, cx);
         cx.notify();
+    }
+
+    /// The comparison's own tab. Closed while files kept from it are still open, it comes
+    /// back in front of the first of them.
+    fn tree_tab(&mut self, tree: &Entity<TreeView>, cx: &App) -> usize {
+        if let Some(ix) = self.tabs.iter().position(|t| matches!(&t.view, TabView::Tree(v) if v == tree)) {
+            return ix;
+        }
+        let ix = self.tabs.iter().position(|t| t.tree.as_ref() == Some(tree)).unwrap_or(self.tabs.len());
+        let t = tree.read(cx);
+        let tab = Tab { title: t.title().into(), view: TabView::Tree(tree.clone()), origin: t.origin().cloned(), tree: Some(tree.clone()), path: None };
+        self.tabs.insert(ix, tab);
+        if ix <= self.active {
+            self.active += 1;
+        }
+        ix
     }
 
     /// The navigator beside the active tab, if it belongs to a folder or git comparison.
@@ -557,9 +572,8 @@ impl Workspace {
             let Some((rel, pane)) = tree.read(cx).rel_path(&a.path, a.side) else { continue };
             if !matches!(self.tabs[i].view, TabView::Tree(_)) && self.tabs[i].path.as_deref() != Some(rel.as_str()) && !new_tab {
                 // A kept tab of another file: use the comparison's own tab.
-                if let Some(ix) = self.tabs.iter().position(|t| matches!(&t.view, TabView::Tree(v) if *v == tree)) {
-                    self.select_tab(ix, window, cx);
-                }
+                let ix = self.tree_tab(&tree, cx);
+                self.select_tab(ix, window, cx);
             } else {
                 self.select_tab(i, window, cx);
             }
@@ -818,22 +832,16 @@ impl Workspace {
         }
     }
 
-    /// Close tab `ix`. A folder or git comparison closes with the files kept open from it.
+    /// Close tab `ix`, only that one: files kept open from a comparison stay when its own tab
+    /// closes (the navigator brings that back).
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(ix) else { return };
-        let gone: Vec<usize> = match &tab.view {
-            TabView::Tree(t) => {
-                let t = t.clone();
-                (0..self.tabs.len()).filter(|&i| i == ix || self.tabs[i].tree.as_ref() == Some(&t)).collect()
-            }
-            _ => vec![ix],
-        };
-        let active_closed = gone.contains(&self.active);
-        let before = |i: usize| gone.iter().filter(|&&g| g < i).count();
-        let (new_active, pos) = (self.active - before(self.active), ix - before(ix));
-        for &i in gone.iter().rev() {
-            self.tabs.remove(i);
+        if ix >= self.tabs.len() {
+            return;
         }
+        let active_closed = ix == self.active;
+        let new_active = if ix < self.active { self.active - 1 } else { self.active };
+        let pos = ix;
+        self.tabs.remove(ix);
         if self.tabs.is_empty() {
             // The last tab: a new comparison instead of closing the window (Ctrl+Q quits).
             self.open(Request::Start, None, window, cx);
@@ -1593,9 +1601,16 @@ mod ui_tests {
         let tab = cx.debug_bounds("tab:1").unwrap().center();
         cx.simulate_mouse_down(tab, MouseButton::Middle, gpui::Modifiers::default());
         assert_eq!(state(&ws, cx).0, vec!["y.txt".to_string(), "test".into()]);
-        // Closing the comparison closes the files kept from it; the last tab leaves a new
-        // comparison, not a closed window.
+        // A middle click on the comparison's own tab closes only that tab.
+        let tab = cx.debug_bounds("tab:1").unwrap().center();
+        cx.simulate_mouse_down(tab, MouseButton::Middle, gpui::Modifiers::default());
+        assert_eq!(state(&ws, cx).0, vec!["y.txt".to_string()]);
+        // Moving in the navigator brings it back, in front of the kept file.
+        cx.simulate_keystrokes("up");
+        assert_eq!(state(&ws, cx), (vec!["test".into(), "y.txt".into()], 0, true));
+        // The last tab leaves a new comparison, not a closed window.
         cx.update(|window, cx| ws.update(cx, |w, cx| w.close(1, window, cx)));
+        cx.update(|window, cx| ws.update(cx, |w, cx| w.close(0, window, cx)));
         assert_eq!(state(&ws, cx).0, vec!["New comparison".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2,6 +2,11 @@
 
 All notable changes to fastdiff. The downloads are on the release pages of [Forgejo](https://lorebase.eu/sven/fastdiff/releases) and GitHub.
 
+## 0.2.2 (unreleased)
+
+### Fixes
+- A middle click on a comparison's own tab closed every file tab kept open from it. It now closes only the clicked tab, the same as the close button and Ctrl+W; the navigator brings the comparison's tab back when you select a file.
+
 ## 0.2.1 (2026-12-04)
 
 ### Review mode
