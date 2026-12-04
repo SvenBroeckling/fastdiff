@@ -552,9 +552,28 @@ impl Workspace {
 
     // --- Tours ------------------------------------------------------------------------------
 
-    /// Start the tour of `topic` at `step` (1-based; default the first). Returns (step, steps).
-    pub fn start_tour(&mut self, topic: &str, step: Option<u32>, window: &mut Window, cx: &mut Context<Self>) -> Option<(usize, usize)> {
-        let steps = tour::steps(topic, cx);
+    /// Start the tour of `topic` in project `root` at `step` (1-based; default the first).
+    /// Without a root: the project of the active comparison if the tour is there, else the
+    /// project of the newest step. Returns (step, steps).
+    pub fn start_tour(
+        &mut self,
+        topic: &str,
+        root: Option<std::path::PathBuf>,
+        step: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(usize, usize)> {
+        let root = root.or_else(|| {
+            let dirs = self.active_tree().map(|t| t.read(cx).note_dirs()).unwrap_or_default();
+            dirs.iter()
+                .map(|d| annotations::project_root(d))
+                .find(|r| !tour::steps(topic, Some(r), cx).is_empty())
+                .or_else(|| {
+                    let all = tour::steps(topic, None, cx);
+                    all.iter().max_by_key(|a| a.updated).map(|a| annotations::project_root(&a.path))
+                })
+        });
+        let steps = tour::steps(topic, root.as_deref(), cx);
         if steps.is_empty() {
             window.push_notification(format!("The topic {topic} has no tour steps."), cx);
             return None;
@@ -562,7 +581,7 @@ impl Workspace {
         let index = step.and_then(|s| steps.iter().position(|a| a.step >= Some(s))).unwrap_or(0);
         self.tour_runs += 1;
         let n = steps.len();
-        self.tour = Some(tour::Tour { topic: topic.to_string(), steps, index, run: self.tour_runs });
+        self.tour = Some(tour::Tour { topic: topic.to_string(), root, steps, index, run: self.tour_runs });
         self.show_tour_step(window, cx);
         Some((index + 1, n))
     }
@@ -594,7 +613,7 @@ impl Workspace {
     fn reload_tour(&mut self, cx: &mut Context<Self>) {
         let Some(t) = &mut self.tour else { return };
         let current = t.current().map(|a| a.id);
-        t.steps = tour::steps(&t.topic, cx);
+        t.steps = tour::steps(&t.topic, t.root.as_deref(), cx);
         if t.steps.is_empty() {
             self.tour = None;
             annotations::set_tour_note(None, cx);
@@ -1803,6 +1822,42 @@ mod ui_tests {
             .update(|cx| crate::mcp::call_tool("delete_annotations", &serde_json::json!({ "topic": "goto-test" }), cx))
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn topics_belong_to_a_project(cx: &mut TestAppContext) {
+        let files = [("x.rs", "a\nb\n", "a\nB\n")];
+        let (ws, cx, dir) = tree_workspace(cx, "topics", &files, false);
+        // A second project with the same topic.
+        let other = std::env::temp_dir().join(format!("fastdiff-topics-other-{}", std::process::id()));
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("y.rs"), "1\n2\n").unwrap();
+        let call = |cx: &mut VisualTestContext, name: &str, args: serde_json::Value| {
+            let r = std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool(name, &args, cx));
+            cx.run_until_parked();
+            r
+        };
+        let b = dir.join("b");
+        for (cwd, file) in [(&b, "x.rs"), (&other, "y.rs")] {
+            call(cx, "add_annotations", serde_json::json!({ "cwd": cwd, "topic": "same-topic", "tour": true, "notes": [
+                { "file": file, "line": 2, "body": "One." }, { "file": file, "line": 1, "body": "Two." }] }))
+            .unwrap();
+        }
+        // Steps are numbered per project, and the tour of the open comparison is its own.
+        let r = call(cx, "show_tour", serde_json::json!({ "topic": "same-topic" })).unwrap();
+        assert!(matches!(&r, fastdiff_mcp::ToolResult::Ok(t) if t.contains("step 1 of 2")), "{r:?}");
+        let root = cx.update(|_, cx| ws.read(cx).tour.as_ref().and_then(|t| t.root.clone()));
+        assert_eq!(root, Some(annotations::project_root(&b)));
+        // Deleting the topic with a cwd leaves the other project alone.
+        call(cx, "delete_annotations", serde_json::json!({ "cwd": b, "topic": "same-topic" })).unwrap();
+        let left = call(cx, "list_annotations", serde_json::json!({ "topic": "same-topic" })).unwrap();
+        let fastdiff_mcp::ToolResult::Json(left) = left else { panic!() };
+        let left = left["annotations"].as_array().unwrap().clone();
+        assert_eq!(left.len(), 2);
+        assert!(left.iter().all(|a| a["path"].as_str().unwrap().contains("topics-other")));
+        call(cx, "delete_annotations", serde_json::json!({ "topic": "same-topic" })).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
     }
 
     #[gpui::test]

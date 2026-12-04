@@ -49,6 +49,14 @@ pub fn store(cx: &App) -> Option<Arc<Store>> {
     cx.try_global::<Notes>().and_then(|n| n.store.clone())
 }
 
+/// The project a file belongs to: the work tree of its git repository, else its folder. Topics
+/// (and so tours) are per project, so "explain" in one repository leaves another one alone.
+pub fn project_root(path: &std::path::Path) -> std::path::PathBuf {
+    let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+    let root = fastdiff_git::Repo::discover(dir).ok().and_then(|r| r.workdir()).unwrap_or_else(|| dir.to_path_buf());
+    fastdiff_annotations::normalize_path(&root).unwrap_or(root)
+}
+
 /// The note the tour card shows now, or None.
 pub fn set_tour_note(id: Option<i64>, cx: &mut App) {
     if cx.try_global::<Notes>().is_some_and(|n| n.tour_note != id) {

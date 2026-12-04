@@ -2,6 +2,7 @@
 //! flies in on the right to walk the user through them, one note at a time. Optional: without
 //! steps, annotations are plain notes.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fastdiff_annotations::{Annotation, Filter};
@@ -23,6 +24,8 @@ use super::annotations;
 
 pub struct Tour {
     pub topic: String,
+    /// The project the tour is in (see `annotations::project_root`).
+    pub root: Option<PathBuf>,
     pub steps: Vec<Annotation>,
     pub index: usize,
     /// Bumped when a tour starts, so the card flies in again.
@@ -35,11 +38,16 @@ impl Tour {
     }
 }
 
-/// The notes of `topic` that have a step, in tour order.
-pub fn steps(topic: &str, cx: &App) -> Vec<Annotation> {
+/// The notes of `topic` in project `root` (None: all projects) that have a step, in tour order.
+pub fn steps(topic: &str, root: Option<&Path>, cx: &App) -> Vec<Annotation> {
     let Some(store) = annotations::store(cx) else { return Vec::new() };
     let mut v: Vec<Annotation> = store
-        .list(&Filter { topic: Some(topic.to_string()), include_resolved: true, ..Default::default() })
+        .list(&Filter {
+            topic: Some(topic.to_string()),
+            under: root.map(Path::to_path_buf),
+            include_resolved: true,
+            ..Default::default()
+        })
         .unwrap_or_default()
         .into_iter()
         .filter(|a| a.step.is_some())
@@ -50,12 +58,13 @@ pub fn steps(topic: &str, cx: &App) -> Vec<Annotation> {
 
 pub struct TourInfo {
     pub topic: String,
+    pub root: PathBuf,
     pub steps: usize,
     pub author: String,
     pub first: String,
 }
 
-/// Every topic with steps, newest first.
+/// Every tour (topic and project) with steps, newest first.
 pub fn all(cx: &App) -> Vec<TourInfo> {
     let Some(store) = annotations::store(cx) else { return Vec::new() };
     let mut notes: Vec<Annotation> = store
@@ -66,15 +75,18 @@ pub fn all(cx: &App) -> Vec<TourInfo> {
         .collect();
     notes.sort_by_key(|a| (std::cmp::Reverse(a.updated), a.step));
     let mut out: Vec<TourInfo> = Vec::new();
+    let mut roots: std::collections::HashMap<PathBuf, PathBuf> = Default::default();
     for a in &notes {
         let topic = a.topic.clone().unwrap_or_default();
-        match out.iter_mut().find(|t| t.topic == topic) {
+        let dir = a.path.parent().unwrap_or(&a.path).to_path_buf();
+        let root = roots.entry(dir.clone()).or_insert_with(|| annotations::project_root(&dir)).clone();
+        match out.iter_mut().find(|t| t.topic == topic && t.root == root) {
             Some(t) => t.steps += 1,
-            None => out.push(TourInfo { topic, steps: 1, author: a.author.clone(), first: String::new() }),
+            None => out.push(TourInfo { topic, root, steps: 1, author: a.author.clone(), first: String::new() }),
         }
     }
     for t in &mut out {
-        t.first = steps(&t.topic, cx).first().map(|a| annotations::gist(&a.body)).unwrap_or_default();
+        t.first = steps(&t.topic, Some(&t.root), cx).first().map(|a| annotations::gist(&a.body)).unwrap_or_default();
     }
     out
 }
@@ -198,7 +210,7 @@ impl ListDelegate for ToursDelegate {
         self.shown = (0..self.all.len())
             .filter(|&i| {
                 let t = &self.all[i];
-                format!("{} {} {}", t.topic, t.author, t.first).to_lowercase().contains(&q)
+                format!("{} {} {} {}", t.topic, t.root.display(), t.author, t.first).to_lowercase().contains(&q)
             })
             .collect();
         self.selected = (!self.shown.is_empty()).then_some(0);
@@ -222,7 +234,12 @@ impl ListDelegate for ToursDelegate {
                             .gap_2()
                             .text_sm()
                             .child(div().child(t.topic.clone()))
-                            .child(div().text_color(theme.muted_foreground).child(format!("{} steps · {}", t.steps, t.author))),
+                            .child(div().text_color(theme.muted_foreground).child(format!(
+                                "{} · {} steps · {}",
+                                t.root.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
+                                t.steps,
+                                t.author
+                            ))),
                     )
                     .when(!t.first.is_empty(), |el| {
                         el.child(div().text_xs().text_color(theme.muted_foreground).truncate().child(t.first.clone()))
@@ -238,9 +255,9 @@ impl ListDelegate for ToursDelegate {
 
     fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
         let Some(t) = self.selected.and_then(|s| self.shown.get(s)).and_then(|&i| self.all.get(i)) else { return };
-        let topic = t.topic.clone();
+        let (topic, root) = (t.topic.clone(), t.root.clone());
         window.close_dialog(cx);
-        let _ = self.workspace.update(cx, |w, cx| w.start_tour(&topic, None, window, cx));
+        let _ = self.workspace.update(cx, |w, cx| w.start_tour(&topic, Some(root), None, window, cx));
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<ListState<Self>>) {

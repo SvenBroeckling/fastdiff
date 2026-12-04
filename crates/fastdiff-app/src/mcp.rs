@@ -284,6 +284,7 @@ fn server_info() -> ServerInfo {
             false,
             json!({"type": "object", "properties": {
                 "topic": {"type": "string", "description": "The topic whose notes have steps."},
+                "cwd": {"type": "string", "description": "The project of the tour (default: the open comparison's)."},
                 "step": {"type": "integer", "minimum": 1, "description": "Start here (default: the first step)."}
             }, "required": ["topic"]}),
         ),
@@ -436,6 +437,17 @@ fn abs(p: &str, cwd: &Path) -> PathBuf {
     if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) }
 }
 
+/// Where a topic applies: `under` if given, else the project (git work tree) of `cwd` when the
+/// call names a topic and a `cwd`. Topics are per project, so the same topic name in two
+/// repositories never mixes.
+fn topic_scope(args: &Value, cwd: &Path) -> Option<PathBuf> {
+    if let Some(u) = s(args, "under") {
+        return Some(abs(&u, cwd));
+    }
+    (args.get("topic").is_some() && args.get("cwd").is_some() && args.get("file").is_none())
+        .then(|| annotations::project_root(cwd))
+}
+
 fn comparison_args(args: &Value) -> Args {
     Args {
         paths: strings(args, "paths").unwrap_or_default(),
@@ -498,7 +510,8 @@ pub(crate) fn call_tool(name: &str, args: &Value, cx: &mut App) -> Result<ToolRe
                 "goto" => goto(&args, ws, window, cx),
                 "show_tour" => {
                     let topic = s(&args, "topic").ok_or("topic is required")?;
-                    let shown = ws.update(cx, |w, cx| w.start_tour(&topic, u(&args, "step"), window, cx));
+                    let root = args.get("cwd").map(|_| annotations::project_root(&cwd(&args)));
+                    let shown = ws.update(cx, |w, cx| w.start_tour(&topic, root, u(&args, "step"), window, cx));
                     window.activate_window();
                     match shown {
                         Some((i, n)) => Ok(ToolResult::Ok(format!("Showing step {i} of {n} of the tour {topic}."))),
@@ -646,7 +659,12 @@ fn annotation_call(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult,
             let mut next_step = match (&topic, tour) {
                 (Some(t), true) => {
                     store
-                        .list(&Filter { topic: Some(t.clone()), include_resolved: true, ..Default::default() })
+                        .list(&Filter {
+                            topic: Some(t.clone()),
+                            under: Some(annotations::project_root(&cwd)),
+                            include_resolved: true,
+                            ..Default::default()
+                        })
                         .map_err(err)?
                         .iter()
                         .filter_map(|a| a.step)
@@ -699,7 +717,7 @@ fn annotation_call(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult,
         "list_annotations" => {
             let filter = Filter {
                 path: s(args, "file").map(|f| abs(&f, &cwd)),
-                under: s(args, "under").map(|f| abs(&f, &cwd)),
+                under: topic_scope(args, &cwd),
                 topic: s(args, "topic"),
                 author: s(args, "author"),
                 include_resolved: b(args, "include_resolved"),
@@ -726,7 +744,7 @@ fn annotation_call(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult,
                 None => {
                     let filter = Filter {
                         path: s(args, "file").map(|f| abs(&f, &cwd)),
-                        under: s(args, "under").map(|f| abs(&f, &cwd)),
+                        under: topic_scope(args, &cwd),
                         topic: s(args, "topic"),
                         author: s(args, "author"),
                         include_resolved: true,
