@@ -1,0 +1,72 @@
+name: Release
+
+# The GitHub mirror's twin of .forgejo/workflows/release.yml: a pushed tag like v0.1.0
+# builds the Linux tarball, AppImage, Windows zip and the Debian/Ubuntu packages in the
+# same Docker images (ci/*.Dockerfile) and attaches them to the GitHub release of the tag.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the release if there is none
+        run: |
+          set -eu
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "release $TAG exists"
+            exit 0
+          fi
+          cat > notes.md <<EOF
+          fastdiff $TAG.
+
+          - **Linux:** \`fastdiff-*-x86_64.AppImage\` (make it executable and run it) or \`fastdiff-*-x86_64-linux.tar.gz\`, glibc 2.35 or newer
+          - **Debian / Ubuntu:** \`fastdiff_*~debian*.deb\` for Debian stable, \`fastdiff_*~ubuntu*.deb\` for the current Ubuntu LTS, install with \`sudo apt install ./fastdiff_*.deb\`
+          - **Windows:** \`fastdiff-*-x86_64-windows.zip\`, unpack and run \`fastdiff.exe\`
+          EOF
+          gh release create "$TAG" --verify-tag --title "fastdiff ${TAG#v}" --notes-file notes.md
+
+  build:
+    needs: release
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            dockerfile: ci/linux.Dockerfile
+            args: ''
+          - name: windows
+            dockerfile: ci/windows.Dockerfile
+            args: ''
+          - name: debian
+            dockerfile: ci/deb.Dockerfile
+            args: --build-arg BASE=debian:stable
+          - name: ubuntu
+            dockerfile: ci/deb.Dockerfile
+            args: --build-arg BASE=ubuntu:latest
+    steps:
+      - name: Make room for the Docker builds
+        # A Rust build of the app needs several GB per image; the runner's preinstalled
+        # SDKs are not needed.
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Build ${{ matrix.name }}
+        run: ci/build-artifacts.sh ${{ matrix.dockerfile }} dist ${{ matrix.args }}
+
+      - name: Attach to the release
+        # --clobber replaces an asset of the same name when a build is re-run.
+        run: gh release upload "$TAG" dist/* --clobber
