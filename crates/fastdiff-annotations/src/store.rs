@@ -11,7 +11,7 @@ use crate::paths::{path_key, under_range};
 use crate::{Annotation, Change, Error, Filter, NewAnnotation, Result};
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const COLUMNS: &str =
     "id, path, side, line, end_line, anchor, body, kind, author, topic, created, updated, resolved, step";
@@ -78,7 +78,7 @@ impl Store {
         })
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         // A panic while holding the lock leaves the connection usable.
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -287,6 +287,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             tx.execute_batch("ALTER TABLE annotations ADD COLUMN step INTEGER;")?;
         }
     }
+    if version < 3 {
+        crate::review::create_tables(&tx)?;
+    }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -383,7 +386,7 @@ fn check_range(line: u32, end_line: u32) -> Result<()> {
     Ok(())
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)

@@ -6,6 +6,7 @@
 
 mod locate;
 mod paths;
+pub mod review;
 mod store;
 
 use std::fmt;

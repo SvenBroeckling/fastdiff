@@ -1,0 +1,450 @@
+//! Review state in the same database: sessions per comparison, what each reader has read,
+//! confirmed units, the reader's flags, rounds (snapshots), agent guides and pinboards.
+//!
+//! A session is keyed by the comparison, not by commit ids (a branch moves): the key is
+//! built by the app from the repository and the comparison as typed. Line and unit identities
+//! are the hashes from `fastdiff-review`, so state survives line shifts and rebases.
+
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+
+use crate::Result;
+use crate::store::{Store, now};
+
+/// The human reader in the window.
+pub const YOU: &str = "you";
+
+pub(crate) fn create_tables(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS review_sessions (
+            id      INTEGER PRIMARY KEY,
+            key     TEXT NOT NULL UNIQUE,
+            label   TEXT NOT NULL,
+            mode    INTEGER NOT NULL DEFAULT 0,
+            speed   TEXT,
+            created INTEGER NOT NULL,
+            updated INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS review_lines (
+            session INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+            reader  TEXT NOT NULL,
+            hash    INTEGER NOT NULL,
+            credit  REAL NOT NULL DEFAULT 0,
+            read    INTEGER NOT NULL DEFAULT 0,
+            seconds REAL NOT NULL DEFAULT 0,
+            first   INTEGER NOT NULL,
+            last    INTEGER NOT NULL,
+            PRIMARY KEY (session, reader, hash)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS review_units (
+            session INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+            hash    INTEGER NOT NULL,
+            at      INTEGER NOT NULL,
+            PRIMARY KEY (session, hash)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS review_flags (
+            session INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+            hash    INTEGER NOT NULL,
+            kind    TEXT NOT NULL,
+            path    TEXT NOT NULL,
+            side    TEXT NOT NULL,
+            line    INTEGER NOT NULL,
+            at      INTEGER NOT NULL,
+            PRIMARY KEY (session, hash, kind)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS review_rounds (
+            session  INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+            round    INTEGER NOT NULL,
+            finished INTEGER NOT NULL,
+            at       INTEGER NOT NULL,
+            info     TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (session, round)
+        );
+        CREATE TABLE IF NOT EXISTS review_round_lines (
+            session INTEGER NOT NULL,
+            round   INTEGER NOT NULL,
+            hash    INTEGER NOT NULL,
+            PRIMARY KEY (session, round, hash),
+            FOREIGN KEY (session, round) REFERENCES review_rounds(session, round) ON DELETE CASCADE
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS review_guides (
+            session INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+            author  TEXT NOT NULL,
+            body    TEXT NOT NULL,
+            updated INTEGER NOT NULL,
+            PRIMARY KEY (session, author)
+        );
+        CREATE TABLE IF NOT EXISTS review_pinboards (
+            id      INTEGER PRIMARY KEY,
+            session INTEGER NOT NULL REFERENCES review_sessions(id) ON DELETE CASCADE,
+            name    TEXT NOT NULL,
+            body    TEXT NOT NULL,
+            updated INTEGER NOT NULL,
+            UNIQUE (session, name)
+        );",
+    )
+}
+
+/// A review session: one comparison.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: i64,
+    pub key: String,
+    /// The comparison as the user typed it, for display (`main..feature (hadicontrol)`).
+    pub label: String,
+    /// Review mode is on for this comparison.
+    pub mode: bool,
+    /// Reading speed preset name, if set for this comparison.
+    pub speed: Option<String>,
+    pub created: i64,
+    pub updated: i64,
+}
+
+/// What a reader has of one line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LineState {
+    pub credit: f32,
+    pub read: bool,
+    pub seconds: f32,
+}
+
+/// A reader's flag on a line: `?` unclear, `!` concern. A mark for the reader, not a message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flag {
+    /// Line hash.
+    pub hash: u64,
+    /// `?` or `!`.
+    pub kind: String,
+    /// Path in the comparison and line (0-based) where it was set; a hint, the hash is the
+    /// identity.
+    pub path: String,
+    pub side: String,
+    pub line: u32,
+    pub at: i64,
+}
+
+/// A finished or automatic snapshot.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Round {
+    pub round: i64,
+    /// Finished with Review › Finish Round (else an automatic snapshot on close).
+    pub finished: bool,
+    pub at: i64,
+    /// Free JSON from the app (commit ids, options).
+    pub info: String,
+}
+
+/// Credit for one line.
+#[derive(Clone, Copy, Debug)]
+pub struct Credit {
+    pub hash: u64,
+    pub credit: f32,
+    /// The line's cost: it is read once its credit reaches this.
+    pub cost: f32,
+    pub seconds: f32,
+}
+
+fn h(v: u64) -> i64 {
+    v as i64
+}
+
+impl Store {
+    /// The session of `key`, created with `label` if new.
+    pub fn review_session(&self, key: &str, label: &str) -> Result<Session> {
+        let conn = self.conn();
+        let t = now();
+        conn.execute(
+            "INSERT INTO review_sessions (key, label, created, updated) VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(key) DO UPDATE SET label = excluded.label",
+            params![key, label, t],
+        )?;
+        Ok(conn.query_row(
+            "SELECT id, key, label, mode, speed, created, updated FROM review_sessions WHERE key = ?1",
+            [key],
+            session_row,
+        )?)
+    }
+
+    /// The session of `key`, if there is one.
+    pub fn find_review_session(&self, key: &str) -> Result<Option<Session>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT id, key, label, mode, speed, created, updated FROM review_sessions WHERE key = ?1", [key], session_row)
+            .optional()?)
+    }
+
+    /// All sessions, the most recent first.
+    pub fn review_sessions(&self) -> Result<Vec<Session>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT id, key, label, mode, speed, created, updated FROM review_sessions ORDER BY updated DESC")?;
+        Ok(st.query_map([], session_row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_review_mode(&self, session: i64, on: bool) -> Result<()> {
+        self.conn().execute("UPDATE review_sessions SET mode = ?2, updated = ?3 WHERE id = ?1", params![session, on, now()])?;
+        Ok(())
+    }
+
+    pub fn set_review_speed(&self, session: i64, speed: Option<&str>) -> Result<()> {
+        self.conn().execute("UPDATE review_sessions SET speed = ?2 WHERE id = ?1", params![session, speed])?;
+        Ok(())
+    }
+
+    /// What `reader` has of every line of the session.
+    pub fn review_lines(&self, session: i64, reader: &str) -> Result<HashMap<u64, LineState>> {
+        let conn = self.conn();
+        let mut st = conn.prepare_cached("SELECT hash, credit, read, seconds FROM review_lines WHERE session = ?1 AND reader = ?2")?;
+        let rows = st.query_map(params![session, reader], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, LineState { credit: r.get::<_, f64>(1)? as f32, read: r.get(2)?, seconds: r.get::<_, f64>(3)? as f32 }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The readers of a session (the human is `YOU`).
+    pub fn review_readers(&self, session: i64) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT DISTINCT reader FROM review_lines WHERE session = ?1 ORDER BY reader")?;
+        Ok(st.query_map([session], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Add credit; a line becomes read once its credit reaches its cost, and stays read.
+    pub fn add_review_credit(&self, session: i64, reader: &str, credits: &[Credit]) -> Result<()> {
+        if credits.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let t = now();
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT INTO review_lines (session, reader, hash, credit, read, seconds, first, last)
+                 VALUES (?1, ?2, ?3, ?4, ?4 >= ?5 * 0.999, ?6, ?7, ?7)
+                 ON CONFLICT(session, reader, hash) DO UPDATE SET
+                    credit = credit + excluded.credit,
+                    read = read OR (credit + excluded.credit >= ?5 * 0.999),
+                    seconds = seconds + excluded.seconds,
+                    last = excluded.last",
+            )?;
+            for c in credits {
+                st.execute(params![session, reader, h(c.hash), c.credit as f64, c.cost as f64, c.seconds as f64, t])?;
+            }
+        }
+        tx.execute("UPDATE review_sessions SET updated = ?2 WHERE id = ?1", params![session, t])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mark lines as read without reading ("mark the rest as read").
+    pub fn mark_review_read(&self, session: i64, reader: &str, lines: &[(u64, f32)]) -> Result<()> {
+        let credits: Vec<Credit> = lines.iter().map(|&(hash, cost)| Credit { hash, credit: cost, cost, seconds: 0.0 }).collect();
+        self.add_review_credit(session, reader, &credits)
+    }
+
+    /// Forget what `reader` (None: everyone) has read, and the human's confirmations. Flags,
+    /// rounds, guides and pinboards stay.
+    pub fn clear_review_coverage(&self, session: i64, reader: Option<&str>) -> Result<()> {
+        let conn = self.conn();
+        match reader {
+            Some(r) => conn.execute("DELETE FROM review_lines WHERE session = ?1 AND reader = ?2", params![session, r])?,
+            None => conn.execute("DELETE FROM review_lines WHERE session = ?1", [session])?,
+        };
+        if reader.is_none_or(|r| r == YOU) {
+            conn.execute("DELETE FROM review_units WHERE session = ?1", [session])?;
+        }
+        Ok(())
+    }
+
+    /// Delete the whole session: coverage, flags, rounds, guides, pinboards.
+    pub fn discard_review(&self, session: i64) -> Result<()> {
+        let conn = self.conn();
+        for t in ["review_round_lines", "review_rounds", "review_lines", "review_units", "review_flags", "review_guides", "review_pinboards"] {
+            conn.execute(&format!("DELETE FROM {t} WHERE session = ?1"), [session])?;
+        }
+        conn.execute("DELETE FROM review_sessions WHERE id = ?1", [session])?;
+        Ok(())
+    }
+
+    pub fn set_unit_confirmed(&self, session: i64, unit: u64, on: bool) -> Result<()> {
+        let conn = self.conn();
+        if on {
+            conn.execute("INSERT OR REPLACE INTO review_units (session, hash, at) VALUES (?1, ?2, ?3)", params![session, h(unit), now()])?;
+        } else {
+            conn.execute("DELETE FROM review_units WHERE session = ?1 AND hash = ?2", params![session, h(unit)])?;
+        }
+        Ok(())
+    }
+
+    pub fn confirmed_units(&self, session: i64) -> Result<HashSet<u64>> {
+        let conn = self.conn();
+        let mut st = conn.prepare_cached("SELECT hash FROM review_units WHERE session = ?1")?;
+        Ok(st.query_map([session], |r| Ok(r.get::<_, i64>(0)? as u64))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Set or remove a flag.
+    pub fn set_review_flag(&self, session: i64, flag: &Flag, on: bool) -> Result<()> {
+        let conn = self.conn();
+        if on {
+            conn.execute(
+                "INSERT OR REPLACE INTO review_flags (session, hash, kind, path, side, line, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![session, h(flag.hash), flag.kind, flag.path, flag.side, flag.line, now()],
+            )?;
+        } else {
+            conn.execute("DELETE FROM review_flags WHERE session = ?1 AND hash = ?2 AND kind = ?3", params![session, h(flag.hash), flag.kind])?;
+        }
+        Ok(())
+    }
+
+    pub fn review_flags(&self, session: i64) -> Result<Vec<Flag>> {
+        let conn = self.conn();
+        let mut st = conn.prepare_cached("SELECT hash, kind, path, side, line, at FROM review_flags WHERE session = ?1 ORDER BY path, line")?;
+        Ok(st
+            .query_map([session], |r| {
+                Ok(Flag { hash: r.get::<_, i64>(0)? as u64, kind: r.get(1)?, path: r.get(2)?, side: r.get(3)?, line: r.get(4)?, at: r.get(5)? })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Store a snapshot of the comparison's changed lines. `finished`: the reader finished the
+    /// round; else an automatic snapshot, which replaces the previous automatic one.
+    pub fn snapshot_review(&self, session: i64, finished: bool, info: &str, lines: &[u64]) -> Result<Round> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let last: Option<(i64, bool)> =
+            tx.query_row("SELECT round, finished FROM review_rounds WHERE session = ?1 ORDER BY round DESC LIMIT 1", [session], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let round = match last {
+            Some((r, false)) => {
+                tx.execute("DELETE FROM review_round_lines WHERE session = ?1 AND round = ?2", params![session, r])?;
+                tx.execute("DELETE FROM review_rounds WHERE session = ?1 AND round = ?2", params![session, r])?;
+                r
+            }
+            Some((r, true)) => r + 1,
+            None => 1,
+        };
+        let t = now();
+        tx.execute("INSERT INTO review_rounds (session, round, finished, at, info) VALUES (?1, ?2, ?3, ?4, ?5)", params![session, round, finished, t, info])?;
+        {
+            let mut st = tx.prepare_cached("INSERT OR IGNORE INTO review_round_lines (session, round, hash) VALUES (?1, ?2, ?3)")?;
+            for &l in lines {
+                st.execute(params![session, round, h(l)])?;
+            }
+        }
+        tx.commit()?;
+        Ok(Round { round, finished, at: t, info: info.to_string() })
+    }
+
+    /// Rounds of a session, oldest first.
+    pub fn review_rounds(&self, session: i64) -> Result<Vec<Round>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT round, finished, at, info FROM review_rounds WHERE session = ?1 ORDER BY round")?;
+        Ok(st
+            .query_map([session], |r| Ok(Round { round: r.get(0)?, finished: r.get(1)?, at: r.get(2)?, info: r.get(3)? }))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The changed lines of a round's snapshot.
+    pub fn review_round_lines(&self, session: i64, round: i64) -> Result<HashSet<u64>> {
+        let conn = self.conn();
+        let mut st = conn.prepare_cached("SELECT hash FROM review_round_lines WHERE session = ?1 AND round = ?2")?;
+        Ok(st.query_map(params![session, round], |r| Ok(r.get::<_, i64>(0)? as u64))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Set (or replace) an agent's guide for the session; `body` is JSON.
+    pub fn set_review_guide(&self, session: i64, author: &str, body: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO review_guides (session, author, body, updated) VALUES (?1, ?2, ?3, ?4)",
+            params![session, author, body, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Guides of the session: (author, JSON body, updated), newest first.
+    pub fn review_guides(&self, session: i64) -> Result<Vec<(String, String, i64)>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT author, body, updated FROM review_guides WHERE session = ?1 ORDER BY updated DESC")?;
+        Ok(st.query_map([session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn delete_review_guide(&self, session: i64, author: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM review_guides WHERE session = ?1 AND author = ?2", params![session, author])?;
+        Ok(())
+    }
+
+    /// Save a pinboard (JSON list of excerpts) under `name`.
+    pub fn save_pinboard(&self, session: i64, name: &str, body: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO review_pinboards (session, name, body, updated) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session, name) DO UPDATE SET body = excluded.body, updated = excluded.updated",
+            params![session, name, body, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Pinboards of the session: (name, JSON body).
+    pub fn pinboards(&self, session: i64) -> Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut st = conn.prepare("SELECT name, body FROM review_pinboards WHERE session = ?1 ORDER BY updated DESC")?;
+        Ok(st.query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn delete_pinboard(&self, session: i64, name: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM review_pinboards WHERE session = ?1 AND name = ?2", params![session, name])?;
+        Ok(())
+    }
+}
+
+fn session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session { id: r.get(0)?, key: r.get(1)?, label: r.get(2)?, mode: r.get(3)?, speed: r.get(4)?, created: r.get(5)?, updated: r.get(6)? })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coverage_accumulates_and_clears() {
+        let s = Store::open_in_memory().unwrap();
+        let sess = s.review_session("repo|main..x", "main..x").unwrap();
+        assert!(!sess.mode);
+        let c = |hash, credit| Credit { hash, credit, cost: 1.0, seconds: 0.5 };
+        s.add_review_credit(sess.id, YOU, &[c(1, 0.6), c(2, 1.0)]).unwrap();
+        s.add_review_credit(sess.id, YOU, &[c(1, 0.6)]).unwrap();
+        let l = s.review_lines(sess.id, YOU).unwrap();
+        assert!(l[&1].read && l[&2].read);
+        assert!((l[&1].seconds - 1.0).abs() < 1e-6);
+        s.add_review_credit(sess.id, "agent", &[c(3, 0.2)]).unwrap();
+        assert_eq!(s.review_readers(sess.id).unwrap(), ["agent", "you"]);
+        s.set_unit_confirmed(sess.id, 9, true).unwrap();
+        s.clear_review_coverage(sess.id, Some(YOU)).unwrap();
+        assert!(s.review_lines(sess.id, YOU).unwrap().is_empty());
+        assert!(s.confirmed_units(sess.id).unwrap().is_empty());
+        assert_eq!(s.review_lines(sess.id, "agent").unwrap().len(), 1, "other readers stay");
+        // Same key, same session.
+        assert_eq!(s.review_session("repo|main..x", "main..x").unwrap().id, sess.id);
+    }
+
+    #[test]
+    fn rounds_flags_guides() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.review_session("k", "k").unwrap().id;
+        let auto = s.snapshot_review(id, false, "{}", &[1, 2]).unwrap();
+        assert_eq!(auto.round, 1);
+        let again = s.snapshot_review(id, false, "{}", &[1, 2, 3]).unwrap();
+        assert_eq!(again.round, 1, "an automatic snapshot replaces the last automatic one");
+        s.snapshot_review(id, true, "{}", &[1, 2, 3]).unwrap();
+        let next = s.snapshot_review(id, false, "{}", &[4]).unwrap();
+        assert_eq!(next.round, 2, "after a finished round, a new one");
+        assert_eq!(s.review_round_lines(id, 1).unwrap().len(), 3);
+        let f = Flag { hash: 7, kind: "!".into(), path: "a.rs".into(), side: "new".into(), line: 3, at: 0 };
+        s.set_review_flag(id, &f, true).unwrap();
+        assert_eq!(s.review_flags(id).unwrap().len(), 1);
+        s.set_review_flag(id, &f, false).unwrap();
+        assert!(s.review_flags(id).unwrap().is_empty());
+        s.set_review_guide(id, "claude", "{\"intent\":\"x\"}").unwrap();
+        assert_eq!(s.review_guides(id).unwrap()[0].0, "claude");
+        s.save_pinboard(id, "Pinboard", "[]").unwrap();
+        s.discard_review(id).unwrap();
+        assert!(s.find_review_session("k").unwrap().is_none());
+    }
+}
