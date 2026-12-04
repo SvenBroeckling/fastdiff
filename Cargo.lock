@@ -1920,7 +1920,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fastdiff"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1963,7 +1963,7 @@ dependencies = [
 
 [[package]]
 name = "fastdiff-annotations"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dirs 6.0.0",
  "rusqlite",
@@ -1975,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "fastdiff-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chardetng",
  "criterion 0.7.0",
@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "fastdiff-git"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "fastdiff-tree",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "fastdiff-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "log",
  "serde_json",
@@ -2010,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "fastdiff-review"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fastdiff-core",
  "regex",
@@ -2021,7 +2021,7 @@ dependencies = [
 
 [[package]]
 name = "fastdiff-tree"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "fastdiff-core",
  "globset",

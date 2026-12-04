@@ -142,6 +142,75 @@ Alt+N / Alt+Shift+N go from note to note, F2 / Shift+F2 from issue to issue (fro
 when there are no issues), and a click on an icon or Alt+Enter (vim: `g.`) opens the notes of
 the line, where they can be resolved or deleted.
 
+### Review mode
+
+Review mode (Ctrl+Shift+R, or Review › Review Mode) keeps track of what you have read in a
+comparison, so a large change, often one an agent wrote, can be read in several sittings and
+nothing slips through. It is off by default, and with it off fastdiff is the plain diff viewer.
+The first time it is turned on, a dialog explains how it counts; Review › Coverage… shows it
+again with the numbers.
+
+**How coverage works.**
+
+- A changed line (added, removed or replaced) counts as read when it was on screen long enough
+  while you were using the window. At normal speed that is about two lines a second, shared by
+  everything visible, so a full screen takes about half a minute. Lines near the cursor come
+  first. Unchanged lines don't count. Review › Reading Speed sets the pace (Skim, Normal,
+  Careful).
+- Nothing counts while the window is in the background, while a dialog is open, after a minute
+  without input, or while you scroll faster than half a screen a second.
+- When the code changes, the changed lines count as unread again. Lines that stayed the same keep
+  their state.
+- Lines cost different amounts. A closing brace costs less than a long condition. Moved code,
+  pure renames, formatting and generated files cost almost nothing, and the overview lists them
+  under "Set aside".
+- Coverage measures what was on screen, not what you understood. That is why confirming and
+  flagging are separate: `x` confirms the unit (function, block) at the cursor as checked, `?`
+  flags a line as unclear and `!` as a concern (vim: `m?`, `m!`).
+
+The state is stored per comparison in the annotations database, so `main..feature` opened
+tomorrow, from the command line or by an agent, continues where you left off. Review › Finish
+Round takes a snapshot, and "Since Last Round" later shows only what changed after it.
+Mark Rest as Read, Clear Coverage… (forgets what you read and confirmed; flags, rounds and notes
+stay) and Discard Review… (removes the whole review) are in the same menu.
+
+**What you see.**
+
+- A thin state lane beside the line numbers: bright while a line is unread, faint once read, with
+  icons for confirmed units, flags and findings. With Review › Show › Dim Read Lines, read lines
+  fade.
+- A coverage ring per file and folder in the file list, and "N % read" in the toolbar and on top
+  of the list.
+- Names the change added are underlined green, changed names blue and removed names red. Inside
+  a long function its first line stays at the top of the pane.
+
+**Reading.**
+
+- Review › Overview: size and reading time, groups of code that belong together (by the names
+  they define and use) with their risk, findings, the noise set aside, the changed symbols and the
+  agent's guide if there is one.
+- Buffers stack excerpts of many files into one view, with real line numbers. Reading a buffer
+  counts for the files. Review › Open Buffer has Unread, Flagged, Findings, Since Last Round,
+  Pinboard (`p` pins a unit), Symbol at Cursor and Callers of Symbol at Cursor (with unchanged code
+  that uses the name). Ctrl+Shift+F searches the changed lines. Enter (vim: `g f`) opens the
+  file at the line, and F5 builds the buffer again.
+- Review › Reading Order sets the order of the Unread buffer: tree, dependencies (callees before
+  callers), groups, an agent's chapters, tests first or last, risk.
+- Next / previous unread: Alt+U / Alt+Shift+U (vim: `]u` / `[u`); flagged: `]f` / `[f`.
+- Review › Show limits the file list to files with unread lines, with flags, or changed since the
+  last round.
+- Focus mode (Ctrl+Alt+F) hides the file list and the toolbars. Space confirms the unit and
+  goes to the next unread line.
+- Alt+F12 peeks at a definition without leaving the line, and Review › Trail… lists where the
+  definitions led. Review › Which Commit Changed This Line? names the commit of a git range
+  that brought the cursor line. Edit › Compare Selection with Clipboard compares two snippets.
+- Findings found without an LLM: weakened tests (removed asserts, changed expected values,
+  deleted or skipped tests), swallowed errors, placeholders like `todo!()`, new code the change
+  never uses, near-duplicates of existing code, names removed but still used, changed
+  signatures, new dependencies, CI and permission changes, new `unsafe`, external commands, SQL
+  built from strings, and edits that break the pattern of an otherwise systematic change.
+- Review › Save Report… and Copy Report as Markdown write the report described below.
+
 ### Review from the command line and from agents
 
 The review state of a comparison can be read without a window. The comparison is named like on
@@ -251,7 +320,7 @@ The bundled themes and their licenses are listed in
 | Ctrl+Enter (Go to file, Find) | open in a new tab |
 | Ctrl+F12 | go to definition in a new tab |
 | Middle click, drag (tab) | close, move the tab |
-| Alt+F / E / V / B / H | open a menu |
+| Alt+F / E / V / R / B / H | open a menu |
 | F1 | all shortcuts, type to filter |
 | Ctrl+Shift+P | command palette |
 | Ctrl+Shift+M, Ctrl+Shift+A | annotate the line, list annotations |
@@ -260,6 +329,12 @@ The bundled themes and their licenses are listed in
 | Alt+Enter (vim `g.`), click on an icon | the gutter items of the line |
 | vim `K` | the annotations of the line |
 | Alt+. / Alt+,, Esc | next / previous tour step, close the tour |
+| Ctrl+Shift+R | review mode on / off |
+| Alt+U / Alt+Shift+U (vim `]u` / `[u`) | next / previous unread line |
+| `x`, `?`, `!` (vim `x`, `m?`, `m!`), `p` | confirm the unit, flag as unclear / concern, pin |
+| Ctrl+Alt+F, Space | focus mode, confirm and go to the next unread |
+| Ctrl+Shift+F | search the changed lines (as a buffer) |
+| Alt+F12 | peek at a definition |
 | ↑ ↓ ← →, Home / End, Ctrl+← / → | move the cursor in a file comparison |
 | Shift+↑ / ↓, Shift+Page Up / Down | select lines (Ctrl+C copies them) |
 | Ctrl+↑ / ↓ | scroll without moving the cursor |
