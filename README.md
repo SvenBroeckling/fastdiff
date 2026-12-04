@@ -12,11 +12,13 @@ and X11) and Windows.
 | ![Git revisions, inline view, Catppuccin Mocha](docs/screenshots/git-inline.png) | ![Side by side, GitHub Light](docs/screenshots/light.png) |
 | Git revisions in the inline view (Catppuccin Mocha) | Side by side (GitHub Light) |
 | ![An agent explains a change](docs/screenshots/agent.png) | ![Annotation list](docs/screenshots/annotations.png) |
-| An agent explains a change over MCP: two files shown, notes in the gutter | Annotations from agents and from you (Ctrl+Shift+A) |
+| An agent explains a change over MCP: only its files shown, notes inline and in the gutter | Annotations from agents and from you (Ctrl+Shift+A) |
 | ![A tour](docs/screenshots/tour.png) | ![Command palette](docs/screenshots/palette.png) |
 | A tour from an agent: one note at a time, Back and Next | Command palette (Ctrl+Shift+P) |
+| ![Review overview](docs/screenshots/overview.png) | ![Unread buffer](docs/screenshots/buffer.png) |
+| Review › Overview: an agent's guide, groups, findings | The unread lines of all files as one buffer |
 | ![Settings](docs/screenshots/settings.png) | |
-| Settings (Tokyo Night) | |
+| Settings | |
 
 Speed is the main feature:
 
@@ -143,6 +145,10 @@ when there are no issues), and a click on an icon or Alt+Enter (vim: `g.`) opens
 the line, where they can be resolved or deleted.
 
 ### Review mode
+
+![Review mode: coverage grows while you read, read lines fade (2× speed)](docs/screenshots/review.gif)
+
+*Coverage grows while you read; with Dim Read Lines on, read lines fade (2× speed).*
 
 Review mode (Ctrl+Shift+R, or Review › Review Mode) keeps track of what you have read in a
 comparison, so a large change, often one an agent wrote, can be read in several sittings and

@@ -107,9 +107,22 @@ pub fn gist(body: &str) -> String {
     first[..end].to_string()
 }
 
-/// `path` relative to the home directory, for lists.
+/// `path` for lists: its project's folder name and the path inside it
+/// (`fastdiff › crates/app/src/main.rs`), else relative to the home directory.
 fn short(path: &Path) -> String {
-    crate::config::display_path(path)
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    // Rows repaint often; the project of a folder is looked up once.
+    static ROOTS: LazyLock<Mutex<HashMap<std::path::PathBuf, std::path::PathBuf>>> = LazyLock::new(Default::default);
+    let Some(dir) = path.parent() else { return crate::config::display_path(path) };
+    let root = {
+        let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+        roots.entry(dir.to_path_buf()).or_insert_with(|| project_root(path)).clone()
+    };
+    match (path.strip_prefix(&root), root.file_name()) {
+        (Ok(rel), Some(name)) if !rel.as_os_str().is_empty() => format!("{} › {}", name.to_string_lossy(), rel.display()),
+        _ => crate::config::display_path(path),
+    }
 }
 
 // --- List (Ctrl+Shift+A) ---------------------------------------------------------------------
