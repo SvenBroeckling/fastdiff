@@ -114,6 +114,8 @@ actions!(
         WhichCommit,
         ShowOverview,
         ShowTrail,
+        SaveReviewReport,
+        CopyReviewReport,
         OpenExcerpt,
         OpenUnreadBuffer,
         OpenFlaggedBuffer,

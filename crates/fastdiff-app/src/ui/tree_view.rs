@@ -219,6 +219,11 @@ impl TreeView {
         )
     }
 
+    /// Where this comparison came from (paths and repository), for the review report.
+    pub fn origin(&self) -> Option<&Origin> {
+        self.origin.as_ref()
+    }
+
     /// The files both sides have unchanged: (path, the new side's file), for "callers outside
     /// the diff". Empty while scanning.
     pub fn unchanged_files(&self) -> Vec<(String, FileSpec)> {

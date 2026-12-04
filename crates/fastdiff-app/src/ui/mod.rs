@@ -398,15 +398,23 @@ impl Workspace {
 
     /// A view of `tree` in a tab of its own (buffers); the same `key` again replaces that tab.
     fn add_tab_for_tree(&mut self, tree: &Entity<TreeView>, view: Entity<FileDiffView>, title: String, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = view.focus_handle(cx);
         let tab = Tab { title: title.into(), view: TabView::File(view), origin: None, tree: Some(tree.clone()), path: Some(key.clone()) };
-        if let Some(ix) = self.tabs.iter().position(|t| t.tree.as_ref() == Some(tree) && t.path.as_ref() == Some(&key)) {
-            self.tabs[ix] = tab;
-            self.select_tab(ix, window, cx);
-            return;
-        }
-        let ix = (self.active + 1).min(self.tabs.len());
-        self.tabs.insert(ix, tab);
+        let ix = match self.tabs.iter().position(|t| t.tree.as_ref() == Some(tree) && t.path.as_ref() == Some(&key)) {
+            Some(ix) => {
+                self.tabs[ix] = tab;
+                ix
+            }
+            None => {
+                let ix = (self.active + 1).min(self.tabs.len());
+                self.tabs.insert(ix, tab);
+                ix
+            }
+        };
         self.select_tab(ix, window, cx);
+        // A replaced tab keeps its index, so selecting it may not move the focus: the old
+        // view is gone, and menu actions need a focused target.
+        window.focus(&focus, cx);
     }
 
     /// Edit › Compare Selection with Clipboard: the clipboard on the left, the selected lines
@@ -1412,6 +1420,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ScrollPreviewDown, _, cx| this.scroll_preview(5.0, cx)))
             .on_action(cx.listener(|this, _: &ScrollPreviewUp, _, cx| this.scroll_preview(-5.0, cx)))
             .on_action(cx.listener(|this, _: &ShowOverview, window, cx| this.show_overview(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveReviewReport, window, cx| this.review_report(false, window, cx)))
+            .on_action(cx.listener(|this, _: &CopyReviewReport, window, cx| this.review_report(true, window, cx)))
             .on_action(cx.listener(|this, _: &ShowTrail, window, cx| {
                 this.active_tree().inspect(|t| t.update(cx, |t, _| t.trail.dedup()));
                 this.show_trail(window, cx)
@@ -1479,6 +1489,17 @@ mod ui_tests {
         files: &[(&str, &str, &str)],
         vim: bool,
     ) -> (Entity<Workspace>, &'a mut VisualTestContext, PathBuf) {
+        tree_workspace_from(cx, name, files, vim, false)
+    }
+
+    /// `with_origin`: the comparison knows its folders, as one opened from the command line.
+    fn tree_workspace_from<'a>(
+        cx: &'a mut TestAppContext,
+        name: &str,
+        files: &[(&str, &str, &str)],
+        vim: bool,
+        with_origin: bool,
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext, PathBuf) {
         let dir = std::env::temp_dir().join(format!("fastdiff-ws-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for (path, a, b) in files {
@@ -1500,8 +1521,9 @@ mod ui_tests {
         // Inside a Root, as in the app, for dialogs and notifications.
         let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let s2 = slot.clone();
+        let origin = with_origin.then(|| Origin { paths: vec![dir.join("a").display().to_string(), dir.join("b").display().to_string()], repo: None, cached: false });
         let (_, cx) = cx.add_window_view(move |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(Request::Trees(spec), None, Args::default(), window, cx));
+            let ws = cx.new(|cx| Workspace::new(Request::Trees(spec), origin, Args::default(), window, cx));
             *s2.borrow_mut() = Some(ws.clone());
             crate::mcp::register_workspace(window.window_handle(), ws.downgrade(), cx);
             Root::new(ws, window, cx)
@@ -1707,7 +1729,7 @@ mod ui_tests {
             ("b.rs", "fn two() {\n    old_b();\n}\n", "fn two() {\n    new_b();\n    one();\n}\n"),
             ("c.rs", "fn three() {\n    one();\n}\n", "fn three() {\n    one();\n}\n"),
         ];
-        let (ws, cx, dir) = tree_workspace(cx, "buffers", &files, false);
+        let (ws, cx, dir) = tree_workspace_from(cx, "buffers", &files, false, true);
         let settle = |cx: &mut VisualTestContext| {
             for _ in 0..10 {
                 cx.executor().advance_clock(std::time::Duration::from_millis(300));
@@ -1760,6 +1782,11 @@ mod ui_tests {
         settle(cx);
         let text = cx.update(|_, cx| ws.read(cx).active_file_view(cx).unwrap().read(cx).buffer().map(|b| b.built.new.clone()).unwrap_or_default());
         assert!(text.contains("c.rs › three") && text.contains("not in the change") && text.contains("uses one"), "{text}");
+        // Copy Report puts the Markdown report on the clipboard.
+        cx.dispatch_action(CopyReviewReport);
+        settle(cx);
+        let md = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())).unwrap_or_default();
+        assert!(md.starts_with('#') && md.contains("a.rs") && md.contains("b.rs"), "{md}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

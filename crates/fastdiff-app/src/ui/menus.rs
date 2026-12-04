@@ -150,6 +150,9 @@ pub fn build(cx: &App) -> Vec<Menu> {
             ])),
             MenuItem::action("Search Changes…", SearchChanges),
             MenuItem::action("Trail…", ShowTrail),
+            MenuItem::Separator,
+            MenuItem::action("Save Report…", SaveReviewReport),
+            MenuItem::action("Copy Report as Markdown", CopyReviewReport),
             MenuItem::submenu(Menu::new("Reading Order").items(fastdiff_review::order::Order::ALL.iter().enumerate().filter(|(_, o)| **o != fastdiff_review::order::Order::Chapters).map(|(i, o)| {
                 MenuItem::action(o.label(), SetReadingOrder(i)).checked(super::review::reading_order(cx) == *o)
             }))),

@@ -91,6 +91,56 @@ impl Workspace {
         });
     }
 
+    /// Review › Save Report… / Copy Report as Markdown: the same report as
+    /// `fastdiff --review-report`, from the stored state (pending credit is written first).
+    pub fn review_report(&mut self, copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = self.active_tree() else {
+            window.push_notification("The report covers folder and git comparisons.", cx);
+            return;
+        };
+        let Some(origin) = tree.read(cx).origin().cloned() else {
+            window.push_notification("This comparison has no origin to report on.", cx);
+            return;
+        };
+        let review = tree.read(cx).review.clone();
+        review.update(cx, |r, cx| r.flush(cx));
+        let store = super::annotations::store(cx);
+        let cwd = origin.repo.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        let args = crate::cli::Args { paths: origin.paths.clone(), cached: origin.cached, repo: origin.repo.clone(), ..Default::default() };
+        let task = gpui::AppContext::background_spawn(cx, async move {
+            let cmp = crate::headless_review::Comparison::resolve(&args, &cwd, Default::default())?;
+            let a = cmp.analyze();
+            let opts = fastdiff_review::report::Options { excerpts: true, ..Default::default() };
+            anyhow::Ok((crate::headless_review::report_markdown(&cmp, &a, store.as_deref(), opts), cwd))
+        });
+        window.push_notification("Writing the review report…", cx);
+        cx.spawn_in(window, async move |_, cx| {
+            let (md, dir) = match task.await {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!("review report: {e:#}");
+                    let _ = cx.update(|window, cx| window.push_notification(format!("Review report: {e:#}"), cx));
+                    return;
+                }
+            };
+            if copy {
+                let _ = cx.update(|window, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(md));
+                    window.push_notification("The review report is on the clipboard (Markdown).", cx);
+                });
+                return;
+            }
+            let Ok(rx) = cx.update(|_, cx| cx.prompt_for_new_path(&dir, Some("review.md"))) else { return };
+            let Ok(Ok(Some(path))) = rx.await else { return };
+            let msg = match std::fs::write(&path, md) {
+                Ok(()) => format!("Saved the review report to {}.", path.display()),
+                Err(e) => format!("Could not save {}: {e}", path.display()),
+            };
+            let _ = cx.update(|window, cx| window.push_notification(msg, cx));
+        })
+        .detach();
+    }
+
     /// Review › Trail: where go to definition and the review lists led, to go back to any of
     /// it or keep it as a pinboard.
     pub fn show_trail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
