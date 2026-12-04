@@ -219,6 +219,27 @@ impl TreeView {
         )
     }
 
+    /// The files both sides have unchanged: (path, the new side's file), for "callers outside
+    /// the diff". Empty while scanning.
+    pub fn unchanged_files(&self) -> Vec<(String, FileSpec)> {
+        if !self.session.is_done() || self.spec.sources.len() != 2 {
+            return Vec::new();
+        }
+        let tree = self.session.tree();
+        let ids: Vec<NodeId> = (0..tree.nodes.len())
+            .map(|i| i as NodeId)
+            .filter(|&id| {
+                let n = tree.node(id);
+                !n.is_dir() && !matches!(n.status, Status::Modified | Status::Added | Status::Removed | Status::Renamed)
+            })
+            .collect();
+        drop(tree);
+        ids.into_iter().filter_map(|id| {
+            let (mut specs, _, path) = self.file_specs(id)?;
+            Some((path, specs.pop()?))
+        }).collect()
+    }
+
     /// Per pane, the folder on disk its paths are relative to; the working tree for git
     /// revisions (annotations are kept by path in the working tree).
     pub fn note_roots(&self) -> Vec<Option<std::path::PathBuf>> {

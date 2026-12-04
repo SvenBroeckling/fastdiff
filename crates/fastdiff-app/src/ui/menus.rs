@@ -146,6 +146,7 @@ pub fn build(cx: &App) -> Vec<Menu> {
                 MenuItem::action("Since Last Round", OpenSinceBuffer),
                 MenuItem::action("Pinboard", OpenPinboard),
                 MenuItem::action("Symbol at Cursor", OpenSymbolBuffer),
+                MenuItem::action("Callers of Symbol at Cursor", OpenCallersBuffer),
             ])),
             MenuItem::action("Search Changes…", SearchChanges),
             MenuItem::action("Trail…", ShowTrail),

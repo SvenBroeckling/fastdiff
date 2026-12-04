@@ -120,6 +120,7 @@ actions!(
         OpenFindingsBuffer,
         OpenSinceBuffer,
         OpenSymbolBuffer,
+        OpenCallersBuffer,
         SearchChanges,
         OpenPinboard,
         PinUnit,

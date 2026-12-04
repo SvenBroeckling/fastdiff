@@ -1362,6 +1362,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenSinceBuffer, window, cx| this.open_buffer(buffer::Source::Since, window, cx)))
             .on_action(cx.listener(|this, _: &OpenPinboard, window, cx| this.open_buffer(buffer::Source::Pinboard, window, cx)))
             .on_action(cx.listener(|this, _: &SearchChanges, window, cx| this.search_changes(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenCallersBuffer, window, cx| {
+                match this.active_file_view(cx).and_then(|f| f.read(cx).word_at_cursor()) {
+                    Some(w) => this.open_buffer(buffer::Source::Callers(w), window, cx),
+                    None => window.push_notification("Put the cursor on a name first.", cx),
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenSymbolBuffer, window, cx| {
                 match this.active_file_view(cx).and_then(|f| f.read(cx).word_at_cursor()) {
                     Some(w) => this.open_buffer(buffer::Source::Symbol(w), window, cx),
@@ -1699,6 +1705,7 @@ mod ui_tests {
         let files = [
             ("a.rs", "fn one() {\n    old_a();\n}\n", "fn one() {\n    new_a();\n}\n"),
             ("b.rs", "fn two() {\n    old_b();\n}\n", "fn two() {\n    new_b();\n    one();\n}\n"),
+            ("c.rs", "fn three() {\n    one();\n}\n", "fn three() {\n    one();\n}\n"),
         ];
         let (ws, cx, dir) = tree_workspace(cx, "buffers", &files, false);
         let settle = |cx: &mut VisualTestContext| {
@@ -1748,6 +1755,11 @@ mod ui_tests {
         let text = cx.update(|_, cx| ws.read(cx).active_file_view(cx).unwrap().read(cx).buffer().map(|b| b.built.new.clone()).unwrap_or_default());
         let (d, u) = (text.find("defines one"), text.find("uses one"));
         assert!(d.is_some() && u.is_some() && d < u, "{text}");
+        // Callers: the unchanged c.rs uses one() too.
+        cx.update(|window, cx| ws.update(cx, |w, cx| w.open_buffer(buffer::Source::Callers("one".into()), window, cx)));
+        settle(cx);
+        let text = cx.update(|_, cx| ws.read(cx).active_file_view(cx).unwrap().read(cx).buffer().map(|b| b.built.new.clone()).unwrap_or_default());
+        assert!(text.contains("c.rs › three") && text.contains("not in the change") && text.contains("uses one"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

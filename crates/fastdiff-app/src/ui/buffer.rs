@@ -41,6 +41,9 @@ pub enum Source {
     Pinboard,
     /// A group of the analysis (def-use cluster or the noise set aside).
     Group(usize),
+    /// A name: where the change defines it, where it uses it, and where unchanged code uses
+    /// it (which may have needed a change too).
+    Callers(String),
 }
 
 impl Source {
@@ -54,6 +57,7 @@ impl Source {
             Source::Search(s) => format!("Search “{s}”"),
             Source::Pinboard => "Pinboard".into(),
             Source::Group(i) => format!("Group {}", i + 1),
+            Source::Callers(s) => format!("Callers of {s}"),
         }
     }
 
@@ -67,6 +71,7 @@ impl Source {
             Source::Search(_) => "No changed line contains this text.",
             Source::Pinboard => "The pinboard is empty (pin a unit with p).",
             Source::Group(_) => "This group is empty.",
+            Source::Callers(_) => "Nothing defines or uses this name, in the change or around it.",
         }
     }
 }
@@ -184,7 +189,7 @@ fn picks(source: &Source, a: &Analysis, texts: &[[Option<TextFile>; 2]], st: &St
                 }
             }
         }
-        Source::Symbol(name) => {
+        Source::Symbol(name) | Source::Callers(name) => {
             let mut defs = Vec::new();
             let mut uses = Vec::new();
             for (f, fr) in a.files.iter().enumerate() {
@@ -246,7 +251,7 @@ fn load(s: &FileSpec) -> Option<TextFile> {
 }
 
 /// Pick, cut and stack, off the UI thread.
-fn make(source: Source, a: Arc<Analysis>, jobs: Vec<Job>, opts: DiffOptions, st: State) -> Option<BufferInfo> {
+fn make(source: Source, a: Arc<Analysis>, jobs: Vec<Job>, opts: DiffOptions, st: State, outside: Vec<(String, FileSpec)>) -> Option<BufferInfo> {
     let by_path: HashMap<&str, &Job> = jobs.iter().map(|j| (j.path.as_str(), j)).collect();
     let needs_all = matches!(source, Source::Search(_));
     // First the picks that need no text, so only their files are loaded.
@@ -263,7 +268,32 @@ fn make(source: Source, a: Arc<Analysis>, jobs: Vec<Job>, opts: DiffOptions, st:
         })
         .collect();
     let list = if needs_all { picks(&source, &a, &texts, &st) } else { pre };
-    if list.is_empty() {
+    // Callers: unchanged files that use the name, after the analysis' files.
+    let mut texts = texts;
+    let mut extra_reviews: Vec<fastdiff_review::FileReview> = Vec::new();
+    let mut outside_hits: Vec<(usize, u32)> = Vec::new();
+    if let Source::Callers(name) = &source {
+        let re = regex::Regex::new(&format!(r"\b{}\b", regex::escape(name))).ok();
+        let found: Vec<(String, TextFile, Vec<u32>)> = outside
+            .par_iter()
+            .filter_map(|(path, spec)| {
+                let re = re.as_ref()?;
+                let t = load(spec)?;
+                if !re.is_match(t.text()) {
+                    return None;
+                }
+                let lines: Vec<u32> = (0..t.line_count()).filter(|&l| re.is_match(t.line(l))).take(20).collect();
+                Some((path.clone(), t, lines))
+            })
+            .collect();
+        for (path, t, lines) in found.into_iter().take(40) {
+            let f = texts.len();
+            texts.push([None, Some(t)]);
+            extra_reviews.push(fastdiff_review::FileReview { path, ..Default::default() });
+            outside_hits.extend(lines.into_iter().map(|l| (f, l)));
+        }
+    }
+    if list.is_empty() && outside_hits.is_empty() {
         return None;
     }
     let empty_t = TextFile::empty();
@@ -281,15 +311,28 @@ fn make(source: Source, a: Arc<Analysis>, jobs: Vec<Job>, opts: DiffOptions, st:
         let title = if p.symbol.is_empty() { path.clone() } else { format!("{path} › {}", p.symbol) };
         excerpts.push(Excerpt { file: p.file, old, new, title, why: p.why, role: Role::Changed, note: p.note });
     }
+    let n_files = a.files.len();
+    for (f, l) in outside_hits {
+        let t = texts[f][1].as_ref().map_or(0, |t| t.line_count());
+        let items = texts[f][1].as_ref().map(|t| items_for(&extra_reviews[f - n_files].path, t)).unwrap_or_default();
+        let it = items.iter().filter(|it| it.lines.start <= l && l < it.lines.end).min_by_key(|it| it.lines.end - it.lines.start);
+        let path = extra_reviews[f - n_files].path.clone();
+        let title = match it {
+            Some(it) => format!("{path} › {}", it.name),
+            None => path,
+        };
+        let r = l.saturating_sub(2)..(l + 3).min(t);
+        excerpts.push(Excerpt { file: f, old: 0..0, new: r, title, why: "uses it · not in the change".into(), role: Role::Outside, note: None });
+    }
     let excerpts = merge(excerpts);
     let refs: Vec<[Option<&TextFile>; 2]> = texts.iter().map(|t| [t[0].as_ref(), t[1].as_ref()]).collect();
-    let reviews: Vec<&fastdiff_review::FileReview> = a.files.iter().collect();
+    let reviews: Vec<&fastdiff_review::FileReview> = a.files.iter().chain(extra_reviews.iter()).collect();
     let built = build(excerpts, &refs, &reviews);
     let title = match &source {
         Source::Group(i) => a.groups.get(*i).map_or_else(|| source.title(), |g| g.title.clone()),
         _ => source.title(),
     };
-    Some(BufferInfo { built, paths: a.files.iter().map(|f| f.path.clone()).collect(), title, source })
+    Some(BufferInfo { built, paths: a.files.iter().chain(extra_reviews.iter()).map(|f| f.path.clone()).collect(), title, source })
 }
 
 /// The file whose type sets the syntax colors: the one all excerpts share, if they do.
@@ -351,6 +394,7 @@ impl Workspace {
         };
         let review = tree.read(cx).review.clone();
         review.update(cx, |r, cx| r.ensure_analysis(cx));
+        let outside = if matches!(source, Source::Callers(_)) { tree.read(cx).unchanged_files() } else { Vec::new() };
         cx.spawn_in(window, async move |this, cx| {
             let mut waited = 0;
             let analysis = loop {
@@ -371,7 +415,7 @@ impl Workspace {
                 })
                 .ok()??;
             let src = source.clone();
-            let info = cx.background_executor().spawn(async move { make(src, analysis, jobs, opts, st) }).await;
+            let info = cx.background_executor().spawn(async move { make(src, analysis, jobs, opts, st, outside) }).await;
             this.update_in(cx, |w, window, cx| match info {
                 Some(info) => w.add_buffer_tab(&tree, review.clone(), info, window, cx),
                 None => window.push_notification(source.empty(), cx),
