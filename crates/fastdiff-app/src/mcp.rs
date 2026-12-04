@@ -263,6 +263,21 @@ fn server_info() -> ServerInfo {
         ),
         tool("get_view", "What the user sees", text::GET_VIEW, true, json!({"type": "object", "properties": {}})),
         tool(
+            "goto",
+            "Go to a line, annotation or bookmark",
+            text::GOTO,
+            false,
+            json!({"type": "object", "properties": {
+                "file": {"type": "string", "description": "A file on disk (absolute, or relative to cwd)."},
+                "line": {"type": "integer", "minimum": 1, "description": "With file: the line (default 1)."},
+                "side": {"type": "string", "enum": ["old", "new"], "description": "With file: \"old\" for a line of the old version."},
+                "cwd": {"type": "string"},
+                "annotation": {"type": "integer", "description": "An annotation id (from add_annotations or list_annotations)."},
+                "bookmark": {"type": "string", "description": "A bookmark by name (exact, else the only one containing it) or id."},
+                "new_tab": {"type": "boolean", "description": "Open it in a tab of its own."}
+            }}),
+        ),
+        tool(
             "show_tour",
             "Start a tour",
             text::SHOW_TOUR,
@@ -480,6 +495,7 @@ pub(crate) fn call_tool(name: &str, args: &Value, cx: &mut App) -> Result<ToolRe
                     Ok(ToolResult::Ok(format!("Showing {}", path.display())))
                 }
                 "get_view" => Ok(ToolResult::Json(ws.read(cx).view_info(cx))),
+                "goto" => goto(&args, ws, window, cx),
                 "show_tour" => {
                     let topic = s(&args, "topic").ok_or("topic is required")?;
                     let shown = ws.update(cx, |w, cx| w.start_tour(&topic, u(&args, "step"), window, cx));
@@ -494,7 +510,7 @@ pub(crate) fn call_tool(name: &str, args: &Value, cx: &mut App) -> Result<ToolRe
             match result {
                 Some(Err(e)) if e.is_empty() => annotation_call(name, &args, cx),
                 Some(r) => r,
-                None if matches!(name, "show_diff" | "show_file" | "get_view" | "show_tour") => Err("No fastdiff window is open.".into()),
+                None if matches!(name, "show_diff" | "show_file" | "get_view" | "show_tour" | "goto") => Err("No fastdiff window is open.".into()),
                 None => annotation_call(name, &args, cx),
             }
         }
@@ -553,6 +569,60 @@ fn show_diff(args: &Value, ws: &gpui::Entity<Workspace>, window: &mut gpui::Wind
     window.activate_window();
     let title = ws.read(cx).active_title();
     Ok(ToolResult::Ok(format!("Showing {title}{note}")))
+}
+
+/// `goto`: exactly one of file (+ line, side), annotation or bookmark.
+fn goto(args: &Value, ws: &gpui::Entity<Workspace>, window: &mut gpui::Window, cx: &mut App) -> Result<ToolResult, String> {
+    let new_tab = b(args, "new_tab");
+    let given = [args.get("file").is_some(), args.get("annotation").is_some(), args.get("bookmark").is_some()];
+    if given.iter().filter(|&&g| g).count() != 1 {
+        return Err("give exactly one of file, annotation, bookmark".into());
+    }
+    let shown = if let Some(file) = s(args, "file") {
+        let path = abs(&file, &cwd(args));
+        if !path.is_file() {
+            return Err(format!("no such file: {}", path.display()));
+        }
+        let side = s(args, "side").map(|v| v.parse::<Side>().map_err(|e| e.to_string())).transpose()?;
+        let line = u(args, "line").unwrap_or(1).max(1);
+        let title = ws.update(cx, |w, cx| w.goto_location(&path, side, line, new_tab, window, cx));
+        format!("Showing {}:{line} in {title}", path.display())
+    } else if let Some(id) = args.get("annotation").and_then(Value::as_i64) {
+        let store = annotations::store(cx).ok_or("the annotation database is not available")?;
+        let a = store.get(id).map_err(|e| e.to_string())?.ok_or(format!("no annotation {id}"))?;
+        let title = ws.update(cx, |w, cx| {
+            w.goto_annotation(&a, new_tab, window, cx);
+            w.active_title()
+        });
+        format!("Showing annotation {id} ({}:{}) in {title}", a.path.display(), a.line)
+    } else {
+        let want = args.get("bookmark").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default();
+        let all = state::bookmarks(cx).to_vec();
+        let lower = want.to_lowercase();
+        let found = all
+            .iter()
+            .find(|b| b.name == want || b.id.to_string() == want)
+            .or_else(|| {
+                let hits: Vec<_> = all.iter().filter(|b| b.name.to_lowercase().contains(&lower)).collect();
+                (hits.len() == 1).then(|| hits[0])
+            })
+            .cloned();
+        let Some(bm) = found else {
+            let names: Vec<_> = all.iter().map(|b| format!("{} (id {})", b.name, b.id)).collect();
+            return Err(if names.is_empty() {
+                "there are no bookmarks".into()
+            } else {
+                format!("no single bookmark matches {want:?}; bookmarks: {}", names.join(", "))
+            });
+        };
+        let title = ws.update(cx, |w, cx| {
+            w.goto_bookmark(&bm, window, cx);
+            w.active_title()
+        });
+        format!("Showing bookmark {} in {title}", bm.name)
+    };
+    window.activate_window();
+    Ok(ToolResult::Ok(shown))
 }
 
 fn kind(args: &Value) -> Result<Option<Kind>, String> {
@@ -691,6 +761,7 @@ mod tests {
                 "show_diff",
                 "show_file",
                 "get_view",
+                "goto",
                 "show_tour",
                 "add_annotations",
                 "list_annotations",

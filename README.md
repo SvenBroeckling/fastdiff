@@ -102,7 +102,8 @@ it on a loopback address.
 | `diff` | a unified diff as text, or with `stat` the changed files with line counts; `paths` as on the command line, `files` for a subset |
 | `show_diff` | opens a comparison in the window, optionally limited to `files`, with the cursor on a `file` and `line` |
 | `show_file` | shows one file at a line (in a git repository with its changes against HEAD) |
-| `get_view` | what the user looks at: tabs, file, cursor line, selection, the running tour |
+| `get_view` | what the user looks at: tabs, file, cursor line, selection, the running tour, the bookmarks |
+| `goto` | moves the view to a file and line, an annotation (by id) or a bookmark (by name) |
 | `show_tour` | starts the tour of a topic, optionally at a step |
 | `add_annotations` | notes on lines, with kind (explanation, issue, suggestion, question, note), topic and author; `tour: true` makes them the steps of a tour |
 | `list_annotations`, `update_annotation`, `delete_annotations` | read, change, resolve and remove notes |
@@ -222,6 +223,7 @@ The bundled themes and their licenses are listed in
 | Alt+N / Alt+Shift+N | next / previous annotation |
 | F2 / Shift+F2 | next / previous issue in the gutter |
 | Alt+Enter (vim `g.`), click on an icon | the gutter items of the line |
+| vim `K` | the annotations of the line |
 | Alt+. / Alt+,, Esc | next / previous tour step, close the tour |
 | ↑ ↓ ← →, Home / End, Ctrl+← / → | move the cursor in a file comparison |
 | Shift+↑ / ↓, Shift+Page Up / Down | select lines (Ctrl+C copies them) |

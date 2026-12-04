@@ -278,6 +278,14 @@ impl TreeView {
 
     /// Select `path` and show `line` (pane, line) if given, as soon as the scan has found it.
     pub fn reveal(&mut self, path: String, line: Option<(usize, u32)>, cx: &mut Context<Self>) {
+        // A file the agent's subset hides joins the subset instead of staying hidden.
+        if let Some(only) = &mut self.only {
+            let under = |p: &str, dir: &str| p.len() > dir.len() && p.starts_with(dir) && p.as_bytes()[dir.len()] == b'/';
+            if !only.iter().any(|e| path == *e || under(&path, e)) {
+                only.push(path.clone());
+                self.rebuild_rows();
+            }
+        }
         self.pending_reveal = Some((path, line));
         self.try_reveal(cx);
     }

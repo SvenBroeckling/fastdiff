@@ -21,6 +21,8 @@ hidden\" and can show all again. `file` and `line` (and `side`) put the cursor o
 - `get_view` tells you what the user is looking at: tab, file, cursor line, selected lines. Call \
 it before you explain \"this\" or \"here\".
 - Showing a comparison that is already open switches to its tab instead of opening another.
+- `goto` moves the view to a line of a file, to an annotation (by id) or to a bookmark (by \
+name); use it to point at something while you talk about it. `get_view` lists the bookmarks.
 
 Explaining with annotations
 - `add_annotations` puts notes on lines: `file` (absolute, or relative to `cwd`), `line` \
@@ -61,13 +63,17 @@ pub const SHOW_DIFF: &str = "Open a comparison in the fastdiff window and bring 
 pub const SHOW_FILE: &str = "Show one file in fastdiff at a line: in a git repository its changes \
 against HEAD, else the file on its own.";
 
+pub const GOTO: &str = "Move the fastdiff window to a place: a `file` and `line` (and `side`), an \
+`annotation` id, or a `bookmark` (name or id). Uses an open comparison that has the file, else \
+shows the file on its own. `new_tab` opens it in a tab of its own.";
+
 pub const SHOW_TOUR: &str = "Start the tour of a topic in fastdiff: a card on the right shows one \
 note at a time with Back and Next and moves the view to each step's line. The notes need steps \
 (`add_annotations` with `tour: true`). Open the comparison with `show_diff` first so the steps \
 show in their diff.";
 
 pub const GET_VIEW: &str = "What the user is looking at in fastdiff: the tabs, the active \
-comparison, the file and cursor line, and the selected lines.";
+comparison, the file and cursor line, the selected lines, a running tour and the bookmarks.";
 
 pub const ADD_ANNOTATIONS: &str = "Attach notes to lines of files; fastdiff shows them next to \
 the lines and in its annotation list. Each note: `file`, `line` (1-based), optional `end_line`, \

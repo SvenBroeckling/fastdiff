@@ -1042,6 +1042,17 @@ impl FileDiffView {
         self.gutter_menu(items, window, cx);
     }
 
+    /// Vim K: the annotation dialog of the cursor line, with its notes.
+    fn line_annotations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.selection else { return };
+        let has_notes = self.items_at_row(sel.head as usize).iter().any(|i| matches!(i.kind, GutterKind::Note(_)));
+        if !has_notes {
+            window.push_notification("No annotations on this line.", cx);
+            return;
+        }
+        self.annotate(window, cx);
+    }
+
     /// F2 / Shift+F2: the next / previous problem in the gutter; without problems, the next
     /// item of any kind.
     fn step_problem(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2546,6 +2557,7 @@ impl Render for FileDiffView {
             .on_action(cx.listener(|this, _: &NextProblem, window, cx| this.step_problem(false, window, cx)))
             .on_action(cx.listener(|this, _: &PrevProblem, window, cx| this.step_problem(true, window, cx)))
             .on_action(cx.listener(|this, _: &LineItems, window, cx| this.line_items(window, cx)))
+            .on_action(cx.listener(|this, _: &LineAnnotations, window, cx| this.line_annotations(window, cx)))
             .on_action(cx.listener(|this, _: &PrevAnnotation, _, cx| this.step_note(true, cx)))
             .on_action(cx.listener(|this, _: &JumpForward, _, cx| this.jump_back(true, cx)))
             .child(self.render_toolbar(cx))

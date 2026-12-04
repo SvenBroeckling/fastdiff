@@ -78,6 +78,7 @@ pub fn build(cx: &App) -> Vec<Menu> {
             MenuItem::action("Next Problem", NextProblem),
             MenuItem::action("Previous Problem", PrevProblem),
             MenuItem::action("Gutter Items of This Line…", LineItems),
+            MenuItem::action("Annotations of This Line…", LineAnnotations),
             MenuItem::separator(),
             MenuItem::action("Vim Mode", ToggleVim).checked(vim),
         ]),

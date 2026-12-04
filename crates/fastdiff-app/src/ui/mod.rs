@@ -419,9 +419,14 @@ impl Workspace {
         let tour = self.tour.as_ref().map(|t| {
             serde_json::json!({ "topic": t.topic, "step": t.index + 1, "steps": t.steps.len(), "annotation": t.current().map(|a| a.id) })
         });
+        let bookmarks: Vec<_> = state::bookmarks(cx)
+            .iter()
+            .map(|b| serde_json::json!({ "id": b.id, "name": b.name, "file": b.file, "line": b.line + 1 }))
+            .collect();
         serde_json::json!({
             "tabs": tabs,
             "tour": tour,
+            "bookmarks": bookmarks,
             "comparison": tree,
             "file": self.active_file_view(cx).map(|f| f.read(cx).view_info()),
         })
@@ -443,6 +448,37 @@ impl Workspace {
     /// Show annotation `a`: in an open comparison that has its file, else on its own
     /// (`new_tab`: in a tab of its own).
     pub fn goto_annotation(&mut self, a: &fastdiff_annotations::Annotation, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_location(&a.path, a.side, a.line, new_tab, window, cx);
+    }
+
+    /// Show `path` (absolute, on disk) at `line` (1-based) on `side`: in an open comparison that
+    /// has the file, else on its own. Returns the title of the tab it shows in.
+    pub fn goto_location(
+        &mut self,
+        path: &std::path::Path,
+        side: Option<fastdiff_annotations::Side>,
+        line: u32,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let a = fastdiff_annotations::Annotation {
+            id: 0,
+            path: fastdiff_annotations::normalize_path(path).unwrap_or_else(|_| path.to_path_buf()),
+            side,
+            line,
+            end_line: line,
+            anchor: String::new(),
+            body: String::new(),
+            kind: Default::default(),
+            author: String::new(),
+            topic: None,
+            created: 0,
+            updated: 0,
+            resolved: false,
+            step: None,
+        };
+        let a = &a;
         let line = a.line.saturating_sub(1);
         // The active comparison first, then the other tabs.
         let mut order: Vec<usize> = (0..self.tabs.len()).collect();
@@ -473,9 +509,10 @@ impl Workspace {
                     }
                 });
             }
-            return;
+            return self.active_title();
         }
         self.show_file(&a.path, Some(line), window, cx);
+        self.active_title()
     }
 
     /// One file on its own at `line` (0-based): in a git repository its changes against HEAD
@@ -1635,6 +1672,17 @@ mod ui_tests {
         cx.run_until_parked();
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
         cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        // Vim K: the annotations of the line, nothing on a line without notes.
+        cx.simulate_keystrokes("shift-k");
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)), "K opens the notes of the line");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("g g");
+        cx.simulate_keystrokes("shift-k");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)), "no notes, no dialog");
         let _ = store.delete_where(&fastdiff_annotations::Filter { topic: Some("gutter-test".into()), include_resolved: true, ..Default::default() });
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1685,6 +1733,75 @@ mod ui_tests {
         cx.simulate_keystrokes("escape");
         assert_eq!(here(cx).0, None, "Esc closes the tour");
         call(cx, "delete_annotations", serde_json::json!({ "topic": "tour-test" })).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn agents_go_to_lines_notes_and_bookmarks(cx: &mut TestAppContext) {
+        let files = [("x.rs", "a\nb\nc\nd\n", "a\nB\nc\nd\n"), ("y.rs", "1\n2\n3\n", "1\n2\nthree\n")];
+        let (ws, cx, dir) = tree_workspace(cx, "goto", &files, false);
+        let call = |cx: &mut VisualTestContext, args: serde_json::Value| {
+            let r = std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool("goto", &args, cx));
+            cx.run_until_parked();
+            r
+        };
+        let here = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let w = ws.read(cx);
+                let line = w.active_file_view(cx).and_then(|f| f.read(cx).cursor_location().map(|c| c.1));
+                let file = w.active_tree().and_then(|t| t.read(cx).here(cx)).map(|h| h.0);
+                (w.tabs.len(), file, line)
+            })
+        };
+        let b = dir.join("b");
+        // A file and line of the open comparison: no new tab.
+        call(cx, serde_json::json!({ "cwd": b, "file": "y.rs", "line": 3 })).unwrap();
+        assert_eq!(here(cx), (1, Some("y.rs".into()), Some(2)));
+        // An annotation by id.
+        let added = std::ops::DerefMut::deref_mut(cx).update(|cx| {
+            crate::mcp::call_tool(
+                "add_annotations",
+                &serde_json::json!({ "cwd": b, "topic": "goto-test", "notes": [{ "file": "x.rs", "line": 4, "body": "Here." }] }),
+                cx,
+            )
+        });
+        let Ok(fastdiff_mcp::ToolResult::Json(ids)) = added else { panic!("{added:?}") };
+        call(cx, serde_json::json!({ "annotation": ids["ids"][0] })).unwrap();
+        assert_eq!(here(cx), (1, Some("x.rs".into()), Some(3)));
+        // Errors: nothing or two targets, a missing file, an unknown bookmark.
+        assert!(call(cx, serde_json::json!({})).is_err());
+        assert!(call(cx, serde_json::json!({ "cwd": b, "file": "x.rs", "annotation": 1 })).is_err());
+        assert!(call(cx, serde_json::json!({ "cwd": b, "file": "nope.rs" })).is_err());
+        let none = call(cx, serde_json::json!({ "bookmark": "nothing" })).unwrap_err();
+        assert!(none.contains("bookmark"), "{none}");
+        // A bookmark by part of its name: opens its comparison at its line.
+        let origin = crate::config::Origin {
+            paths: vec![dir.join("a").display().to_string(), b.display().to_string()],
+            repo: None,
+            cached: false,
+        };
+        cx.update(|_, cx| {
+            state::update_bookmarks(cx, |v| {
+                v.push(crate::config::Bookmark {
+                    id: 4242,
+                    name: "Goto test mark".into(),
+                    origin,
+                    file: Some("y.rs".into()),
+                    pane: 1,
+                    line: 1,
+                    mark: None,
+                })
+            })
+        });
+        let r = call(cx, serde_json::json!({ "bookmark": "goto test" })).unwrap();
+        assert!(matches!(&r, fastdiff_mcp::ToolResult::Ok(t) if t.starts_with("Showing bookmark Goto test mark")), "{r:?}");
+        cx.run_until_parked();
+        let (tabs, file, line) = here(cx);
+        assert_eq!((tabs, file.as_deref(), line), (2, Some("y.rs"), Some(1)));
+        cx.update(|_, cx| state::update_bookmarks(cx, |v| v.retain(|b| b.id != 4242)));
+        std::ops::DerefMut::deref_mut(cx)
+            .update(|cx| crate::mcp::call_tool("delete_annotations", &serde_json::json!({ "topic": "goto-test" }), cx))
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
