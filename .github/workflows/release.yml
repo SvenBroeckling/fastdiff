@@ -27,13 +27,15 @@ jobs:
             echo "release $TAG exists"
             exit 0
           fi
-          cat > notes.md <<EOF
-          fastdiff $TAG.
-
-          - **Linux:** \`fastdiff-*-x86_64.AppImage\` (make it executable and run it) or \`fastdiff-*-x86_64-linux.tar.gz\`, glibc 2.35 or newer
-          - **Debian / Ubuntu:** \`fastdiff_*~debian*.deb\` for Debian stable, \`fastdiff_*~ubuntu*.deb\` for the current Ubuntu LTS, install with \`sudo apt install ./fastdiff_*.deb\`
-          - **Windows:** \`fastdiff-*-x86_64-windows.zip\`, unpack and run \`fastdiff.exe\`
-          EOF
+          # The release text: this version's section of CHANGELOG.md, then the downloads.
+          gh api "repos/$GH_REPO/contents/CHANGELOG.md?ref=$TAG" -H 'Accept: application/vnd.github.raw' > changelog.md || : > changelog.md
+          {
+            awk -v v="${TAG#v}" '/^## /{p = ($2 == v); if (p) print "## Changes in " v; next} p' changelog.md
+            printf '\n## Downloads\n\n'
+            echo '- **Linux:** `fastdiff-*-x86_64.AppImage` (make it executable and run it) or `fastdiff-*-x86_64-linux.tar.gz`, glibc 2.35 or newer'
+            echo '- **Debian / Ubuntu:** `fastdiff_*~debian*.deb` for Debian stable, `fastdiff_*~ubuntu*.deb` for the current Ubuntu LTS, install with `sudo apt install ./fastdiff_*.deb`'
+            echo '- **Windows:** `fastdiff-*-x86_64-windows.zip`, unpack and run `fastdiff.exe`'
+          } > notes.md
           gh release create "$TAG" --verify-tag --title "fastdiff ${TAG#v}" --notes-file notes.md
 
   build:

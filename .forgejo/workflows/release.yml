@@ -28,7 +28,17 @@ jobs:
           auth="Authorization: token $TOKEN"
           json=$(curl -fsS -H "$auth" "$API/releases/tags/$TAG" || true)
           if [ -z "$json" ]; then
-            body="fastdiff $TAG.\n\n- **Linux:** \`fastdiff-*-x86_64.AppImage\` (make it executable and run it) or \`fastdiff-*-x86_64-linux.tar.gz\`, glibc 2.35 or newer\n- **Debian / Ubuntu:** \`fastdiff_*~debian*.deb\` for Debian stable, \`fastdiff_*~ubuntu*.deb\` for the current Ubuntu LTS, install with \`sudo apt install ./fastdiff_*.deb\`\n- **Windows:** \`fastdiff-*-x86_64-windows.zip\`, unpack and run \`fastdiff.exe\`"
+            # The release text: this version's section of CHANGELOG.md, then the downloads.
+            curl -fsS -H "$auth" "$API/raw/CHANGELOG.md?ref=$TAG" -o changelog.md || : > changelog.md
+            {
+              awk -v v="${TAG#v}" '/^## /{p = ($2 == v); if (p) print "## Changes in " v; next} p' changelog.md
+              printf '\n## Downloads\n\n'
+              echo '- **Linux:** `fastdiff-*-x86_64.AppImage` (make it executable and run it) or `fastdiff-*-x86_64-linux.tar.gz`, glibc 2.35 or newer'
+              echo '- **Debian / Ubuntu:** `fastdiff_*~debian*.deb` for Debian stable, `fastdiff_*~ubuntu*.deb` for the current Ubuntu LTS, install with `sudo apt install ./fastdiff_*.deb`'
+              echo '- **Windows:** `fastdiff-*-x86_64-windows.zip`, unpack and run `fastdiff.exe`'
+            } > notes.md
+            # JSON string: escape backslashes, quotes and tabs, join the lines with \n.
+            body=$(sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' notes.md | awk '{printf "%s\\n", $0}')
             json=$(curl -fsS -X POST -H "$auth" -H 'Content-Type: application/json' \
               -d "{\"tag_name\":\"$TAG\",\"name\":\"fastdiff ${TAG#v}\",\"body\":\"$body\"}" "$API/releases")
           fi

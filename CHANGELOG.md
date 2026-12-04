@@ -1,0 +1,110 @@
+# Changelog
+
+All notable changes to fastdiff. The downloads are on the release pages of [Forgejo](https://lorebase.eu/sven/fastdiff/releases) and GitHub.
+
+## 0.2.1 (2026-12-04)
+
+### Review mode
+- **Review mode** (Ctrl+Shift+R, Review menu, Alt+R) tracks which changed lines you have actually read: on screen long enough while you use the window, at a pace you set (Skim, Normal, Careful). Off by default. A dialog explains how it counts the first time; Review › Coverage… shows it again with the numbers.
+- Coverage per file and folder as rings in the file list, "N % read" in the toolbar, a state lane beside the line numbers. Dim Read Lines fades what you have read.
+- `x` confirms a unit as checked, `?` and `!` flag a line as unclear or worrying. Finish Round, Since Last Round, Mark Rest as Read, **Clear Coverage…** and Discard Review… are in the Review menu. The state is stored per comparison, so a review continues tomorrow, from the command line or by an agent.
+- **Overview**: size and reading time, groups of code that belong together with their risk, findings, the noise set aside (moves, renames, formatting, generated files), changed symbols and an agent's guide.
+- **Buffers** stack excerpts of many files into one view: Unread, Flagged, Findings, Since Last Round, Pinboard, Symbol at Cursor, Callers of Symbol at Cursor. Ctrl+Shift+F searches the changed lines.
+- Reading orders (tree, dependencies, groups, an agent's chapters, tests first or last, risk), Review › Show filters, focus mode (Ctrl+Alt+F), next / previous unread (Alt+U).
+- Names the change added, changed or removed are underlined in green, blue and red. A long function's first line stays at the top of the pane. Alt+F12 peeks at a definition; Review › Trail… lists where definitions led.
+- Findings without an LLM: weakened tests, swallowed errors, placeholders, unused new code, near-duplicates, removed names still in use, changed signatures, new dependencies, CI and permission changes, `unsafe`, external commands, SQL built from strings, broken patterns in systematic changes.
+- Review › Which Commit Changed This Line?, Edit › Compare Selection with Clipboard.
+- **Report**: Review › Save Report… and Copy Report as Markdown, for a pull request.
+
+### Command line and agents (MCP)
+- `fastdiff --review-status` and `--review-report` read the review without a window.
+- New MCP tools `get_review`, `get_review_report` and `set_review_guide`; `show_diff` takes `review: true`; `diff` counts as reading for the agent, kept apart from your coverage. New prompts `guide` and `catch_up`.
+- Topics and tours belong to a project, so the same topic in two repositories stays separate.
+- A tour shows a loading hint while the agent prepares it.
+
+### Fixes
+- Alt+B and Alt+H opened the wrong menus.
+- After a file filter or a new buffer the keyboard focus could be lost.
+- The first changed file did not open when it was inside new folders.
+- Long paths in file headers are shortened to the parts that tell the sides apart; the annotation list shows paths inside the project.
+
+### Releases
+- The GitHub mirror builds and attaches the same release files as Forgejo.
+
+## 0.2.0 (2026-12-04)
+
+### AI agents (MCP)
+- **Local MCP server**: agents connect over stdio with `fastdiff --mcp`, which starts fastdiff if it is not running. It is on by default. An HTTP server without login is optional (Settings › MCP).
+- **Tools**: `diff`, `show_diff`, `show_file`, `get_view`, `goto`, `show_tour` and tools to add, list, update and delete annotations. **Prompts**: review, explain, tour.
+- Agents can limit the file list to the files they talk about. The list then says "N files hidden by the agent", and Show all brings back the rest.
+- `goto` moves the view to a file and line, to an annotation or to a bookmark.
+
+### Annotations
+- Notes on lines, written by agents or by you (Ctrl+Shift+M). They are stored in a local SQLite database and find their line again after edits.
+- Each note shows its gist inline, its full text in a panel for the cursor line, and a badge in the file list. All notes are in a list (Ctrl+Shift+A). Alt+N / Alt+Shift+N go to the next or previous note, and vim `K` opens the notes of the line.
+- **Tours**: an agent can put notes in order. A card on the right then shows one note at a time with Back and Next (Alt+. / Alt+,), and the view moves to each step. Esc closes the card, and View › Tours… starts a tour again.
+
+### Gutter, palette, help
+- **Gutter icon lane** for annotations and bookmarks. A fold shows what it hides, and the overview strip has ticks. Hover shows a list; a click, Alt+Enter or vim `g.` opens the items of a line. F2 / Shift+F2 step through problems.
+- **Command palette** (Ctrl+Shift+P) with every menu command and its key.
+- `fastdiff --help` covers git setup, agents (MCP), files, environment and exit status.
+
+### Tabs and navigation
+- Folder and git comparisons keep their file list in a sidebar next to all their tabs. The comparison's own tab previews the selection. Ctrl+Enter or a middle click opens a file in a tab of its own.
+- J / K and Ctrl+Up/Down in the file list scroll the comparison.
+- Tabs: a middle click closes a tab, and drag and drop reorders them. Closing the last tab leaves a new comparison instead of closing the window.
+- **Vim command line** on `:` with history: `:q`, `:wq`, `:x`, `:w`, `:qa`, `:{line}`, `:$`, `:tabnew`, `:tabn`, `:tabp`, `:e!`, `:noh`, `:set wrap`, `:help`.
+- gD / Ctrl+F12 go to a definition in a new tab. Ctrl+Enter in Go to file, Find and the list of definitions opens a new tab.
+- Menu mnemonics Alt+F/E/V/B/H. The F1 help filters as you type. Esc closes dialogs reliably.
+
+## 0.1.3 (2026-12-04)
+
+- **Go to definition without a language server**: F12, Ctrl+click or vim `gd` on a name.
+  - Local variables and parameters jump to their definition in the enclosing scope; otherwise the definitions of the file (functions, types, constants, …).
+  - In folder and git comparisons, the other files of the same side are searched too; the hit opens at its line.
+  - Several hits open a list to pick from, nearby files first.
+  - Rust, Python, Go, JavaScript, TypeScript, C, C++, C#, Java, Ruby, PHP, Lua, Swift and Elixir. It matches by name, so a common method name can have several hits.
+- **Back and forward** after go to definition: Alt+← / Alt+→ (vim: Ctrl+O / Ctrl+I), across files too.
+
+## 0.1.2 (2026-12-03)
+
+- **Alt+1** moves the focus between the file list and the comparison.
+- **One click on a folder's chevron** opens or closes it.
+- **Middle click on a file** opens it in a new tab (in the background, next to the current one).
+- **Vim Ctrl+W h/l/w** also moves between the file list and the comparison.
+
+## 0.1.1 (2026-12-03)
+
+- **Cursor in file comparisons:** arrows, Home/End, Ctrl+←/→, Page Up/Down. Shift+↑/↓ selects lines (Ctrl+C copies them), Ctrl+↑/↓ scrolls without moving the cursor.
+- **Vim keys** (optional, Settings › Keyboard or Edit › Vim Mode): `hjkl`, `w b e`, `0 ^ $`, `gg G`, Ctrl+D/U/F/B, `]c [c` for changes, `/ ?` with `n N`, `* #` for the word under the cursor, `V` and `y`, `m{a-z}` marks (saved as bookmarks) and `'{a-z}` to jump back, `gt gT`, Ctrl+W h/l, `zR zM` in the file tree.
+- **Find** in both files (Ctrl+F, F3 / Shift+F3) with highlighted matches.
+- **Go to file** (Ctrl+P) with fuzzy search in folder and git comparisons.
+- **Line wrapping** (Alt+Z or the Wrap button, also a setting).
+- **Expand all / collapse all** folders in the tree (buttons, Ctrl+Shift+] / Ctrl+Shift+[).
+- **New toolbars with icons:** the tree options sit right-aligned; the file view groups navigation, view and ignore options and wraps when the window is narrow.
+- The translucent background now also works in the main window, not only in the settings dialog.
+- File names stay visible in a narrow file tree.
+- The debs are stripped (16 MB instead of 46 MB).
+
+## 0.1.0 (2026-12-03)
+
+First release of fastdiff, a fast diff tool for files, folders and git revisions in the spirit of Meld, written in Rust on GPUI (no GTK).
+
+### Compare
+
+- Files with 2 or 3 panes, side by side or inline; changes within lines highlighted, syntax colored with tree-sitter
+- Folders: streaming tree or flat list with +/− line counts, rename detection, file filter
+- Git revisions: `fastdiff main..feature`, `main...feature`, `HEAD~3`, `--cached`, or plain `fastdiff` for uncommitted changes; identical subtrees are skipped by tree id
+- Headless `--brief`, `--stat` and `--json` with diff-style exit codes; works as git difftool
+
+### Interface
+
+- Main menu, recent comparisons, named bookmarks on files and lines
+- Settings dialog, 50+ color themes (Catppuccin, Dracula, Nord, Rosé Pine, GitHub, Kanagawa, Tokyo Night, Gruvbox, Solarized …), zoom with Ctrl+wheel
+- Translucent blurred window on compositors with blur support
+
+### Speed
+
+Release build, ComfyUI repository: `--stat v0.3.0..HEAD` (1347 files) 0.50 s vs 1.66 s for `git diff --stat`; two 1M-line files in 0.5 s vs 1.0 s for GNU diff.
+
+Not included yet: editing and merging, hg/svn.
