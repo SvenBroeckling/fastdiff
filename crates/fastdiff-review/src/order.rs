@@ -270,9 +270,28 @@ pub fn groups_with(a: &Analysis, flags: &[Vec<UnitFlags>]) -> Vec<Group> {
         }
         x
     }
+    // Names that link half the change (`new`, `line`, a field every function reads) say nothing
+    // about what belongs together: such edges don't join groups.
+    let mut defined: HashMap<&str, usize> = HashMap::new();
+    let mut used: HashMap<&str, usize> = HashMap::new();
+    for i in 0..n {
+        for d in &unit(a, g.nodes[i]).defines {
+            *defined.entry(d.as_str()).or_default() += 1;
+        }
+        for &(_, name) in &g.uses[i] {
+            *used.entry(name).or_default() += 1;
+        }
+    }
+    let max_users = (n / 25).max(8);
+    let telling = |name: &str| {
+        name.chars().count() > 2
+            && !GENERIC.contains(&name)
+            && defined.get(name).copied().unwrap_or(0) <= 2
+            && used.get(name).copied().unwrap_or(0) <= max_users
+    };
     for i in (0..n).filter(|&i| !noise(i)) {
-        for &(b, _) in &g.uses[i] {
-            if !noise(b) {
+        for &(b, name) in &g.uses[i] {
+            if !noise(b) && telling(name) {
                 let (x, y) = (find(&mut parent, i), find(&mut parent, b));
                 parent[x.max(y)] = x.min(y);
             }
@@ -289,9 +308,45 @@ pub fn groups_with(a: &Analysis, flags: &[Vec<UnitFlags>]) -> Vec<Group> {
         comps[k].push(i);
     }
 
+    // A group much larger than one sitting tells nothing either: its units go back to their
+    // files. Units that joined nothing: one group per file, so the list stays short.
+    let comps: Vec<Vec<usize>> = comps
+        .into_iter()
+        .flat_map(|c| if c.len() > MAX_GROUP { c.into_iter().map(|i| vec![i]).collect() } else { vec![c] })
+        .collect();
+    let mut singles: HashMap<u32, usize> = HashMap::new();
+    let mut merged: Vec<Vec<usize>> = Vec::new();
+    for c in comps {
+        if c.len() == 1 {
+            let f = g.nodes[c[0]].0;
+            match singles.get(&f) {
+                Some(&k) => merged[k].push(c[0]),
+                None => {
+                    singles.insert(f, merged.len());
+                    merged.push(c);
+                }
+            }
+        } else {
+            merged.push(c);
+        }
+    }
+    let lone: std::collections::HashSet<usize> = singles.values().copied().collect();
+    let comps = merged;
+
     let mut out: Vec<Group> = comps
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(ci, c)| (lone.contains(&ci) && c.len() > 1, c))
+        .map(|(by_file, c)| {
+            if by_file {
+                let f = g.nodes[c[0]].0;
+                return Group {
+                    title: format!("{}: {} changes", short_path(a, f), c.len()),
+                    units: c.iter().map(|&i| g.nodes[i]).collect(),
+                    noise: false,
+                    why: c.iter().map(|&i| unit(a, g.nodes[i]).symbol.clone()).collect(),
+                };
+            }
             let order = dep_sort(&g, c);
             let pos: HashMap<usize, usize> = order.iter().enumerate().map(|(k, &i)| (i, k)).collect();
             let why = (0..order.len()).map(|k| if k == 0 { String::new() } else { why(a, &g, &pos, order[k], k) }).collect();
@@ -310,12 +365,36 @@ pub fn groups_with(a: &Analysis, flags: &[Vec<UnitFlags>]) -> Vec<Group> {
     out
 }
 
+/// More units than this in one def-use group: split by file.
+const MAX_GROUP: usize = 40;
+
+/// The file name, with its parent folders when another file of the change has the same name.
+fn short_path(a: &Analysis, f: u32) -> String {
+    let path = &a.files[f as usize].path;
+    let parts: Vec<&str> = path.split('/').collect();
+    for k in 1..=parts.len() {
+        let tail = parts[parts.len() - k..].join("/");
+        let clash = a.files.iter().enumerate().any(|(i, o)| i != f as usize && (o.path == tail || o.path.ends_with(&format!("/{tail}"))));
+        if !clash {
+            return tail;
+        }
+    }
+    path.clone()
+}
+
+/// Names too common to tie units together.
+const GENERIC: &[&str] = &[
+    "new", "default", "from", "into", "fmt", "len", "get", "set", "clone", "next", "iter", "map", "run", "init",
+    "main", "test", "self", "Self", "None", "Some", "Ok", "Err", "value", "data", "name", "path", "line", "text",
+    "index", "items", "item", "key", "id", "kind", "result", "error", "args", "opts", "options", "config", "state",
+];
+
 /// "`parse_args` and 3 more" after the defined name most units use; `file › symbol` for one unit.
 fn title(a: &Analysis, g: &Graph, order: &[usize]) -> String {
     if let [i] = order {
         let r = g.nodes[*i];
         let sym = &unit(a, r).symbol;
-        return if sym.is_empty() { file_name(a, r.0).into() } else { format!("{} › {sym}", file_name(a, r.0)) };
+        return if sym.is_empty() { short_path(a, r.0) } else { format!("{} › {sym}", short_path(a, r.0)) };
     }
     let mut best: Option<(&str, usize)> = None;
     for &i in order {

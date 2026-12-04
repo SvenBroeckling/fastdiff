@@ -930,6 +930,11 @@ impl FileDiffView {
         }
     }
 
+    /// Still reading or diffing the files.
+    pub fn is_loading(&self) -> bool {
+        self.loading || (self.model.is_none() && self.error.is_none())
+    }
+
     pub fn review(&self) -> Option<&Entity<super::review::Review>> {
         self.review.as_ref()
     }

@@ -39,6 +39,8 @@ pub enum Source {
     Search(String),
     /// What you pinned.
     Pinboard,
+    /// A group of the analysis (def-use cluster or the noise set aside).
+    Group(usize),
 }
 
 impl Source {
@@ -51,6 +53,7 @@ impl Source {
             Source::Symbol(s) => format!("Symbol {s}"),
             Source::Search(s) => format!("Search “{s}”"),
             Source::Pinboard => "Pinboard".into(),
+            Source::Group(i) => format!("Group {}", i + 1),
         }
     }
 
@@ -63,6 +66,7 @@ impl Source {
             Source::Symbol(_) => "No changed code defines or uses this name.",
             Source::Search(_) => "No changed line contains this text.",
             Source::Pinboard => "The pinboard is empty (pin a unit with p).",
+            Source::Group(_) => "This group is empty.",
         }
     }
 }
@@ -211,6 +215,13 @@ fn picks(source: &Source, a: &Analysis, texts: &[[Option<TextFile>; 2]], st: &St
                 }
             }
         }
+        Source::Group(gi) => {
+            let Some(g) = a.groups.get(*gi) else { return out };
+            for (k, &(f, u)) in g.units.iter().enumerate() {
+                let why = g.why.get(k).filter(|w| !w.is_empty()).cloned().unwrap_or_else(|| g.title.clone());
+                out.push(unit_pick(a, f as usize, u as usize, why));
+            }
+        }
         Source::Pinboard => {
             for (path, hash) in &st.pins {
                 if let Some((f, fr)) = a.files.iter().enumerate().find(|(_, fr)| &fr.path == path)
@@ -271,7 +282,11 @@ fn make(source: Source, a: Arc<Analysis>, jobs: Vec<Job>, opts: DiffOptions, st:
     let refs: Vec<[Option<&TextFile>; 2]> = texts.iter().map(|t| [t[0].as_ref(), t[1].as_ref()]).collect();
     let reviews: Vec<&fastdiff_review::FileReview> = a.files.iter().collect();
     let built = build(excerpts, &refs, &reviews);
-    Some(BufferInfo { built, paths: a.files.iter().map(|f| f.path.clone()).collect(), title: source.title(), source })
+    let title = match &source {
+        Source::Group(i) => a.groups.get(*i).map_or_else(|| source.title(), |g| g.title.clone()),
+        _ => source.title(),
+    };
+    Some(BufferInfo { built, paths: a.files.iter().map(|f| f.path.clone()).collect(), title, source })
 }
 
 /// The file whose type sets the syntax colors: the one all excerpts share, if they do.

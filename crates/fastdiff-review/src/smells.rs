@@ -147,7 +147,10 @@ fn added_lines(fi: usize, f: &FileInput, a: &Analysis, removed: &HashSet<String>
         if removed.contains(&normalize(s)) {
             continue;
         }
-        if let Some(m) = placeholder(f, l.line, s) {
+        // Markers inside string literals are data (a list of patterns, a test fixture).
+        let code = code_only(s);
+        let s = code.as_str();
+        if let Some(m) = placeholder(f, l.line, line_text(f, Side::New, l.line), s) {
             out.add("placeholder", Severity::Medium, fi, Side::New, l.line, m, None);
         }
         if noise == &Some(Noise::Comment) || is_comment_line(s, f.lang) {
@@ -156,7 +159,8 @@ fn added_lines(fi: usize, f: &FileInput, a: &Analysis, removed: &HashSet<String>
         if let Some(m) = swallowed(f, l.line, s) {
             out.add("swallowed_error", Severity::Medium, fi, Side::New, l.line, m.into(), None);
         }
-        if let Some(m) = unsafe_code(s) {
+        // SQL building is about what is in the strings.
+        if let Some(m) = unsafe_code(line_text(f, Side::New, l.line)) {
             out.add("unsafe", Severity::Medium, fi, Side::New, l.line, m, None);
         }
         if let Some(m) = SKIP.find(s) {
@@ -172,18 +176,66 @@ fn next_line<'a>(f: &FileInput<'a>, l: u32) -> Option<&'a str> {
     (l + 1..n).map(|x| line_text(f, Side::New, x)).find(|s| !s.trim().is_empty())
 }
 
-fn placeholder(f: &FileInput, l: u32, s: &str) -> Option<String> {
+/// `s` with the contents of its string literals blanked out (quotes stay).
+fn code_only(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        // Rust raw strings: r"…", r#"…"#.
+        if c == b'r' && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+            let mut j = i + 1;
+            while j < b.len() && b[j] == b'#' {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'"' {
+                let hashes = j - i - 1;
+                let close: String = std::iter::once('"').chain(std::iter::repeat_n('#', hashes)).collect();
+                let end = s[j + 1..].find(&close).map_or(b.len(), |e| j + 1 + e);
+                out.push_str(&s[i..=j]);
+                out.extend(std::iter::repeat_n(' ', s[j + 1..end].chars().count()));
+                out.push_str(&s[end..(end + close.len()).min(b.len())]);
+                i = (end + close.len()).min(b.len());
+                continue;
+            }
+        }
+        if c == b'"' || c == b'`' {
+            out.push(c as char);
+            let mut j = i + 1;
+            while j < b.len() && b[j] != c {
+                if b[j] == b'\\' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            let end = j.min(b.len());
+            out.extend(std::iter::repeat_n(' ', s[i + 1..end].chars().count()));
+            if end < b.len() {
+                out.push(c as char);
+            }
+            i = end + 1;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn placeholder(f: &FileInput, l: u32, raw: &str, s: &str) -> Option<String> {
     if let Some(m) = PLACEHOLDER.find(s) {
         return Some(format!("Placeholder `{}` added.", m.as_str().trim()));
     }
     // "placeholder" in a comment or a string, not in `placeholder="Name"` attributes.
-    let comment_part = if is_comment_line(s, f.lang) { s } else { &s[crate::text::strip_comment(s, f.lang).len()..] };
-    let in_string = tokens(s).iter().any(|t| matches!(t, Tok::Str(x) if x.to_ascii_lowercase().contains("placeholder")));
+    let comment_part = if is_comment_line(raw, f.lang) { raw } else { raw.get(crate::text::strip_comment(raw, f.lang).len()..).unwrap_or("") };
+    let in_string = tokens(raw).iter().any(|t| matches!(t, Tok::Str(x) if x.to_ascii_lowercase().contains("placeholder")));
     if comment_part.to_ascii_lowercase().contains("placeholder") || in_string {
         return Some("Placeholder text added.".into());
     }
     // `pass` as the whole body of a Python function.
-    if f.lang == Some("python") && s.trim() == "pass" && python_body_start(f, l) {
+    if f.lang == Some("python") && raw.trim() == "pass" && python_body_start(f, l) {
         return Some("Function body is only `pass`.".into());
     }
     None
@@ -658,6 +710,18 @@ fn duplicates(files: &[FileInput], a: &Analysis, added: &[(usize, &Item)], out: 
             let msg = format!("New `{}` looks a lot like `{}` in {path}.", it.name, qi.name);
             out.add("duplicate", Severity::Low, *fi, Side::New, it.lines.start, msg, Some((path, qi.lines.start)));
         }
+    }
+}
+
+#[cfg(test)]
+mod code_only_tests {
+    use super::code_only;
+
+    #[test]
+    fn strings_are_blanked() {
+        assert_eq!(code_only(r##"re(r"#\[ignore|xfail") + x"##), r##"re(r"               ") + x"##);
+        assert_eq!(code_only(r#"let a = "say \"todo!()\""; todo!()"#), r#"let a = "               "; todo!()"#);
+        assert_eq!(code_only("plain xfail"), "plain xfail");
     }
 }
 

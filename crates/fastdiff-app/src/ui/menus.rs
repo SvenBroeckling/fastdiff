@@ -125,6 +125,7 @@ pub fn build(cx: &App) -> Vec<Menu> {
         Menu::new("Review").items([
             MenuItem::action("Review Mode", ToggleReviewMode).checked(review_mode),
             MenuItem::separator(),
+            MenuItem::action("Overview", ShowOverview),
             MenuItem::action("Coverage…", ReviewCoverage),
             MenuItem::action("Next Unread", NextUnread),
             MenuItem::action("Previous Unread", PrevUnread),

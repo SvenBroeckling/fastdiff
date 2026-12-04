@@ -92,7 +92,7 @@ pub fn all(cx: &App) -> Vec<TourInfo> {
 }
 
 /// The card on the right: where we are, the note, back and next.
-pub fn render(tour: &Tour, ws: WeakEntity<Workspace>, cx: &mut Context<Workspace>) -> impl IntoElement + use<> {
+pub fn render(tour: &Tour, loading: bool, ws: WeakEntity<Workspace>, cx: &mut Context<Workspace>) -> impl IntoElement + use<> {
     let theme = cx.theme().clone();
     let n = tour.steps.len();
     let i = tour.index;
@@ -153,6 +153,17 @@ pub fn render(tour: &Tour, ws: WeakEntity<Workspace>, cx: &mut Context<Workspace
                     }),
                 ),
         )
+        .when(loading, |el| {
+            el.child(
+                h_flex()
+                    .id("tour-loading")
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(gpui_component::spinner::Spinner::new().xsmall())
+                    .child("Loading the comparison; the view moves to this step when it is ready."),
+            )
+        })
         .children(body)
         .child(
             h_flex()

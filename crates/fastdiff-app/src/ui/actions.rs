@@ -106,6 +106,7 @@ actions!(
         LineItems,
         LineAnnotations,
         ToggleReviewMode,
+        ShowOverview,
         OpenExcerpt,
         OpenUnreadBuffer,
         OpenFlaggedBuffer,

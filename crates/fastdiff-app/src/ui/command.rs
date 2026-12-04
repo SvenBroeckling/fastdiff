@@ -85,6 +85,7 @@ pub fn parse(cmd: &str) -> Result<Command, String> {
         "find" | "fin" | "files" | "ls" | "buffers" => action(Box::new(GotoFile)),
         "marks" | "bookmarks" => action(Box::new(ManageBookmarks)),
         "options" | "settings" => action(Box::new(OpenSettings)),
+        "overview" | "ov" => action(Box::new(ShowOverview)),
         "review" | "rev" => match arg {
             "" | "on" => Ok(Command::Review(true)),
             "off" => Ok(Command::Review(false)),

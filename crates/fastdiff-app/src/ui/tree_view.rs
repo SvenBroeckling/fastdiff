@@ -76,6 +76,8 @@ pub struct TreeView {
     filter: String,
     selected: Option<NodeId>,
     file_view: Option<Entity<FileDiffView>>,
+    /// The overview, shown instead of the previewed file until a file is selected.
+    overview: Option<Entity<super::overview::OverviewView>>,
     file_opts: DiffOptions,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -161,6 +163,7 @@ impl TreeView {
             filter: String::new(),
             selected: None,
             file_view: None,
+            overview: None,
             file_opts,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -602,6 +605,7 @@ impl TreeView {
         let origin = self.origin.clone();
         let roots = self.note_roots();
         let review = self.review.clone();
+        self.overview = None;
         self.file_view = Some(cx.new(|cx| {
             let mut v = FileDiffView::new(specs, labels, opts, cx);
             v.set_bookmark_key(origin, Some(file_path));
@@ -776,6 +780,23 @@ impl TreeView {
 
     pub fn file_view(&self) -> Option<&Entity<FileDiffView>> {
         self.file_view.as_ref()
+    }
+
+    /// The folders or revisions are still being compared.
+    pub fn is_scanning(&self) -> bool {
+        !self.session.progress().done
+    }
+
+    pub fn overview(&self) -> Option<&Entity<super::overview::OverviewView>> {
+        self.overview.as_ref()
+    }
+
+    /// Show the overview in the comparison's own tab.
+    pub fn show_overview(&mut self, workspace: gpui::WeakEntity<super::Workspace>, cx: &mut Context<Self>) {
+        let review = self.review.clone();
+        self.overview = Some(cx.new(|cx| super::overview::OverviewView::new(review, workspace, cx)));
+        cx.emit(TreeEvent::Previewed);
+        cx.notify();
     }
 
     fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {

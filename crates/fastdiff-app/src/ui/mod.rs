@@ -4,6 +4,7 @@ mod actions;
 pub mod annotations;
 pub mod review;
 pub mod buffer;
+pub mod overview;
 pub mod review_ui;
 mod gutter;
 mod tour;
@@ -136,9 +137,10 @@ impl TabView {
             TabView::Start(v) => v.clone().into_any_element(),
             TabView::File(v) => v.clone().into_any_element(),
             // The comparison's own tab is its preview: the file selected in the navigator.
-            TabView::Tree(v) => match v.read(cx).file_view() {
-                Some(f) => f.clone().into_any_element(),
-                None => div()
+            TabView::Tree(v) => match (v.read(cx).overview(), v.read(cx).file_view()) {
+                (Some(o), _) => o.clone().into_any_element(),
+                (None, Some(f)) => f.clone().into_any_element(),
+                (None, None) => div()
                     .size_full()
                     .flex()
                     .items_center()
@@ -260,6 +262,7 @@ impl Workspace {
                 "review" => Box::new(ToggleReviewMode),
                 "unread" => Box::new(OpenUnreadBuffer),
                 "findings" => Box::new(OpenFindingsBuffer),
+                "overview" => Box::new(ShowOverview),
                 _ => Box::new(About),
             };
             cx.defer_in(window, move |_, window, cx| {
@@ -403,6 +406,26 @@ impl Workspace {
         let ix = (self.active + 1).min(self.tabs.len());
         self.tabs.insert(ix, tab);
         self.select_tab(ix, window, cx);
+    }
+
+    /// Review › Overview: the overview in the comparison's own tab.
+    pub fn show_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = self.active_tree() else {
+            window.push_notification("The overview works in folder and git comparisons.", cx);
+            return;
+        };
+        // Analyze first: the review lists its files through the tree, which is busy below.
+        let review = tree.read(cx).review.clone();
+        review.update(cx, |r, cx| r.ensure_analysis(cx));
+        let ws = cx.entity().downgrade();
+        tree.update(cx, |t, cx| t.show_overview(ws, cx));
+    }
+
+    /// Show a file of the active comparison at a line (pane 0 old, 1 new).
+    pub fn reveal_in_comparison(&mut self, path: String, pane: usize, line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = self.active_tree() else { return };
+        let from = self.active_location(cx);
+        tree.update(cx, |t, cx| t.reveal_definition(from, path, pane, line, window, cx));
     }
 
     /// The navigator previews another file: show the comparison's own tab (keeping the focus).
@@ -1180,7 +1203,19 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(state::rem_size(state::settings(cx)));
         let content = self.tabs.get(self.active).map(|t| t.view.element(cx));
-        let tour_card = self.tour.as_ref().map(|t| tour::render(t, cx.entity().downgrade(), cx));
+        // A tour an agent just started may wait for its comparison to load: say so on the card.
+        let tour_loading = self.tour.is_some()
+            && (self.active_tree().is_some_and(|t| t.read(cx).is_scanning())
+                || self.active_file_view(cx).is_none_or(|f| f.read(cx).is_loading()));
+        if tour_loading {
+            // Check again shortly; loading finishes without telling the workspace.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
+        let tour_card = self.tour.as_ref().map(|t| tour::render(t, tour_loading, cx.entity().downgrade(), cx));
         let main = v_flex()
             .size_full()
             .relative()
@@ -1313,6 +1348,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PaneNext, window, cx| this.focus_comparison(window, cx)))
             .on_action(cx.listener(|this, _: &ScrollPreviewDown, _, cx| this.scroll_preview(5.0, cx)))
             .on_action(cx.listener(|this, _: &ScrollPreviewUp, _, cx| this.scroll_preview(-5.0, cx)))
+            .on_action(cx.listener(|this, _: &ShowOverview, window, cx| this.show_overview(window, cx)))
             .on_action(cx.listener(|this, a: &RevealDefinition, window, cx| {
                 let Some(tree) = this.active_tree() else { return };
                 let from = this.active_location(cx);
