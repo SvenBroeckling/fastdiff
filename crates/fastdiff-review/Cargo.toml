@@ -1,0 +1,12 @@
+[package]
+name = "fastdiff-review"
+description = "Review units, coverage tracking, detectors and reports for fastdiff (GUI-free)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastdiff-core.workspace = true
+serde.workspace = true
+xxhash-rust.workspace = true
+regex.workspace = true

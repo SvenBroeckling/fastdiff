@@ -2008,6 +2008,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastdiff-review"
+version = "0.2.0"
+dependencies = [
+ "fastdiff-core",
+ "regex",
+ "serde",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "fastdiff-tree"
 version = "0.2.0"
 dependencies = [
