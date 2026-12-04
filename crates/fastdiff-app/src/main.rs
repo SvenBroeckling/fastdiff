@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod definition;
 mod headless;
+mod headless_review;
 mod textdiff;
 mod input;
 mod mcp;
@@ -19,6 +20,15 @@ fn main() -> ExitCode {
     let args = cli::Args::parse();
     if args.mcp {
         return mcp::bridge();
+    }
+    if args.review_status || args.review_report {
+        return match headless_review::run(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("fastdiff: {e:#}");
+                ExitCode::from(2)
+            }
+        };
     }
     let request = match cli::resolve(&args) {
         Ok(r) => r,

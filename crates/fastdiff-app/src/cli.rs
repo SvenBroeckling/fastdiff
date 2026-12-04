@@ -24,6 +24,15 @@ Headless output (scripts, CI, agents):
   fastdiff --json main..feature     the same as JSON
   fastdiff --quick dirA dirB        trust size + mtime instead of reading content
 
+Review (see Review mode in the window):
+  fastdiff --review-status main..feature
+      one line: 61 % read, 22 % confirmed, 3 flagged, 140 lines not read
+  fastdiff --review-report main..feature [-o review.md]
+      the review report as Markdown: summary, coverage per reader, chapters, flags and notes,
+      findings, what was not read; --excerpts adds the code, --open-only leaves out what is
+      done, --no-agent-notes the agents' notes. Works without a window and without review
+      mode (then without coverage).
+
 AI agents (MCP):
   fastdiff has an MCP server: agents make diffs, open comparisons in the window, limit the file
   list to what they talk about, and annotate lines to explain changes.
@@ -35,7 +44,8 @@ AI agents (MCP):
   can use it, so keep it on 127.0.0.1):
     claude mcp add --transport http fastdiff http://127.0.0.1:7457/mcp
   Tools: diff, show_diff, show_file, get_view, goto, show_tour, add_annotations, list_annotations,
-  update_annotation, delete_annotations. Prompts: review, explain, tour.
+  update_annotation, delete_annotations, get_review, get_review_report, set_review_guide.
+  Prompts: review, explain, tour, guide, catch_up.
   Agents can make tours: notes in order, shown one at a time in a card with Back and Next.
 
 In the window:
@@ -54,12 +64,14 @@ Environment:
   RUST_LOG                log level, e.g. RUST_LOG=fastdiff=debug
 
 Exit status:
-  Headless modes: 0 equal, 1 different, 2 error. Window and --mcp: 0, or 1 on error.";
+  Headless modes: 0 equal, 1 different, 2 error. --review-status and --review-report: 0, or 2 on
+  error. Window and --mcp: 0, or 1 on error.";
 
 /// Fast diff and compare tool for files, directories and git revisions.
 ///
 /// Without options fastdiff opens a window. With --stat, --brief or --json it prints the
-/// comparison and exits; with --mcp it connects an AI agent to fastdiff.
+/// comparison and exits, with --review-status or --review-report the state of its review; with
+/// --mcp it connects an AI agent to fastdiff.
 ///
 /// Examples:
 ///   fastdiff a.txt b.txt              compare two files
@@ -106,6 +118,30 @@ pub struct Args {
     /// Headless: print the comparison as JSON.
     #[arg(long)]
     pub json: bool,
+
+    /// Headless: print how much of the comparison you have reviewed, in one line, and exit.
+    #[arg(long)]
+    pub review_status: bool,
+
+    /// Headless: write the review report (Markdown) of the comparison and exit.
+    #[arg(long)]
+    pub review_report: bool,
+
+    /// Where --review-report writes (default: standard output).
+    #[arg(short = 'o', long = "output", value_name = "FILE")]
+    pub output: Option<PathBuf>,
+
+    /// --review-report: with the code under flags and notes.
+    #[arg(long)]
+    pub excerpts: bool,
+
+    /// --review-report: only what is still open.
+    #[arg(long)]
+    pub open_only: bool,
+
+    /// --review-report: without the agents' notes.
+    #[arg(long)]
+    pub no_agent_notes: bool,
 
     /// Directory compare: trust size + mtime instead of reading content.
     #[arg(long)]

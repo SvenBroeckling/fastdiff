@@ -120,6 +120,14 @@ impl Repo {
         self.inner.shared.work_dir().map(Path::to_path_buf)
     }
 
+    /// `user.name` from the git configuration, if set.
+    pub fn user_name(&self) -> Option<String> {
+        let repo = self.local();
+        let name = repo.config_snapshot().string("user.name")?.to_string();
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
     pub fn git_dir(&self) -> PathBuf {
         self.inner.shared.git_dir().to_path_buf()
     }

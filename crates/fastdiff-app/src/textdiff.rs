@@ -2,7 +2,7 @@
 //! the ones the command line understands (files, folders, git revisions).
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::bail;
 use fastdiff_core::{ChunkKind, DiffOptions, FileDiff, TextFile, WhitespaceMode, diff_texts};
@@ -12,6 +12,7 @@ use crate::headless::status_letter;
 
 use crate::cli::{self, Args};
 use crate::input::{FileSpec, Request};
+use crate::ui::review::Job;
 
 pub struct DiffQuery {
     pub paths: Vec<String>,
@@ -33,7 +34,7 @@ impl DiffQuery {
         Args { paths: self.paths.clone(), cached: self.cached, repo: self.repo.clone(), ..Default::default() }
     }
 
-    fn options(&self) -> DiffOptions {
+    pub fn options(&self) -> DiffOptions {
         DiffOptions {
             whitespace: if self.ignore_whitespace { WhitespaceMode::All } else { WhitespaceMode::Exact },
             ..Default::default()
@@ -49,8 +50,16 @@ pub fn path_in(path: &str, only: &[String]) -> bool {
 }
 
 /// The diff of what `q` names, as unified diff text (or a stat list).
+#[cfg(test)]
 pub fn diff(q: &DiffQuery) -> anyhow::Result<String> {
+    diff_read(q).map(|(t, _)| t)
+}
+
+/// Like [`diff`], with the files whose diff the text holds in full (none for `stat`), for the
+/// reader's review coverage.
+pub fn diff_read(q: &DiffQuery) -> anyhow::Result<(String, Vec<Job>)> {
     let opts = q.options();
+    let mut read = Vec::new();
     match cli::resolve_in(&q.args(), &q.cwd)? {
         Request::Start => bail!("nothing to compare: give paths, or a cwd inside a git repository"),
         Request::Files { files, .. } => {
@@ -65,8 +74,13 @@ pub fn diff(q: &DiffQuery) -> anyhow::Result<String> {
                 let _ = writeln!(out, "M {} → {} (+{} −{})", names[0], names[1], added(&d), removed(&d));
             } else {
                 unified(&mut out, &a, &b, &d, &names[0], &names[1], q.context);
+                if !out.is_empty() && !a.is_binary() && !b.is_binary() {
+                    // The path the app's file comparison uses: the right file's name.
+                    let path = Path::new(&names[1]).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| names[1].clone());
+                    read.push(Job { path, old_path: None, old: files[0].clone(), new: files[1].clone() });
+                }
             }
-            Ok(if out.is_empty() { "The files are identical.\n".into() } else { out })
+            Ok((if out.is_empty() { "The files are identical.\n".into() } else { out }, read))
         }
         Request::Trees(spec) => {
             if spec.sources.len() != 2 {
@@ -119,6 +133,7 @@ pub fn diff(q: &DiffQuery) -> anyhow::Result<String> {
                     let _ = writeln!(out, "Binary files differ");
                 } else {
                     unified(&mut out, &a, &b, &d, &name_a, &name_b, q.context);
+                    read.push(Job { path: n.path.clone(), old_path: n.rename_from.clone(), old: fa, new: fb });
                 }
             }
             drop(tree);
@@ -132,7 +147,7 @@ pub fn diff(q: &DiffQuery) -> anyhow::Result<String> {
                     q.max_bytes
                 );
             }
-            Ok(out)
+            Ok((out, read))
         }
     }
 }

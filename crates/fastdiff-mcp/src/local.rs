@@ -314,6 +314,13 @@ fn accept_loop(
 /// hold up pings or other requests. Their responses may come out of order,
 /// which JSON-RPC allows.
 fn serve_connection(stream: Stream, session: &Arc<Session>) -> io::Result<()> {
+    let id = crate::http::new_session_id();
+    let result = serve_lines(stream, session, &id);
+    session.forget(&id);
+    result
+}
+
+fn serve_lines(stream: Stream, session: &Arc<Session>, id: &str) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
@@ -330,7 +337,7 @@ fn serve_connection(stream: Stream, session: &Arc<Session>) -> io::Result<()> {
         let message = match serde_json::from_str::<Value>(text) {
             Ok(message) => message,
             Err(_) => {
-                if let Some(response) = session.handle_text(text) {
+                if let Some(response) = session.handle_text_from(text, Some(id)) {
                     write_line(&writer, &response)?;
                 }
                 continue;
@@ -340,16 +347,17 @@ fn serve_connection(stream: Stream, session: &Arc<Session>) -> io::Result<()> {
         if slow {
             let session = session.clone();
             let writer = writer.clone();
+            let id = id.to_owned();
             thread::Builder::new()
                 .name("mcp-local-call".into())
                 .spawn(move || {
-                    if let Some(response) = session.handle_value(message)
+                    if let Some(response) = session.handle_value_from(message, Some(&id))
                         && let Err(e) = write_line(&writer, &response.to_string())
                     {
                         log::debug!("MCP local write failed: {e}");
                     }
                 })?;
-        } else if let Some(response) = session.handle_value(message) {
+        } else if let Some(response) = session.handle_value_from(message, Some(id)) {
             write_line(&writer, &response.to_string())?;
         }
     }

@@ -210,7 +210,7 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    fn new(request: Request, origin: Option<Origin>, args: Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(request: Request, origin: Option<Origin>, args: Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let appearance_sub = cx.observe_window_appearance(window, |_, _, cx| {
             if state::settings(cx).theme_mode == config::ThemeMode::System {
                 cx.defer(state::apply_appearance);

@@ -4,12 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fastdiff_annotations::{Change, Filter, Kind, NewAnnotation, Side};
+use fastdiff_annotations::review::YOU;
+use fastdiff_annotations::{Change, Filter, Kind, NewAnnotation, Side, Store};
 use fastdiff_mcp::{Prompt, PromptArgument, ServerHandle, ServerInfo, Tool, ToolCall, ToolResult, Transport};
 use gpui::{AnyWindowHandle, App, BorrowAppContext as _, Global, WeakEntity};
 use serde_json::{Map, Value, json};
 
 use crate::cli::{self, Args};
+use crate::headless_review::{self, Comparison};
 use crate::input::Request;
 use crate::mcp_text as text;
 use crate::textdiff::{self, DiffQuery};
@@ -188,6 +190,13 @@ fn tool(name: &str, title: &str, description: &str, read_only: bool, schema: Val
     }
 }
 
+/// The comparison arguments of the review tools (no `files`: a review is of the whole comparison).
+fn review_props() -> Map<String, Value> {
+    let mut m = comparison_props();
+    m.remove("files");
+    m
+}
+
 fn comparison_props() -> Map<String, Value> {
     let v = json!({
         "paths": {"type": "array", "items": {"type": "string"}, "description": "Like the fastdiff command line: files, folders or git revisions. Empty: uncommitted changes of the repository at cwd."},
@@ -232,7 +241,8 @@ fn server_info() -> ServerInfo {
                     "stat": {"type": "boolean", "description": "Only the changed files with line counts."},
                     "context": {"type": "integer", "minimum": 0, "description": "Context lines (default 3)."},
                     "ignore_whitespace": {"type": "boolean"},
-                    "max_bytes": {"type": "integer", "description": "Stop adding files after this much text (default 200000)."}
+                    "max_bytes": {"type": "integer", "description": "Stop adding files after this much text (default 200000)."},
+                    "reader": {"type": "string", "description": "Your name for review coverage (default: your client's name and session)."}
                 }),
                 &[],
             ),
@@ -247,7 +257,8 @@ fn server_info() -> ServerInfo {
                 json!({
                     "file": {"type": "string", "description": "A file of the comparison to show (path inside it, or absolute)."},
                     "line": {"type": "integer", "minimum": 1},
-                    "side": {"type": "string", "enum": ["old", "new"]}
+                    "side": {"type": "string", "enum": ["old", "new"]},
+                    "review": {"type": "boolean", "description": "Turn review mode on for this comparison."}
                 }),
                 &[],
             ),
@@ -335,6 +346,55 @@ fn server_info() -> ServerInfo {
                 "author": {"type": "string"}, "cwd": {"type": "string"}
             }}),
         ),
+        tool("get_review", "Review state", text::GET_REVIEW, true, with(review_props(), json!({}), &[])),
+        tool(
+            "get_review_report",
+            "Review report",
+            text::GET_REVIEW_REPORT,
+            true,
+            with(
+                review_props(),
+                json!({
+                    "excerpts": {"type": "boolean", "description": "The code under flags and notes."},
+                    "agent_notes": {"type": "boolean", "description": "Include agents' notes (default true)."},
+                    "open_only": {"type": "boolean", "description": "Only what is still open."}
+                }),
+                &[],
+            ),
+        ),
+        tool(
+            "set_review_guide",
+            "Set a review guide",
+            text::SET_REVIEW_GUIDE,
+            false,
+            with(
+                review_props(),
+                json!({
+                    "intent": {"type": "string", "description": "What the change is for, in two or three sentences."},
+                    "chapters": {"type": "array", "description": "In reading order.", "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string"},
+                            "why": {"type": "string", "description": "Why it matters, what to look at."},
+                            "places": {"type": "array", "items": {
+                                "type": "object",
+                                "properties": {
+                                    "file": {"type": "string", "description": "Path in the comparison, or absolute."},
+                                    "line": {"type": "integer", "minimum": 1, "description": "Without lines: the whole file."},
+                                    "end_line": {"type": "integer", "minimum": 1},
+                                    "side": {"type": "string", "enum": ["old", "new"], "description": "\"old\": lines of the old version (removed code)."}
+                                },
+                                "required": ["file"]
+                            }}
+                        },
+                        "required": ["title", "places"]
+                    }},
+                    "expected": {"type": "array", "items": {"type": "string"}, "description": "Changes the user should find, one per item; put names in backticks."},
+                    "author": {"type": "string", "description": "Your name, shown with the guide."}
+                }),
+                &["intent", "chapters"],
+            ),
+        ),
     ];
     let arg = |name: &str, description: &str, required: bool| PromptArgument { name: name.into(), description: description.into(), required };
     let get = |a: &Map<String, Value>, k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -377,6 +437,36 @@ fn server_info() -> ServerInfo {
                         x if x.is_empty() => String::new(),
                         x => format!(", for {x}"),
                     })
+            }),
+        },
+        Prompt {
+            name: "guide".into(),
+            title: Some("Guide a review".into()),
+            description: "Prepare your own change for the user's review: intent, chapters, open questions.".into(),
+            arguments: vec![
+                arg("cwd", "The repository or folder (absolute).", true),
+                arg("what", "The change, like the fastdiff command line (default: the uncommitted changes).", false),
+            ],
+            render: Box::new(move |a| {
+                let what = get(a, "what");
+                text::PROMPT_GUIDE
+                    .replace("{what}", if what.is_empty() { "the uncommitted changes" } else { &what })
+                    .replace("{cwd}", &get(a, "cwd"))
+            }),
+        },
+        Prompt {
+            name: "catch_up".into(),
+            title: Some("Catch up on a review".into()),
+            description: "Explain what changed since the user's last review of a change.".into(),
+            arguments: vec![
+                arg("cwd", "The repository or folder (absolute).", true),
+                arg("what", "The change, like the fastdiff command line (default: the uncommitted changes).", false),
+            ],
+            render: Box::new(move |a| {
+                let what = get(a, "what");
+                text::PROMPT_CATCH_UP
+                    .replace("{what}", if what.is_empty() { "the uncommitted changes" } else { &what })
+                    .replace("{cwd}", &get(a, "cwd"))
             }),
         },
         Prompt {
@@ -460,25 +550,16 @@ fn comparison_args(args: &Value) -> Args {
 fn handle(call: ToolCall, cx: &mut App) {
     let args = call.arguments.clone();
     match call.name.as_str() {
-        "diff" => {
-            let q = DiffQuery {
-                paths: strings(&args, "paths").unwrap_or_default(),
-                cwd: cwd(&args),
-                cached: b(&args, "cached"),
-                repo: s(&args, "repo").map(PathBuf::from),
-                files: strings(&args, "files"),
-                context: u(&args, "context").unwrap_or(3),
-                stat_only: b(&args, "stat"),
-                ignore_whitespace: b(&args, "ignore_whitespace"),
-                max_bytes: u(&args, "max_bytes").map_or(200_000, |v| v as usize),
-            };
+        name @ ("diff" | "get_review" | "get_review_report" | "set_review_guide") => {
+            let name = name.to_string();
+            let who = Who::of(&args, call.client.as_deref(), call.session.as_deref());
+            let store = annotations::store(cx);
+            flush_reviews(cx);
             // Off the UI thread: a large comparison takes a while.
             cx.background_executor()
                 .spawn(async move {
-                    call.reply(match textdiff::diff(&q) {
-                        Ok(t) => ToolResult::Ok(t),
-                        Err(e) => ToolResult::Err(format!("{e:#}")),
-                    });
+                    let result = review_tool(&name, &args, store.as_deref(), &who);
+                    call.reply(result.unwrap_or_else(ToolResult::Err));
                 })
                 .detach();
         }
@@ -489,9 +570,14 @@ fn handle(call: ToolCall, cx: &mut App) {
     }
 }
 
-/// A tool other than `diff`, on the UI thread.
+/// Call a tool on the UI thread (the review tools and `diff` block it; `handle` runs those in
+/// the background).
 pub(crate) fn call_tool(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult, String> {
     let args = args.clone();
+    if matches!(name, "diff" | "get_review" | "get_review_report" | "set_review_guide") {
+        flush_reviews(cx);
+        return review_tool(name, &args, annotations::store(cx).as_deref(), &Who::of(&args, None, None));
+    }
     {
         {
             let result = in_window(cx, |ws, window, cx| match name {
@@ -506,7 +592,11 @@ pub(crate) fn call_tool(name: &str, args: &Value, cx: &mut App) -> Result<ToolRe
                     window.activate_window();
                     Ok(ToolResult::Ok(format!("Showing {}", path.display())))
                 }
-                "get_view" => Ok(ToolResult::Json(ws.read(cx).view_info(cx))),
+                "get_view" => {
+                    let mut v = ws.read(cx).view_info(cx);
+                    v["review"] = review_view(ws, cx);
+                    Ok(ToolResult::Json(v))
+                }
                 "goto" => goto(&args, ws, window, cx),
                 "show_tour" => {
                     let topic = s(&args, "topic").ok_or("topic is required")?;
@@ -552,6 +642,7 @@ fn show_diff(args: &Value, ws: &gpui::Entity<Workspace>, window: &mut gpui::Wind
     let side = s(args, "side").and_then(|v| v.parse::<Side>().ok());
     let file = s(args, "file");
     let line = u(args, "line").map(|l| l.saturating_sub(1));
+    let review = b(args, "review");
     let mut note = String::new();
     ws.update(cx, |w, cx| {
         w.open_origin_request(req, origin, window, cx);
@@ -579,9 +670,130 @@ fn show_diff(args: &Value, ws: &gpui::Entity<Workspace>, window: &mut gpui::Wind
             }
         }
     });
+    if review && let Some(r) = ws.read(cx).active_review(cx) {
+        if !r.read(cx).mode() {
+            r.update(cx, |r, cx| r.set_mode(true, cx));
+        }
+        note.push_str(" in review mode");
+    }
     window.activate_window();
     let title = ws.read(cx).active_title();
     Ok(ToolResult::Ok(format!("Showing {title}{note}")))
+}
+
+/// Review mode and coverage of the active comparison, for `get_view`.
+fn review_view(ws: &gpui::Entity<Workspace>, cx: &mut App) -> Value {
+    let Some(r) = ws.read(cx).active_review(cx) else { return Value::Null };
+    let (mode, analyzed) = (r.read(cx).mode(), r.read(cx).analysis.is_some());
+    let mut v = json!({ "mode": mode, "comparison": r.read(cx).label });
+    if mode && !analyzed {
+        v["analyzing"] = json!(true);
+    } else if mode {
+        let total = r.update(cx, |r, _| r.total());
+        let rv = r.read(cx);
+        let others: Vec<Value> = rv.other_readers(cx).into_iter().map(|(n, s)| json!({ "reader": n, "read_percent": s.percent() })).collect();
+        v["read_percent"] = json!(total.percent());
+        v["flags"] = json!(rv.flags.len());
+        v["other_readers"] = json!(others);
+    }
+    v
+}
+
+/// Write the reading credit the open comparisons hold, so the review tools see it.
+fn flush_reviews(cx: &mut App) {
+    for r in crate::ui::review::all(cx) {
+        r.update(cx, |r, cx| r.flush(cx));
+    }
+}
+
+/// Who calls a review tool: the reader for coverage, the author of a guide. Never the user.
+struct Who {
+    reader: String,
+    author: String,
+}
+
+impl Who {
+    /// From the `reader` / `author` argument, else the client's name (and, for the reader, its
+    /// session, so two sessions of one client count apart), else "agent".
+    fn of(args: &Value, client: Option<&str>, session: Option<&str>) -> Who {
+        let not_you = |v: String| (!v.eq_ignore_ascii_case(YOU)).then_some(v);
+        let name = client.map(str::trim).filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(YOU)).unwrap_or("agent");
+        let reader = s(args, "reader").and_then(not_you).unwrap_or_else(|| match session {
+            Some(id) => format!("{name} ({})", id.chars().take(8).collect::<String>()),
+            None => name.to_string(),
+        });
+        let author = s(args, "author").and_then(not_you).unwrap_or_else(|| name.to_string());
+        Who { reader, author }
+    }
+}
+
+/// `diff` and the review tools: no window needed.
+fn review_tool(name: &str, args: &Value, store: Option<&Store>, who: &Who) -> Result<ToolResult, String> {
+    let err = |e: anyhow::Error| format!("{e:#}");
+    let cwd = cwd(args);
+    if name == "diff" {
+        let q = DiffQuery {
+            paths: strings(args, "paths").unwrap_or_default(),
+            cwd: cwd.clone(),
+            cached: b(args, "cached"),
+            repo: s(args, "repo").map(PathBuf::from),
+            files: strings(args, "files"),
+            context: u(args, "context").unwrap_or(3),
+            stat_only: b(args, "stat"),
+            ignore_whitespace: b(args, "ignore_whitespace"),
+            max_bytes: u(args, "max_bytes").map_or(200_000, |v| v as usize),
+        };
+        let (text, read) = textdiff::diff_read(&q).map_err(err)?;
+        // What the agent was given counts as read by it, in the comparison's review.
+        if let Some(store) = store.filter(|_| !read.is_empty()) {
+            let (key, label) = crate::ui::review::key_for(Some(&cli::origin_in(&q.args(), &cwd)), "");
+            if let Err(e) = headless_review::credit_reader(store, &key, &label, &read, &q.options(), &who.reader) {
+                log::warn!("review coverage for {}: {e:#}", who.reader);
+            }
+        }
+        return Ok(ToolResult::Ok(text));
+    }
+    let cmp = Comparison::resolve(&comparison_args(args), &cwd, Default::default()).map_err(err)?;
+    let a = cmp.analyze();
+    match name {
+        "get_review" => Ok(ToolResult::Json(headless_review::review_json(&cmp, &a, store))),
+        "get_review_report" => {
+            let options = fastdiff_review::report::Options {
+                excerpts: b(args, "excerpts"),
+                agent_notes: args.get("agent_notes").and_then(Value::as_bool).unwrap_or(true),
+                open_only: b(args, "open_only"),
+            };
+            Ok(ToolResult::Ok(headless_review::report_markdown(&cmp, &a, store, options)))
+        }
+        "set_review_guide" => {
+            let store = store.ok_or("the annotation database is not available")?;
+            let guide = guide_arg(args, &cmp, &cwd)?;
+            headless_review::set_guide(store, &cmp, &a, &who.author, &guide).map(ToolResult::Json).map_err(err)
+        }
+        _ => Err(format!("unknown tool {name}")),
+    }
+}
+
+/// The guide of a `set_review_guide` call, with its files as paths in the comparison.
+fn guide_arg(args: &Value, cmp: &Comparison, cwd: &Path) -> Result<fastdiff_review::guide::Guide, String> {
+    use fastdiff_review::guide::{Chapter, Guide, Place};
+    let chapters = args.get("chapters").and_then(Value::as_array).ok_or("chapters is required")?;
+    let mut out = Vec::new();
+    for c in chapters {
+        let title = s(c, "title").ok_or("every chapter needs a title")?;
+        let mut places = Vec::new();
+        for p in c.get("places").and_then(Value::as_array).into_iter().flatten() {
+            let file = s(p, "file").ok_or("every place needs a file")?;
+            let side = match s(p, "side").as_deref() {
+                None | Some("new") => fastdiff_review::Side::New,
+                Some("old") => fastdiff_review::Side::Old,
+                Some(other) => return Err(format!("unknown side {other:?} (expected old or new)")),
+            };
+            places.push(Place { file: cmp.path_in(&file, cwd), line: u(p, "line"), end_line: u(p, "end_line"), side });
+        }
+        out.push(Chapter { title, why: s(c, "why").unwrap_or_default(), places });
+    }
+    Ok(Guide { intent: s(args, "intent").unwrap_or_default(), chapters: out, expected: strings(args, "expected").unwrap_or_default() })
 }
 
 /// `goto`: exactly one of file (+ line, side), annotation or bookmark.
@@ -784,14 +996,126 @@ mod tests {
                 "add_annotations",
                 "list_annotations",
                 "update_annotation",
-                "delete_annotations"
+                "delete_annotations",
+                "get_review",
+                "get_review_report",
+                "set_review_guide"
             ]
         );
+        let names: Vec<_> = info.prompts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["review", "explain", "guide", "catch_up", "tour"]);
+        for p in &info.prompts {
+            let mut a = Map::new();
+            a.insert("cwd".into(), json!("/src/x"));
+            a.insert("file".into(), json!("a.rs"));
+            let t = (p.render)(&a);
+            assert!(!t.contains('{') && !t.contains("show_buffer"), "{}: {t}", p.name);
+        }
         let review = info.prompts.iter().find(|p| p.name == "review").unwrap();
         let mut a = Map::new();
         a.insert("cwd".into(), json!("/src/x"));
         let t = (review.render)(&a);
         assert!(t.contains("the uncommitted changes in the repository or folder /src/x"), "{t}");
         assert!(!t.contains('{'), "{t}");
+    }
+
+    #[test]
+    fn who_reads() {
+        let w = Who::of(&json!({}), Some("claude-code"), Some("3f2a9c1b77aa"));
+        assert_eq!((w.reader.as_str(), w.author.as_str()), ("claude-code (3f2a9c1b)", "claude-code"));
+        let w = Who::of(&json!({ "reader": "You", "author": "you" }), None, None);
+        assert_eq!((w.reader.as_str(), w.author.as_str()), ("agent", "agent"), "agents can't act as the user");
+        let w = Who::of(&json!({ "reader": "rev-bot" }), Some("x"), Some("1"));
+        assert_eq!(w.reader, "rev-bot");
+    }
+
+    /// A workspace in a test window, for tools that need one.
+    fn workspace(cx: &mut gpui::TestAppContext) -> (gpui::Entity<Workspace>, &mut gpui::VisualTestContext) {
+        use gpui::AppContext as _;
+        crate::ui::test_app(cx, |_| {});
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let s2 = slot.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(Request::Start, None, Args::default(), window, cx));
+            *s2.borrow_mut() = Some(ws.clone());
+            register_workspace(window.window_handle(), ws.downgrade(), cx);
+            gpui_component::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow_mut().take().unwrap();
+        (ws, cx)
+    }
+
+    #[gpui::test]
+    fn agents_and_the_review(cx: &mut gpui::TestAppContext) {
+        let (ws, cx) = workspace(cx);
+        let dir = std::env::temp_dir().join(format!("fastdiff-mcp-review-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = [("x.rs", "fn a() {\n    1\n}\n", "fn a() {\n    2\n}\n"), ("y.rs", "fn b() {}\n", "fn b() { 3 }\n")];
+        for (path, old, new) in files {
+            for (side, t) in [("a", old), ("b", new)] {
+                std::fs::create_dir_all(dir.join(side)).unwrap();
+                std::fs::write(dir.join(side).join(path), t).unwrap();
+            }
+        }
+        let call = |cx: &mut gpui::VisualTestContext, name: &str, args: Value| {
+            let r = std::ops::DerefMut::deref_mut(cx).update(|cx| call_tool(name, &args, cx));
+            cx.run_until_parked();
+            match r {
+                Ok(ToolResult::Ok(t)) => Value::String(t),
+                Ok(ToolResult::Json(v)) => v,
+                Ok(ToolResult::Err(e)) | Err(e) => panic!("{name}: {e}"),
+            }
+        };
+        let cmp = json!({ "cwd": dir, "paths": ["a", "b"] });
+        let with = |extra: Value| {
+            let mut v = cmp.clone();
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v
+        };
+        // Before anything: no session, nothing read.
+        let r = call(cx, "get_review", cmp.clone());
+        assert_eq!(r["review_mode"], false);
+        assert!(r["note"].as_str().unwrap().contains("never used"), "{r}");
+        assert_eq!(r["unread"].as_array().unwrap().len(), 2);
+        // show_diff with review: true turns review mode on.
+        let shown = call(cx, "show_diff", with(json!({ "review": true })));
+        assert!(shown.as_str().unwrap().ends_with("in review mode"), "{shown}");
+        let review = cx.update(|_, cx| ws.read(cx).active_review(cx).unwrap());
+        assert!(cx.update(|_, cx| review.read(cx).mode()));
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        let view = call(cx, "get_view", json!({}));
+        assert_eq!(view["review"]["mode"], true, "{view}");
+        // A diff of one file counts for the agent, for that file only; a stat counts nothing.
+        call(cx, "diff", with(json!({ "stat": true, "reader": "test-agent" })));
+        assert_eq!(call(cx, "get_review", cmp.clone())["coverage"].as_array().unwrap().len(), 1, "stat reads nothing");
+        let d = call(cx, "diff", with(json!({ "files": ["x.rs"], "reader": "test-agent" })));
+        assert!(d.as_str().unwrap().contains("+    2"), "{d}");
+        let r = call(cx, "get_review", cmp.clone());
+        let agent = &r["coverage"][1];
+        assert_eq!(agent["reader"], "test-agent");
+        assert!(agent["read_percent"].as_u64().unwrap() < 100 && agent["lines_not_read"] == 2, "{r}");
+        assert!(r["coverage"][0]["read_percent"].as_u64().unwrap() < 100, "the agent's reading is not the user's: {r}");
+        assert_eq!(r["review_mode"], true);
+        call(cx, "diff", with(json!({ "reader": "test-agent" })));
+        let r = call(cx, "get_review", cmp.clone());
+        assert_eq!(r["coverage"][1]["read_percent"], 100, "{r}");
+        // A guide: one chapter for x.rs; y.rs is unexplained, the expected item is missing.
+        let g = call(cx, "set_review_guide", with(json!({
+            "intent": "Numbers change.", "author": "test-agent",
+            "chapters": [{ "title": "x", "why": "Where it starts.", "places": [{ "file": dir.join("b/x.rs"), "line": 2 }] }],
+            "expected": ["a new `parse_config`"]
+        })));
+        assert_eq!(g["unexplained"][0]["file"], "y.rs", "{g}");
+        assert_eq!(g["missing"][0], "a new `parse_config`");
+        let r = call(cx, "get_review", cmp.clone());
+        assert_eq!(r["guides"][0]["chapters"][0]["title"], "x", "{r}");
+        // The report has the coverage of both readers and the chapter.
+        let md = call(cx, "get_review_report", cmp.clone());
+        let md = md.as_str().unwrap();
+        assert!(md.contains("- Read by test-agent: 100 %"), "{md}");
+        assert!(md.contains("## Intent and chapters (by test-agent)"), "{md}");
+        assert!(md.contains("Not in any chapter:\n\n- `y.rs:1`"), "{md}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

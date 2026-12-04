@@ -2015,6 +2015,7 @@ dependencies = [
  "fastdiff-core",
  "regex",
  "serde",
+ "serde_json",
  "xxhash-rust",
 ]
 

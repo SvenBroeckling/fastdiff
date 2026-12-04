@@ -1,9 +1,12 @@
 //! The MCP protocol itself: JSON-RPC 2.0 messages in, responses out.
 //!
-//! Both transports use one [`Session`]. It holds no per-client state, so one
-//! session can serve many connections at once.
+//! Both transports use one [`Session`]. It serves many connections at once;
+//! the only thing it keeps per client is the `clientInfo` name, by the id the
+//! transport gives the connection (stdio) or HTTP session, so tool calls can
+//! say who made them.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
 
@@ -40,6 +43,8 @@ pub struct Session {
     info: Arc<ServerInfo>,
     calls: Sender<ToolCall>,
     tool_timeout: Duration,
+    /// `clientInfo.name` by connection or HTTP session id.
+    clients: Arc<Mutex<HashMap<String, String>>>,
 }
 
 /// A JSON-RPC error.
@@ -64,6 +69,7 @@ impl Session {
             info,
             calls,
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
+            clients: Arc::default(),
         }
     }
 
@@ -82,8 +88,13 @@ impl Session {
     /// or a batch (JSON array). Returns the response text, or `None` if
     /// nothing must be sent back. Invalid JSON gives a parse error.
     pub fn handle_text(&self, text: &str) -> Option<String> {
+        self.handle_text_from(text, None)
+    }
+
+    /// Like [`Session::handle_text`], for the connection or HTTP session `from`.
+    pub fn handle_text_from(&self, text: &str, from: Option<&str>) -> Option<String> {
         let response = match serde_json::from_str::<Value>(text) {
-            Ok(message) => self.handle_value(message)?,
+            Ok(message) => self.handle_value_from(message, from)?,
             Err(e) => error_response(
                 Value::Null,
                 RpcError::new(codes::PARSE_ERROR, format!("parse error: {e}")),
@@ -95,6 +106,12 @@ impl Session {
     /// Handles one parsed message or batch. Returns the response (an array
     /// for a batch), or `None` if nothing must be sent back.
     pub fn handle_value(&self, message: Value) -> Option<Value> {
+        self.handle_value_from(message, None)
+    }
+
+    /// Like [`Session::handle_value`], for the connection or HTTP session `from`: `initialize`
+    /// remembers the client's name for it, and tool calls carry both.
+    pub fn handle_value_from(&self, message: Value, from: Option<&str>) -> Option<Value> {
         match message {
             Value::Array(batch) if batch.is_empty() => Some(error_response(
                 Value::Null,
@@ -103,15 +120,15 @@ impl Session {
             Value::Array(batch) => {
                 let responses: Vec<Value> = batch
                     .into_iter()
-                    .filter_map(|m| self.handle_one(m))
+                    .filter_map(|m| self.handle_one(m, from))
                     .collect();
                 (!responses.is_empty()).then_some(Value::Array(responses))
             }
-            message => self.handle_one(message),
+            message => self.handle_one(message, from),
         }
     }
 
-    fn handle_one(&self, message: Value) -> Option<Value> {
+    fn handle_one(&self, message: Value, from: Option<&str>) -> Option<Value> {
         let Value::Object(mut object) = message else {
             return Some(error_response(
                 Value::Null,
@@ -145,20 +162,20 @@ impl Session {
             }
         };
         log::debug!("MCP request {method}");
-        Some(match self.dispatch(method, &params) {
+        Some(match self.dispatch(method, &params, from) {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err(error) => error_response(id, error),
         })
     }
 
-    fn dispatch(&self, method: &str, params: &Map<String, Value>) -> Result<Value, RpcError> {
+    fn dispatch(&self, method: &str, params: &Map<String, Value>, from: Option<&str>) -> Result<Value, RpcError> {
         match method {
-            "initialize" => Ok(self.initialize(params)),
+            "initialize" => Ok(self.initialize(params, from)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({
                 "tools": self.info.tools.iter().map(tool_json).collect::<Vec<_>>(),
             })),
-            "tools/call" => self.call_tool(params),
+            "tools/call" => self.call_tool(params, from),
             "prompts/list" => Ok(json!({
                 "prompts": self.info.prompts.iter().map(prompt_json).collect::<Vec<_>>(),
             })),
@@ -172,7 +189,15 @@ impl Session {
         }
     }
 
-    fn initialize(&self, params: &Map<String, Value>) -> Value {
+    /// Forget what is kept for a connection or HTTP session that ended.
+    pub fn forget(&self, from: &str) {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner()).remove(from);
+    }
+
+    fn initialize(&self, params: &Map<String, Value>, from: Option<&str>) -> Value {
+        if let (Some(from), Some(name)) = (from, params.get("clientInfo").and_then(|c| c.get("name")).and_then(Value::as_str)) {
+            self.clients.lock().unwrap_or_else(|e| e.into_inner()).insert(from.to_owned(), name.to_owned());
+        }
         let requested = params.get("protocolVersion").and_then(Value::as_str);
         let version = requested
             .filter(|v| PROTOCOL_VERSIONS.contains(v))
@@ -195,7 +220,7 @@ impl Session {
         })
     }
 
-    fn call_tool(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
+    fn call_tool(&self, params: &Map<String, Value>, from: Option<&str>) -> Result<Value, RpcError> {
         let name = params
             .get("name")
             .and_then(Value::as_str)
@@ -217,9 +242,12 @@ impl Session {
             }
         };
         let (reply, answer) = mpsc::channel();
+        let client = from.and_then(|f| self.clients.lock().unwrap_or_else(|e| e.into_inner()).get(f).cloned());
         let call = ToolCall {
             name: name.to_owned(),
             arguments,
+            client,
+            session: from.map(str::to_owned),
             reply,
         };
         let no_answer = || ToolResult::Err(format!("{} did not answer", self.info.name));
@@ -536,6 +564,29 @@ mod tests {
                    "structuredContent": {"files": 2}})
         );
 
+        drop(s);
+        app.join().unwrap();
+    }
+
+    #[test]
+    fn tool_calls_name_their_client() {
+        let (tx, rx) = mpsc::channel::<ToolCall>();
+        let s = Session::new(info(), tx);
+        let app = thread::spawn(move || {
+            for call in rx {
+                let who = format!("{:?} {:?}", call.client, call.session);
+                call.reply(ToolResult::Ok(who));
+            }
+        });
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "agent-x", "version": "1"}}});
+        s.handle_value_from(init, Some("c1"));
+        let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "echo"}});
+        let text = |r: Value| r["result"]["content"][0]["text"].as_str().unwrap().to_string();
+        assert_eq!(text(s.handle_value_from(call.clone(), Some("c1")).unwrap()), "Some(\"agent-x\") Some(\"c1\")");
+        assert_eq!(text(s.handle_value_from(call.clone(), Some("c2")).unwrap()), "None Some(\"c2\")");
+        s.forget("c1");
+        assert_eq!(text(s.handle_value(call).unwrap()), "None None");
         drop(s);
         app.join().unwrap();
     }

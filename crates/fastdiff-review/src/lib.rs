@@ -7,6 +7,7 @@
 
 pub mod buffer;
 pub mod noise;
+pub mod guide;
 pub mod order;
 pub mod report;
 pub mod smells;
