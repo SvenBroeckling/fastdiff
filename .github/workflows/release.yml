@@ -7,12 +7,19 @@ on:
   push:
     tags:
       - 'v*'
+  # Fallback when a tag arrived without a push event: Actions › Release › Run workflow,
+  # or `gh workflow run release.yml -f tag=v0.2.1`.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build and release, e.g. v0.2.1
+        required: true
 
 permissions:
   contents: write
 
 env:
-  TAG: ${{ github.ref_name }}
+  TAG: ${{ inputs.tag || github.ref_name }}
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
 
@@ -63,8 +70,10 @@ jobs:
         # SDKs are not needed.
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
-      - name: Check out the repository
+      - name: Check out the tag
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
 
       - name: Build ${{ matrix.name }}
         run: ci/build-artifacts.sh ${{ matrix.dockerfile }} dist ${{ matrix.args }}
