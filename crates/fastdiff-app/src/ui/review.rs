@@ -319,6 +319,21 @@ impl Review {
         annotations::store(cx)
     }
 
+    /// The reading guides agents stored for this comparison (`set_review_guide`), newest first.
+    /// An agent may have made the session before review mode was ever on here.
+    pub fn guides(&self, cx: &App) -> Vec<(String, fastdiff_review::guide::Guide)> {
+        let Some(store) = Self::store(cx) else { return Vec::new() };
+        let Some(id) = self.session.as_ref().map(|s| s.id).or_else(|| store.find_review_session(&self.key).ok().flatten().map(|s| s.id)) else {
+            return Vec::new();
+        };
+        store
+            .review_guides(id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(author, body, _)| Some((author, fastdiff_review::guide::Guide::parse(&body)?)))
+            .collect()
+    }
+
     /// Read the stored state of this comparison, if any.
     fn load(&mut self, cx: &mut Context<Self>) {
         let Some(store) = Self::store(cx) else { return };
@@ -600,11 +615,6 @@ impl Review {
         } else {
             UnitState::Unread
         }
-    }
-
-    /// Changed since the last round (a line not in its snapshot).
-    pub fn changed_since(&self, hash: u64) -> bool {
-        self.since.as_ref().is_some_and(|(_, s)| !s.contains(&hash))
     }
 
     pub fn set_confirmed(&mut self, unit_hash: u64, on: bool, cx: &mut Context<Self>) {

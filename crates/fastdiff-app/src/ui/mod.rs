@@ -996,7 +996,14 @@ impl Workspace {
         }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A buffer is built again from its source: the Unread buffer drops what you read since.
+        if let Some(TabView::File(f)) = self.tabs.get(self.active).map(|t| &t.view)
+            && let Some(source) = f.read(cx).buffer().map(|b| b.source.clone())
+        {
+            self.open_buffer(source, window, cx);
+            return;
+        }
         match self.tabs.get(self.active).map(|t| &t.view) {
             Some(TabView::Tree(t)) => t.update(cx, |t, cx| t.refresh(cx)),
             Some(TabView::File(f)) => f.update(cx, |f, cx| f.reload(cx)),
@@ -1282,7 +1289,7 @@ impl Render for Workspace {
             .font_family(cx.theme().font_family.clone())
             .on_action(cx.listener(|this, _: &NextFile, _, cx| this.step_file(true, cx)))
             .on_action(cx.listener(|this, _: &PrevFile, _, cx| this.step_file(false, cx)))
-            .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
+            .on_action(cx.listener(|this, _: &Refresh, window, cx| this.refresh(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.active, window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
                 let n = this.tabs.len().max(1);

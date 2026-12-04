@@ -161,7 +161,7 @@ fn picks(source: &Source, a: &Analysis, texts: &[[Option<TextFile>; 2]], st: &St
         }
         Source::Findings => {
             let mut fs: Vec<_> = a.findings.iter().collect();
-            fs.sort_by(|x, y| y.severity.cmp(&x.severity));
+            fs.sort_by_key(|f| std::cmp::Reverse(f.severity));
             for fnd in fs {
                 let f = fnd.file as usize;
                 let Some(fr) = a.files.get(f) else { continue };

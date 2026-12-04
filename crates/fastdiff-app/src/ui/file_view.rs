@@ -3339,6 +3339,9 @@ struct NoteMark {
     first: bool,
 }
 
+/// Names the change touched (1 added, 2 changed, 3 removed) and their underline colors.
+type IdentMarks = (Arc<std::collections::HashMap<String, u8>>, [Hsla; 3]);
+
 /// Everything the painter needs, captured at render time.
 struct PaintState {
     buffer: Option<Arc<super::buffer::BufferInfo>>,
@@ -3361,7 +3364,7 @@ struct PaintState {
     dim_read: Option<Hsla>,
     items: Arc<Vec<Vec<fastdiff_review::Item>>>,
     /// Names the change added (1), changed (2) or removed (3), with their underline colors.
-    ident_marks: Option<(Arc<std::collections::HashMap<String, u8>>, [Hsla; 3])>,
+    ident_marks: Option<IdentMarks>,
     notes: Arc<Vec<Vec<NoteMark>>>,
     gutter: Rc<Vec<GutterItem>>,
     /// Display row of each line, per pane (overview ticks).

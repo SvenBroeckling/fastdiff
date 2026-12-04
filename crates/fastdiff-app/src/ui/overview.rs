@@ -41,13 +41,16 @@ pub struct OverviewView {
     review: Entity<Review>,
     workspace: WeakEntity<Workspace>,
     focus: FocusHandle,
+    /// The agents' reading guides, read when the overview opens.
+    guides: Vec<(String, fastdiff_review::guide::Guide)>,
     _sub: gpui::Subscription,
 }
 
 impl OverviewView {
     pub fn new(review: Entity<Review>, workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&review, |_, _, cx| cx.notify());
-        Self { review, workspace, focus: cx.focus_handle(), _sub: sub }
+        let guides = review.read(cx).guides(cx);
+        Self { review, workspace, focus: cx.focus_handle(), guides, _sub: sub }
     }
 }
 
@@ -127,7 +130,7 @@ impl Render for OverviewView {
         if mode {
             size.push_str(&format!(" · {:.0} min left", minutes(left.max(0.0), rate).ceil()));
         }
-        let advice = (lines > 400).then(|| {
+        let advice = (lines > 400).then_some({
             "That is more than one sitting: reviews find fewer problems after 200 to 400 lines or an hour. Read it group by group; the Unread buffer picks up where you stopped."
         });
 
@@ -245,6 +248,45 @@ impl Render for OverviewView {
                 .on_click(open(Source::Symbol(name)))
         });
 
+        // The agents' guides: what the change is for, its chapters, what the guide leaves out.
+        let mut guide_els: Vec<gpui::AnyElement> = Vec::new();
+        for (gi, (author, g)) in self.guides.iter().enumerate() {
+            guide_els.push(heading(&format!("Guide by {author}")).into_any_element());
+            if !g.intent.is_empty() {
+                guide_els.push(div().text_sm().child(g.intent.clone()).into_any_element());
+            }
+            for (ci, ch) in g.chapters.iter().enumerate() {
+                let place = ch.places.first().cloned();
+                let ws = self.workspace.clone();
+                guide_els.push(
+                    row(format!("guide-{gi}-{ci}").into())
+                        .child(div().w(px(24.0)).text_color(muted).child(format!("{}.", ci + 1)))
+                        .child(div().w(px(260.0)).truncate().child(ch.title.clone()))
+                        .child(div().flex_1().min_w_0().truncate().text_color(muted).child(ch.why.clone()))
+                        .child(div().text_xs().text_color(muted).child(format!("{} places", ch.places.len())))
+                        .on_click(move |_, window, cx| {
+                            let Some(p) = &place else { return };
+                            let pane = if p.side == fastdiff_review::Side::Old { 0 } else { 1 };
+                            let (file, line) = (p.file.clone(), p.line.unwrap_or(1).saturating_sub(1));
+                            let _ = ws.update(cx, |w, cx| w.reveal_in_comparison(file, pane, line, window, cx));
+                        })
+                        .into_any_element(),
+                );
+            }
+            let unexplained = g.unexplained(&a).len();
+            let missing = g.missing(&a);
+            let mut notes = Vec::new();
+            if unexplained > 0 {
+                notes.push(format!("{unexplained} changed units are in no chapter: read them yourself."));
+            }
+            if !missing.is_empty() {
+                notes.push(format!("Expected but not found in the change: {}.", missing.join(", ")));
+            }
+            if !notes.is_empty() {
+                guide_els.push(div().text_sm().text_color(theme.warning).child(notes.join(" ")).into_any_element());
+            }
+        }
+
         v_flex()
             .id("overview")
             .track_focus(&self.focus)
@@ -264,6 +306,7 @@ impl Render for OverviewView {
                     .child(Button::new("open-flagged").small().outline().label("Flagged").on_click(open(Source::Flagged)))
                     .child(Button::new("open-pins").small().outline().label("Pinboard").on_click(open(Source::Pinboard))),
             )
+            .children(guide_els)
             .child(heading("Groups").child(div().text_xs().text_color(muted).font_weight(gpui::FontWeight::NORMAL).child("Code that defines and uses the same names, best read together. Risk comes from findings, how many places use the code and its size. Click a group to read it as one buffer.")))
             .children(groups)
             .child(heading("Set aside"))
