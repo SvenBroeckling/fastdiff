@@ -1,6 +1,8 @@
 //! GPUI front end.
 
 mod actions;
+pub mod annotations;
+mod gutter;
 mod bookmarks;
 mod colors;
 mod command;
@@ -9,6 +11,7 @@ mod file_view;
 mod goto_file;
 mod menu_bar;
 mod menus;
+mod palette;
 mod search;
 mod settings_dialog;
 mod shortcuts;
@@ -44,7 +47,7 @@ use start::{StartEvent, StartView};
 use tree_view::{TreeEvent, TreeView};
 
 // Icons beyond gpui-kit's default set (the full Lucide catalog would add 7 MB).
-gpui_kit_assets::icon_assets!(ExtraIcons, [BetweenHorizontalStart, Columns2, FoldVertical, Pilcrow, Rows2, Space, TextWrap, ListTree, List, Eye, EyeOff, ChevronsUpDown, ChevronsDownUp, Scale, RefreshCw, CaseSensitive, Search]);
+gpui_kit_assets::icon_assets!(ExtraIcons, [BetweenHorizontalStart, Columns2, FoldVertical, Pilcrow, Rows2, Space, TextWrap, ListTree, List, Eye, EyeOff, ChevronsUpDown, ChevronsDownUp, Scale, RefreshCw, CaseSensitive, Search, MessageSquare, MessageSquareText, CircleQuestionMark, TriangleAlert, Lightbulb, Bookmark]);
 
 struct AppAssets;
 
@@ -71,6 +74,8 @@ pub fn run(request: Request, origin: Option<Origin>, args: Args) {
         gpui_component::init(cx);
         state::init(cx);
         actions::bind(cx);
+        annotations::init(cx);
+        crate::mcp::init(cx);
         menus::install(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         let blur = state::settings(cx).blur;
@@ -87,6 +92,7 @@ pub fn run(request: Request, origin: Option<Origin>, args: Args) {
         };
         let window = cx.open_window(options, |window, cx| {
             let ws = cx.new(|cx| Workspace::new(request, origin, args, window, cx));
+            crate::mcp::register_workspace(window.window_handle(), ws.downgrade(), cx);
             cx.new(|cx| Root::new(ws, window, cx))
         });
         if let Err(e) = window {
@@ -203,6 +209,9 @@ impl Workspace {
             if window.is_window_active() && state::settings(cx).reload_on_focus {
                 this.check_external_changes(cx);
             }
+            if window.is_window_active() {
+                annotations::poll(cx);
+            }
         });
         let state_sub = cx.observe_global::<state::AppState>(|this, cx| this.sync_menus(cx));
         let menu_bar = menu_bar::MenuBar::new(cx);
@@ -231,6 +240,8 @@ impl Workspace {
                 "add-bookmark" => Box::new(AddBookmark),
                 "shortcuts" => Box::new(ShowShortcuts),
                 "inline" => Box::new(ToggleInline),
+                "palette" => Box::new(CommandPalette),
+                "annotations" => Box::new(ShowAnnotations),
                 _ => Box::new(About),
             };
             cx.defer_in(window, move |_, window, cx| {
@@ -347,9 +358,11 @@ impl Workspace {
         let file_opts = self.file_options(cx);
         let title = path.rsplit('/').next().unwrap_or(&path).to_string();
         let key = Some(path.clone());
+        let roots = tree.read(cx).note_roots();
         let view = cx.new(|cx| {
             let mut v = FileDiffView::new(files, labels, file_opts, cx);
             v.set_bookmark_key(origin, key);
+            v.set_note_roots(roots, cx);
             v
         });
         // No origin: the tab is not a stored comparison of its own (recent list, dedup).
@@ -370,8 +383,34 @@ impl Workspace {
     }
 
     /// The navigator beside the active tab, if it belongs to a folder or git comparison.
-    fn active_tree(&self) -> Option<Entity<TreeView>> {
+    pub fn active_tree(&self) -> Option<Entity<TreeView>> {
         self.tabs.get(self.active).and_then(|t| t.tree.clone())
+    }
+
+    pub fn active_title(&self) -> String {
+        self.tabs.get(self.active).map(|t| t.title.to_string()).unwrap_or_default()
+    }
+
+    /// For agents (MCP `get_view`): the tabs and what the active one shows.
+    pub fn view_info(&self, cx: &App) -> serde_json::Value {
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| serde_json::json!({ "title": t.title.to_string(), "active": i == self.active, "file": t.path }))
+            .collect();
+        let tree = self.active_tree().map(|t| {
+            let t = t.read(cx);
+            serde_json::json!({
+                "folders": t.note_dirs(),
+                "selected_file": t.here(cx).map(|(p, _)| p),
+            })
+        });
+        serde_json::json!({
+            "tabs": tabs,
+            "comparison": tree,
+            "file": self.active_file_view(cx).map(|f| f.read(cx).view_info()),
+        })
     }
 
     /// The file and cursor of the active tab, for the go to definition jump list.
@@ -385,6 +424,86 @@ impl Workspace {
             }
             TabView::Start(_) => None,
         }
+    }
+
+    /// Show annotation `a`: in an open comparison that has its file, else on its own
+    /// (`new_tab`: in a tab of its own).
+    pub fn goto_annotation(&mut self, a: &fastdiff_annotations::Annotation, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let line = a.line.saturating_sub(1);
+        // The active comparison first, then the other tabs.
+        let mut order: Vec<usize> = (0..self.tabs.len()).collect();
+        order.sort_by_key(|&i| i != self.active);
+        for i in order {
+            let Some(tree) = self.tabs[i].tree.clone() else { continue };
+            let Some((rel, pane)) = tree.read(cx).rel_path(&a.path, a.side) else { continue };
+            if !matches!(self.tabs[i].view, TabView::Tree(_)) && self.tabs[i].path.as_deref() != Some(rel.as_str()) && !new_tab {
+                // A kept tab of another file: use the comparison's own tab.
+                if let Some(ix) = self.tabs.iter().position(|t| matches!(&t.view, TabView::Tree(v) if *v == tree)) {
+                    self.select_tab(ix, window, cx);
+                }
+            } else {
+                self.select_tab(i, window, cx);
+            }
+            if new_tab {
+                self.open_tab_at(&rel, pane, line, window, cx);
+            } else if let Some(TabView::File(f)) = self.tabs.get(self.active).map(|t| &t.view) {
+                let f = f.clone();
+                f.update(cx, |f, cx| f.goto_line(pane, line, cx));
+                window.focus(&f.focus_handle(cx), cx);
+            } else {
+                tree.update(cx, |t, cx| t.reveal(rel, Some((pane, line)), cx));
+                let t = tree.clone();
+                cx.defer_in(window, move |_, window, cx| {
+                    if let Some(f) = t.read(cx).file_view() {
+                        window.focus(&f.focus_handle(cx), cx);
+                    }
+                });
+            }
+            return;
+        }
+        self.show_file(&a.path, Some(line), window, cx);
+    }
+
+    /// One file on its own at `line` (0-based): in a git repository its changes against HEAD
+    /// (only this file listed), else the file alone.
+    pub fn show_file(&mut self, file: &std::path::Path, line: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        let repo = fastdiff_git::Repo::discover(file.parent().unwrap_or(file)).ok().and_then(|r| r.workdir().map(|w| (r, w)));
+        if let Some((_, workdir)) = repo {
+            let args = Args { repo: Some(workdir.clone()), ..Default::default() };
+            if let Ok(req @ Request::Trees(_)) = cli::resolve_in(&args, &workdir) {
+                let origin = cli::origin_in(&args, &workdir);
+                self.open_origin_request(req, origin, window, cx);
+                if let (Some(tree), Ok(rel)) = (self.active_tree(), file.strip_prefix(&workdir)) {
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    let pane = 1;
+                    tree.update(cx, |t, cx| {
+                        t.set_only(Some(vec![rel.clone()]), cx);
+                        t.reveal(rel, line.map(|l| (pane, l)), cx);
+                    });
+                }
+                return;
+            }
+        }
+        let files = vec![FileSpec::Path(file.to_path_buf()), FileSpec::Path(file.to_path_buf())];
+        self.open(Request::Files { files, labels: Vec::new() }, None, window, cx);
+        if let (Some(f), Some(l)) = (self.active_file_view(cx), line) {
+            f.update(cx, |f, cx| f.goto_line(1, l, cx));
+        }
+    }
+
+    /// Open `req` for `origin`, or switch to the tab that already shows it.
+    pub fn open_origin_request(&mut self, req: Request, origin: Origin, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.iter().position(|t| t.origin.as_ref() == Some(&origin)) {
+            Some(ix) => self.activate(ix, window, cx),
+            None => self.open(req, Some(origin), window, cx),
+        }
+    }
+
+    /// The folders on disk of the open comparisons.
+    fn open_dirs(&self, cx: &App) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.tree.as_ref()).flat_map(|t| t.read(cx).note_dirs()).collect();
+        dirs.dedup();
+        dirs
     }
 
     /// Focus the file list beside the active tab.
@@ -666,7 +785,7 @@ impl Workspace {
     }
 
     /// The file view of the active tab (directly or inside a tree comparison).
-    fn active_file_view(&self, cx: &App) -> Option<Entity<FileDiffView>> {
+    pub fn active_file_view(&self, cx: &App) -> Option<Entity<FileDiffView>> {
         match self.tabs.get(self.active).map(|t| &t.view) {
             Some(TabView::File(f)) => Some(f.clone()),
             Some(TabView::Tree(t)) => t.read(cx).file_view().cloned(),
@@ -991,6 +1110,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, a: &SetMark, window, cx| this.set_mark(a.0, window, cx)))
             .on_action(cx.listener(|this, a: &JumpMark, window, cx| this.jump_mark(a.0, window, cx)))
             .on_action(cx.listener(|_, _: &ShowShortcuts, window, cx| shortcuts::open(window, cx)))
+            .on_action(cx.listener(|_, _: &CommandPalette, window, cx| palette::open(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowAnnotations, window, cx| {
+                let dirs = this.open_dirs(cx);
+                annotations::open_list(cx.entity().downgrade(), dirs, window, cx)
+            }))
             .on_action(cx.listener(|this, a: &OpenMenu, window, cx| {
                 this.menu_bar.update(cx, |m, cx| m.toggle(a.0, window, cx));
             }))
@@ -1036,13 +1160,19 @@ pub(crate) fn test_app(cx: &mut gpui::TestAppContext, settings: impl FnOnce(&mut
         let dir = std::env::temp_dir().join(format!("fastdiff-test-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // SAFETY: set once, before any test reads it.
-        unsafe { std::env::set_var("FASTDIFF_CONFIG_DIR", &dir) };
+        unsafe {
+            std::env::set_var("FASTDIFF_CONFIG_DIR", &dir);
+            std::env::set_var("FASTDIFF_DATA_DIR", &dir);
+            std::env::set_var("FASTDIFF_MCP_ENDPOINT", dir.join("mcp.sock"));
+        }
     });
     cx.update(|cx| {
         gpui_component::init(cx);
         state::init(cx);
         actions::bind(cx);
         menus::install(cx);
+        annotations::init(cx);
+        crate::mcp::init(cx);
         gpui::BorrowAppContext::update_global::<state::AppState, _>(cx, |s, _| settings(&mut s.settings));
     });
 }
@@ -1085,6 +1215,7 @@ mod ui_tests {
         let (_, cx) = cx.add_window_view(move |window, cx| {
             let ws = cx.new(|cx| Workspace::new(Request::Trees(spec), None, Args::default(), window, cx));
             *s2.borrow_mut() = Some(ws.clone());
+            crate::mcp::register_workspace(window.window_handle(), ws.downgrade(), cx);
             Root::new(ws, window, cx)
         });
         let ws: Entity<Workspace> = slot.borrow_mut().take().unwrap();
@@ -1302,6 +1433,194 @@ mod ui_tests {
         assert_eq!(active, 1);
         let loc = cx.update(|_, cx| ws.read(cx).active_location(cx));
         assert_eq!(loc, Some(("src/args.rs".into(), Some((1, 1)))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn file_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<FileDiffView> {
+        cx.run_until_parked();
+        cx.update(|_, cx| ws.read(cx).active_file_view(cx).unwrap())
+    }
+
+    #[gpui::test]
+    fn annotations_on_lines_and_in_the_list(cx: &mut TestAppContext) {
+        let files = [("x.rs", "a\nb\nc\nd\n", "a\nB\nc\nd\n"), ("y.rs", "1\n", "2\n")];
+        let (ws, cx, dir) = tree_workspace(cx, "notes", &files, true);
+        let x = fastdiff_annotations::normalize_path(&dir.join("b/x.rs")).unwrap();
+        let store = cx.update(|_, cx| annotations::store(cx).unwrap());
+        let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.clone()), include_resolved: true, ..Default::default() });
+        let note = |line: u32, body: &str| fastdiff_annotations::NewAnnotation {
+            path: x.clone(),
+            side: None,
+            line,
+            end_line: None,
+            anchor: ["a", "B", "c", "d"][line as usize - 1].into(),
+            body: body.into(),
+            kind: fastdiff_annotations::Kind::Explanation,
+            author: "test".into(),
+            topic: Some("t".into()),
+        };
+        store.add(note(2, "Upper case now. Because.")).unwrap();
+        store.add(note(4, "The end.")).unwrap();
+        cx.update(|_, cx| annotations::changed(cx));
+        let f = file_view(&ws, cx);
+        let marks = cx.update(|_, cx| f.read(cx).note_lines());
+        assert_eq!(marks, vec![(1, 1), (1, 3)], "on the right side, 0-based");
+        // The navigator shows a badge on x.rs.
+        let counts = cx.update(|_, cx| ws.read(cx).active_tree().unwrap().read(cx).note_count("x.rs"));
+        assert_eq!(counts, Some(2));
+        // Alt+N goes from note to note and wraps around (the cursor starts on the change).
+        let at = |cx: &mut VisualTestContext| cx.update(|_, cx| f.read(cx).cursor_location().map(|c| (c.0, c.1)));
+        cx.simulate_keystrokes("ctrl-w l");
+        assert_eq!(at(cx), Some((1, 1)));
+        cx.simulate_keystrokes("alt-n");
+        assert_eq!(at(cx), Some((1, 3)));
+        cx.simulate_keystrokes("alt-n");
+        assert_eq!(at(cx), Some((1, 1)));
+        cx.simulate_keystrokes("alt-shift-n");
+        assert_eq!(at(cx), Some((1, 3)));
+        // The list: Enter shows the note's line.
+        cx.simulate_keystrokes("ctrl-shift-a");
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_input("upper");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        let f = file_view(&ws, cx);
+        assert_eq!(cx.update(|_, cx| f.read(cx).cursor_location().map(|c| (c.0, c.1))), Some((1, 1)));
+        assert!(cx.update(|window, cx| f.focus_handle(cx).is_focused(window)), "the comparison has the focus");
+        let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.clone()), include_resolved: true, ..Default::default() });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn gutter_icon_lane(cx: &mut TestAppContext) {
+        let files = [("g.rs", "a\nb\nc\nd\ne\n", "a\nB\nc\nd\nE\n")];
+        let (ws, cx, dir) = tree_workspace(cx, "gutter", &files, true);
+        let path = fastdiff_annotations::normalize_path(&dir.join("b/g.rs")).unwrap();
+        let store = cx.update(|_, cx| annotations::store(cx).unwrap());
+        let add = |line: u32, kind| {
+            store
+                .add(fastdiff_annotations::NewAnnotation {
+                    path: path.clone(),
+                    side: None,
+                    line,
+                    end_line: None,
+                    anchor: String::new(),
+                    body: format!("note {line}"),
+                    kind,
+                    author: "test".into(),
+                    topic: Some("gutter-test".into()),
+                })
+                .unwrap()
+        };
+        add(2, fastdiff_annotations::Kind::Explanation);
+        add(5, fastdiff_annotations::Kind::Explanation);
+        cx.update(|_, cx| annotations::changed(cx));
+        let f = file_view(&ws, cx);
+        let at = |cx: &mut VisualTestContext| cx.update(|_, cx| f.read(cx).cursor_location().map(|c| (c.0, c.1)));
+        cx.simulate_keystrokes("ctrl-w l");
+        assert_eq!(at(cx), Some((1, 1)));
+        // F2 without problems: every item.
+        cx.simulate_keystrokes("f2");
+        assert_eq!(at(cx), Some((1, 4)));
+        // With a problem, F2 goes only there.
+        add(3, fastdiff_annotations::Kind::Issue);
+        cx.update(|_, cx| annotations::changed(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f2");
+        assert_eq!(at(cx), Some((1, 2)));
+        cx.simulate_keystrokes("f2");
+        assert_eq!(at(cx), Some((1, 2)), "the only problem, again");
+        // Alt+Enter with one item opens it: the annotation dialog of the line.
+        cx.simulate_keystrokes("alt-enter");
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        // A second note on the same line: two items, so a menu.
+        add(3, fastdiff_annotations::Kind::Note);
+        cx.update(|_, cx| annotations::changed(cx));
+        cx.run_until_parked();
+        let items = cx.update(|_, cx| f.read(cx).gutter_on(1, 2));
+        assert_eq!(items.len(), 2);
+        assert!(items[0].starts_with("issue"), "the issue ranks first: {items:?}");
+        cx.simulate_keystrokes("g .");
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("escape");
+        let _ = store.delete_where(&fastdiff_annotations::Filter { topic: Some("gutter-test".into()), include_resolved: true, ..Default::default() });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn command_palette_runs_menu_commands(cx: &mut TestAppContext) {
+        let files = [("x.txt", "1\n", "2\n")];
+        let (ws, cx, dir) = tree_workspace(cx, "palette", &files, false);
+        let cmds = cx.update(|window, cx| palette::commands(window.focused(cx).as_ref(), window, cx));
+        let find = |label: &str| cmds.iter().find(|c| c.label == label).map(|c| c.keys.clone());
+        assert_eq!(find("Edit › Annotations…").as_deref(), Some("Ctrl+Shift+A"), "with its keys");
+        assert!(find("View › Command Palette…").is_some());
+        cx.simulate_keystrokes("ctrl-shift-p");
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_input("edit annotations");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let title = cx.update(|window, cx| window.has_active_dialog(cx));
+        assert!(title, "the annotation list replaced the palette");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(state(&ws, cx).0.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn agents_show_a_subset_and_annotate(cx: &mut TestAppContext) {
+        let files = [("x.rs", "a\nb\n", "a\nB\n"), ("y.rs", "1\n", "2\n"), ("z.rs", "1\n", "3\n")];
+        let (ws, cx, dir) = tree_workspace(cx, "mcp", &files, false);
+        let (a, b) = (dir.join("a").display().to_string(), dir.join("b").display().to_string());
+        let call = |cx: &mut VisualTestContext, name: &str, args: serde_json::Value| {
+            let r = std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool(name, &args, cx));
+            cx.run_until_parked();
+            match r {
+                Ok(fastdiff_mcp::ToolResult::Ok(t)) => t,
+                Ok(fastdiff_mcp::ToolResult::Json(v)) => v.to_string(),
+                Ok(fastdiff_mcp::ToolResult::Err(e)) | Err(e) => panic!("{name}: {e}"),
+            }
+        };
+        // A new tab with two of three files hidden, the cursor on y.rs line 1; asking again
+        // switches to that tab instead of opening another.
+        let args = serde_json::json!({ "paths": [a, b], "files": ["y.rs"], "file": "y.rs", "line": 1 });
+        let r = call(cx, "show_diff", args.clone());
+        assert!(r.starts_with("Showing"), "{r}");
+        assert_eq!(state(&ws, cx).0.len(), 2);
+        cx.update(|window, cx| ws.update(cx, |w, cx| w.select_tab(0, window, cx)));
+        call(cx, "show_diff", args);
+        assert_eq!((state(&ws, cx).0.len(), state(&ws, cx).1), (2, 1));
+        cx.update(|window, cx| ws.update(cx, |w, cx| w.close(0, window, cx)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tree-row:x.rs").is_none());
+        assert!(cx.debug_bounds("tree-row:y.rs").is_some());
+        assert!(cx.debug_bounds("show-hidden-files").is_some(), "the bar offers to show them again");
+        let view = call(cx, "get_view", serde_json::json!({}));
+        assert!(view.contains("y.rs"), "{view}");
+        // Notes go in by path relative to cwd; deleting needs a filter.
+        let r = call(cx, "add_annotations", serde_json::json!({ "cwd": dir.join("b"), "topic": "mcp-test",
+            "notes": [{ "file": "y.rs", "line": 1, "body": "Two now.", "kind": "issue" }] }));
+        assert!(r.contains("ids"), "{r}");
+        let f = file_view(&ws, cx);
+        assert_eq!(cx.update(|_, cx| f.read(cx).note_lines()), vec![(1, 0)]);
+        assert!(std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool("delete_annotations", &serde_json::json!({}), cx)).is_err());
+        let r = call(cx, "delete_annotations", serde_json::json!({ "topic": "mcp-test" }));
+        assert_eq!(r, "Deleted 1 annotation.");
+        assert!(cx.update(|_, cx| f.read(cx).note_lines()).is_empty());
+        // Show all again.
+        let bar = cx.debug_bounds("show-hidden-files").unwrap().center();
+        cx.simulate_click(bar, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tree-row:x.rs").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,18 +9,70 @@ use fastdiff_git::{GitCompare, Repo, Side, parse_spec};
 use crate::config::Origin;
 use crate::input::{FileSpec, Request, TreeSpec, fs_source};
 
+const LONG_HELP: &str = "\
+Git:
+  As difftool, in ~/.gitconfig:
+    [diff]
+        tool = fastdiff
+    [difftool \"fastdiff\"]
+        cmd = fastdiff \"$LOCAL\" \"$REMOTE\"
+  `fastdiff a..b` shows the same as `git difftool -d a..b`, without temporary folders.
+
+Headless output (scripts, CI, agents):
+  fastdiff --brief dirA dirB        list differing files, like diff -rq
+  fastdiff --stat main..feature     changed files with +/- line counts
+  fastdiff --json main..feature     the same as JSON
+  fastdiff --quick dirA dirB        trust size + mtime instead of reading content
+
+AI agents (MCP):
+  fastdiff has an MCP server: agents make diffs, open comparisons in the window, limit the file
+  list to what they talk about, and annotate lines to explain changes.
+  stdio, for Claude Code and most agents (fastdiff starts itself when it is not running):
+    claude mcp add fastdiff -- fastdiff --mcp
+  For other clients the same as JSON:
+    {\"mcpServers\": {\"fastdiff\": {\"command\": \"fastdiff\", \"args\": [\"--mcp\"]}}}
+  HTTP, after turning it on in Settings > MCP Server (no login: anyone who reaches the address
+  can use it, so keep it on 127.0.0.1):
+    claude mcp add --transport http fastdiff http://127.0.0.1:7457/mcp
+  Tools: diff, show_diff, show_file, get_view, add_annotations, list_annotations,
+  update_annotation, delete_annotations. Prompts: review, explain, tour.
+
+In the window:
+  F1 lists all keys (type to filter), Ctrl+Shift+P runs any command, Ctrl+P goes to a file.
+  Annotations: Ctrl+Shift+A lists them, Ctrl+Shift+M annotates the cursor line.
+
+Files:
+  Settings, bookmarks, recent list   ~/.config/fastdiff/ (Windows: %APPDATA%\\fastdiff\\)
+  Annotations (SQLite)               ~/.local/share/fastdiff/annotations.db
+                                     (Windows: %APPDATA%\\fastdiff\\annotations.db)
+
+Environment:
+  FASTDIFF_CONFIG_DIR     use another settings folder
+  FASTDIFF_DATA_DIR       use another folder for the annotation database
+  FASTDIFF_MCP_ENDPOINT   socket path for --mcp (to keep several fastdiffs apart)
+  RUST_LOG                log level, e.g. RUST_LOG=fastdiff=debug
+
+Exit status:
+  Headless modes: 0 equal, 1 different, 2 error. Window and --mcp: 0, or 1 on error.";
+
 /// Fast diff and compare tool for files, directories and git revisions.
+///
+/// Without options fastdiff opens a window. With --stat, --brief or --json it prints the
+/// comparison and exits; with --mcp it connects an AI agent to fastdiff.
 ///
 /// Examples:
 ///   fastdiff a.txt b.txt              compare two files
+///   fastdiff a.txt base.txt b.txt     3-way compare (middle = base)
 ///   fastdiff dirA dirB [dirC]         compare directories (2 or 3 way)
 ///   fastdiff main..feature            compare two git revisions
+///   fastdiff main feature             the same
 ///   fastdiff main...feature           compare feature against merge-base(main, feature)
 ///   fastdiff HEAD~3                   compare a revision with the working tree
-///   fastdiff --cached                 compare HEAD with the index
+///   fastdiff --cached                 compare HEAD with the index (staged changes)
 ///   fastdiff                          inside a repository: uncommitted changes
+///   fastdiff -C path/to/repo v1..v2   use another repository
 #[derive(Parser, Debug, Clone, Default)]
-#[command(version, about, verbatim_doc_comment)]
+#[command(version, about, verbatim_doc_comment, after_help = "Use --help for git setup, agents (MCP), files and exit status.", after_long_help = LONG_HELP)]
 pub struct Args {
     /// Files, directories or git revision specs.
     pub paths: Vec<String>,
@@ -36,6 +88,11 @@ pub struct Args {
     /// Label for a pane (repeatable, in pane order).
     #[arg(short = 'L', long = "label")]
     pub labels: Vec<String>,
+
+    /// MCP server on stdio for AI agents: connects to the running fastdiff window and starts
+    /// one when there is none. Add it to an agent with: claude mcp add fastdiff -- fastdiff --mcp
+    #[arg(long)]
+    pub mcp: bool,
 
     /// Headless: print a change summary with line counts and exit (exit 1 if different).
     #[arg(long)]
@@ -53,9 +110,10 @@ pub struct Args {
     #[arg(long)]
     pub quick: bool,
 
-    /// Ignore whitespace changes in file comparisons (-w: all, -b: amount).
+    /// Ignore all whitespace when comparing lines.
     #[arg(short = 'w', long = "ignore-all-space")]
     pub ignore_all_space: bool,
+    /// Ignore changes in the amount of whitespace.
     #[arg(short = 'b', long = "ignore-space-change")]
     pub ignore_space_change: bool,
 
@@ -66,6 +124,27 @@ pub struct Args {
 
 pub fn resolve(args: &Args) -> anyhow::Result<Request> {
     let cwd = std::env::current_dir().context("current directory")?;
+    resolve_in(args, &cwd)
+}
+
+/// Like `resolve`, with relative paths and the repository taken from `cwd` (MCP requests).
+pub fn resolve_in(args: &Args, cwd: &Path) -> anyhow::Result<Request> {
+    let mut abs_args;
+    let args = if args.paths.iter().any(|a| Path::new(a).is_relative() && cwd.join(a).exists())
+        || args.repo.as_ref().is_some_and(|r| r.is_relative())
+    {
+        abs_args = args.clone();
+        for a in &mut abs_args.paths {
+            if Path::new(a.as_str()).is_relative() && cwd.join(a.as_str()).exists() {
+                *a = cwd.join(a.as_str()).display().to_string();
+            }
+        }
+        abs_args.repo = args.repo.as_ref().map(|r| cwd.join(r));
+        &abs_args
+    } else {
+        args
+    };
+    let cwd = cwd.to_path_buf();
     let repo_root = args.repo.clone().unwrap_or_else(|| cwd.clone());
 
     if args.cached {
@@ -170,7 +249,12 @@ fn git_request(repo: Repo, cmp: GitCompare) -> anyhow::Result<Request> {
 /// The comparison `args` asks for, with existing paths made absolute, so it can be stored
 /// (bookmarks, recent list) and resolved again later from any working directory.
 pub fn origin(args: &Args) -> Origin {
-    let cwd = std::env::current_dir().unwrap_or_default();
+    origin_in(args, &std::env::current_dir().unwrap_or_default())
+}
+
+/// Like `origin`, with relative paths taken from `cwd`.
+pub fn origin_in(args: &Args, cwd: &Path) -> Origin {
+    let cwd = cwd.to_path_buf();
     let abs = |p: &Path| -> PathBuf {
         let p = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
         std::path::absolute(&p).unwrap_or(p)
@@ -179,11 +263,13 @@ pub fn origin(args: &Args) -> Origin {
         .paths
         .iter()
         .map(|a| {
-            let p = Path::new(a);
-            if a != "/dev/null" && a != "nul" && p.exists() { abs(p).display().to_string() } else { a.clone() }
+            let p = cwd.join(a);
+            if a != "/dev/null" && a != "nul" && p.exists() { abs(&p).display().to_string() } else { a.clone() }
         })
         .collect::<Vec<_>>();
-    let uses_repo = args.cached || paths.is_empty() || args.paths.iter().any(|a| !exists_or_devnull(a));
+    let uses_repo = args.cached
+        || paths.is_empty()
+        || args.paths.iter().any(|a| !(a == "/dev/null" || a == "nul" || cwd.join(a).exists()));
     let repo = match &args.repo {
         Some(r) => Some(abs(r)),
         None if uses_repo => Repo::discover(&cwd).ok().and_then(|r| r.workdir()).or(Some(cwd.clone())),

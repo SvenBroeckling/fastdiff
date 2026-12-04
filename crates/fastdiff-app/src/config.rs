@@ -136,7 +136,22 @@ pub struct Settings {
     pub flat_list: bool,
     /// Glob patterns of names to skip, separated by spaces or commas.
     pub exclude: String,
+
+    // MCP server (for AI agents)
+    /// The HTTP transport (off by default: it has no login).
+    pub mcp_enabled: bool,
+    /// Listen address of the HTTP transport, `host:port`.
+    pub mcp_address: String,
+    /// Agents can start and use fastdiff with `fastdiff --mcp` (a socket only this user can open).
+    pub mcp_stdio: bool,
+    /// Show annotations in comparisons and the file list.
+    pub show_annotations: bool,
+    /// The icon lane left of the line numbers (notes, bookmarks); off: the compact gutter.
+    pub gutter_icons: bool,
 }
+
+
+pub const DEFAULT_MCP_ADDRESS: &str = "127.0.0.1:7457";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -170,6 +185,11 @@ impl Default for Settings {
             show_identical: false,
             flat_list: false,
             exclude: fastdiff_tree::NameFilter::default_patterns().join(" "),
+            mcp_enabled: false,
+            mcp_stdio: true,
+            mcp_address: DEFAULT_MCP_ADDRESS.into(),
+            show_annotations: true,
+            gutter_icons: true,
         }
     }
 }

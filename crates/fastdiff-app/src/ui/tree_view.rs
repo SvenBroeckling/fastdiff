@@ -22,7 +22,7 @@ use gpui_component::{
     Disableable as _,
     ActiveTheme as _, Icon, IconName, Sizable as _,
     Selectable as _,
-    button::{Button, ButtonGroup},
+    button::{Button, ButtonGroup, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -65,6 +65,13 @@ pub struct TreeView {
     jumps_fwd: Vec<(String, Option<(usize, u32)>)>,
     flat: bool,
     show_same: bool,
+    /// Set by an agent (MCP `show_diff` with `files`): only these paths (files, or folders
+    /// with everything below) are listed until the user shows all again.
+    only: Option<Vec<String>>,
+    /// Files the `only` set hides (for the "N files hidden" bar).
+    hidden: usize,
+    /// Unresolved annotations per file path of the comparison (badges in the list).
+    note_counts: HashMap<String, usize>,
     filter_input: Entity<InputState>,
     filter: String,
     selected: Option<NodeId>,
@@ -143,6 +150,9 @@ impl TreeView {
             jumps_fwd: Vec::new(),
             flat: settings.flat_list,
             show_same: settings.show_identical,
+            only: None,
+            hidden: 0,
+            note_counts: HashMap::new(),
             filter_input,
             filter: String::new(),
             selected: None,
@@ -155,8 +165,69 @@ impl TreeView {
             _poll: Task::ready(()),
             _subs: vec![sub],
         };
+        if cx.has_global::<super::annotations::Notes>() {
+            this._subs.push(cx.observe_global::<super::annotations::Notes>(|this, cx| {
+                this.refresh_note_counts(cx);
+                cx.notify();
+            }));
+        }
+        this.refresh_note_counts(cx);
         this.start_polling(cx);
         this
+    }
+
+    /// Per pane, the folder on disk its paths are relative to; the working tree for git
+    /// revisions (annotations are kept by path in the working tree).
+    pub fn note_roots(&self) -> Vec<Option<std::path::PathBuf>> {
+        let workdir = self.spec.repo.as_ref().and_then(|r| r.workdir());
+        self.spec.sources.iter().map(|s| s.local_path("").or_else(|| workdir.clone())).collect()
+    }
+
+    /// The path in this comparison of `abs` (a file on disk) and the pane it is on, if any.
+    pub fn rel_path(&self, abs: &std::path::Path, side: Option<fastdiff_annotations::Side>) -> Option<(String, usize)> {
+        let roots = self.note_roots();
+        let last = roots.len().saturating_sub(1);
+        let mut found = None;
+        for (pane, root) in roots.iter().enumerate() {
+            let Some(root) = root.as_ref().and_then(|r| fastdiff_annotations::normalize_path(r).ok()) else { continue };
+            if let Ok(rel) = abs.strip_prefix(&root) {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                found.get_or_insert((rel.clone(), pane));
+                let wanted = match side {
+                    Some(fastdiff_annotations::Side::Old) => 0,
+                    _ => last,
+                };
+                if pane == wanted {
+                    return Some((rel, pane));
+                }
+            }
+        }
+        found
+    }
+
+    /// The folders of this comparison on disk (annotation list: these notes first).
+    pub fn note_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.note_roots().into_iter().flatten().collect()
+    }
+
+    #[cfg(test)]
+    pub fn note_count(&self, path: &str) -> Option<usize> {
+        self.note_counts.get(path).copied()
+    }
+
+    fn refresh_note_counts(&mut self, cx: &mut Context<Self>) {
+        self.note_counts.clear();
+        let Some(store) = super::annotations::store(cx).filter(|_| state::settings(cx).show_annotations) else { return };
+        let mut roots = self.note_roots().into_iter().flatten().collect::<Vec<_>>();
+        roots.dedup();
+        for root in roots {
+            let Ok(root) = fastdiff_annotations::normalize_path(&root) else { continue };
+            for (path, n) in store.counts_under(&root).unwrap_or_default() {
+                if let Ok(rel) = path.strip_prefix(&root) {
+                    *self.note_counts.entry(rel.to_string_lossy().replace('\\', "/")).or_default() += n;
+                }
+            }
+        }
     }
 
     pub fn title(&self) -> String {
@@ -287,6 +358,9 @@ impl TreeView {
             return e;
         }
         let n = tree.node(id);
+        if self.only.is_some() {
+            return !n.lazy;
+        }
         match self.expand_default {
             // Unloaded folders (lazy git trees) stay closed: opening them all could load the
             // whole repository.
@@ -316,9 +390,36 @@ impl TreeView {
         cx.notify();
     }
 
+    /// Whether the `only` set lets `n` be listed (always, without one).
+    fn in_only(&self, n: &fastdiff_tree::Node) -> bool {
+        let Some(only) = &self.only else { return true };
+        let under = |p: &str, dir: &str| p.len() > dir.len() && p.starts_with(dir) && p.as_bytes()[dir.len()] == b'/';
+        only.iter().any(|e| n.path == *e || under(&n.path, e) || (n.is_dir() && under(e, &n.path)))
+    }
+
+    /// Show only `paths` (files, or folders with everything below), None for all files.
+    pub fn set_only(&mut self, paths: Option<Vec<String>>, cx: &mut Context<Self>) {
+        self.only = paths.map(|v| v.into_iter().map(|p| p.trim_matches('/').to_string()).collect());
+        self.rebuild_rows();
+        if let Some(only) = &self.only {
+            // Select the first listed file, so the comparison shows something of the subset.
+            let tree = self.session.tree();
+            let first = self.rows.iter().find(|r| !tree.node(r.id).is_dir()).map(|r| r.id);
+            drop(tree);
+            if let Some(id) = first.filter(|_| !only.is_empty()) {
+                self.select(id, true, cx);
+            }
+        }
+        cx.notify();
+    }
+
     fn visible(&self, n: &fastdiff_tree::Node) -> bool {
         if n.status == Status::RenamedAway {
             return false;
+        }
+        if self.only.is_some() {
+            // The agent picked these: listed even when identical.
+            return self.in_only(n);
         }
         self.show_same || n.status.is_different() || n.status == Status::Pending
     }
@@ -344,8 +445,52 @@ impl TreeView {
         } else {
             self.flatten(&tree, CompareTree::ROOT, 0, &filter, &mut rows);
         }
+        self.hidden = match &self.only {
+            Some(_) => tree
+                .nodes
+                .iter()
+                .filter(|n| {
+                    !n.is_dir() && n.status != Status::RenamedAway && (self.show_same || n.status.is_different()) && !self.in_only(n)
+                })
+                .count(),
+            None => 0,
+        };
         drop(tree);
         self.rows = rows;
+    }
+
+    /// "N files hidden · Show all", while an agent shows a subset.
+    fn render_hidden_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.only.as_ref()?;
+        let theme = cx.theme();
+        let n = self.hidden;
+        Some(
+            h_flex()
+                .id("hidden-bar")
+                .px_2()
+                .py_1()
+                .gap_2()
+                .text_xs()
+                .bg(theme.accent.opacity(0.5))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{n} file{} hidden by the agent", if n == 1 { "" } else { "s" })),
+                )
+                .child(
+                    Button::new("show-all-files")
+                        .debug_selector(|| "show-hidden-files".into())
+                        .label("Show all")
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| this.set_only(None, cx))),
+                ),
+        )
     }
 
     /// Appends visible descendants of `id`; returns true if anything below matched the filter.
@@ -410,9 +555,11 @@ impl TreeView {
         let Some((specs, labels, file_path)) = self.file_specs(id) else { return };
         let opts = self.file_opts.clone();
         let origin = self.origin.clone();
+        let roots = self.note_roots();
         self.file_view = Some(cx.new(|cx| {
             let mut v = FileDiffView::new(specs, labels, opts, cx);
             v.set_bookmark_key(origin, Some(file_path));
+            v.set_note_roots(roots, cx);
             v
         }));
         cx.emit(TreeEvent::Previewed);
@@ -607,6 +754,7 @@ impl TreeView {
             } else {
                 n.lines.map(|l| (u64::from(l.added), u64::from(l.removed))).unwrap_or((0, 0))
             };
+            let notes = (!is_dir).then(|| self.note_counts.get(&n.path).copied()).flatten();
             let detail: Option<String> = if is_dir {
                 let changed = n.stats.modified + n.stats.added + n.stats.removed + n.stats.renamed;
                 (changed > 0).then(|| format!("{changed} changed"))
@@ -721,6 +869,15 @@ impl TreeView {
                             )
                             .when_some(detail, |el, d| {
                                 el.child(div().min_w_0().truncate().text_sm().text_color(theme.muted_foreground).child(d))
+                            })
+                            .when_some(notes, |el, n| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(theme.blue)
+                                        .child(if n > 1 { format!("◆ {n}") } else { "◆".to_string() }),
+                                )
                             }),
                     )
                     .child(line_bar(lines, theme.green, theme.red))
@@ -1074,6 +1231,7 @@ impl Render for TreeView {
                 cx.notify();
             }))
             .child(self.render_toolbar(cx))
+            .children(self.render_hidden_bar(cx))
             .child(self.render_columns_header(cx))
             .child(if count == 0 && self.session.is_done() {
                 div()
@@ -1170,7 +1328,7 @@ mod ui_tests {
                 }
             })
         });
-        cx.update(|_, cx| view.update(cx, |v, _| v.session.wait()));
+        cx.update(|_, cx| view.update(cx, |v, _| v.wait_for_scan()));
         let rows = |cx: &mut gpui::VisualTestContext| {
             cx.update(|_, cx| cx.notify(view.entity_id()));
             cx.run_until_parked();

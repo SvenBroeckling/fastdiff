@@ -5,6 +5,7 @@
 //! rows are shaped and painted.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,11 +21,11 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, Font, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
     Point, Render, ScrollEvent, Styled, Subscription, TextAlign,
-    TextRun, Window, canvas, div, fill, font, point, prelude::FluentBuilder as _, px, size,
+    TextRun, TransformationMatrix, Window, anchored, canvas, deferred, div, fill, font, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
-    button::{Button, ButtonGroup},
+    button::{Button, ButtonGroup, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -36,6 +37,7 @@ use gpui_component::WindowExt as _;
 
 use super::actions::*;
 use super::colors::DiffColors;
+use super::gutter::{self, GutterAction, GutterItem, GutterKind};
 use super::syntax;
 use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use super::state;
@@ -171,6 +173,8 @@ struct Metrics {
     panes: usize,
     char_w: f32,
     gutter_w: f32,
+    /// The icon lane at the left of each pane's gutter (0 with the compact gutter).
+    lane_w: f32,
 }
 
 impl Metrics {
@@ -358,6 +362,21 @@ pub struct FileDiffView {
     /// Comparison and file (inside a tree) this view shows, for bookmarks.
     bookmark_key: Option<(Origin, Option<String>)>,
     file_path: Option<String>,
+    /// Per pane: the folder its paths are relative to (folder and git comparisons), so that
+    /// annotations find the file on disk; for git revisions the working tree.
+    note_roots: Vec<Option<PathBuf>>,
+    /// Annotations on this view's files, per pane: located lines (0-based) and what to draw.
+    notes: Arc<Vec<Vec<NoteMark>>>,
+    /// The icon lane's items (see `gutter`), sorted; rebuilt at every render.
+    gutter: Rc<Vec<GutterItem>>,
+    /// Display row of each line per pane, for the alignment it was built from.
+    row_index: (usize, Rc<Vec<Vec<u32>>>),
+    /// The gutter items under the mouse (pane, display row) for the hover list.
+    hover: Option<(Point<Pixels>, Vec<String>)>,
+    note_list: Vec<(usize, fastdiff_annotations::Annotation, u32, u32)>,
+    _notes_sub: Option<Subscription>,
+    /// The model changed: read the notes again at the next render.
+    notes_dirty: bool,
     /// Line to show once the files are loaded.
     pending_line: Option<(usize, u32)>,
     /// Soft wrap as the settings ask for it, and the layout for the current width.
@@ -430,6 +449,14 @@ impl FileDiffView {
             partners: Arc::new(Vec::new()),
             bookmark_key: None,
             file_path: None,
+            note_roots: Vec::new(),
+            notes: Arc::new(Vec::new()),
+            gutter: Rc::new(Vec::new()),
+            row_index: (0, Rc::new(Vec::new())),
+            hover: None,
+            note_list: Vec::new(),
+            _notes_sub: None,
+            notes_dirty: true,
             pending_line: None,
             wrap_on: state::settings(cx).wrap_lines,
             wrap: None,
@@ -445,6 +472,9 @@ impl FileDiffView {
             lookup_cancel: None,
         };
         this.unified = state::settings(cx).inline_view && this.specs.len() == 2;
+        if cx.has_global::<super::annotations::Notes>() {
+            this._notes_sub = Some(cx.observe_global::<super::annotations::Notes>(|this, cx| this.refresh_notes(cx)));
+        }
         this.reload(cx);
         this
     }
@@ -568,6 +598,7 @@ impl FileDiffView {
 
     fn set_model(&mut self, model: Arc<DiffModel>) {
         self.model = Some(model);
+        self.notes_dirty = true;
         self.widths = None;
         self.realign();
         if let Some(y) = self.restore_scroll.take() {
@@ -782,6 +813,396 @@ impl FileDiffView {
     pub fn set_bookmark_key(&mut self, origin: Option<Origin>, file: Option<String>) {
         self.file_path = file.clone();
         self.bookmark_key = origin.map(|o| (o, file));
+    }
+
+    // --- Annotations ------------------------------------------------------------------------
+
+    /// Folder and git comparisons: the folder of each pane's paths (see `note_roots`).
+    pub fn set_note_roots(&mut self, roots: Vec<Option<PathBuf>>, cx: &mut Context<Self>) {
+        self.note_roots = roots;
+        self.refresh_notes(cx);
+    }
+
+    /// The file on disk each pane shows (for annotations), normalized.
+    fn note_paths(&self) -> Vec<Option<PathBuf>> {
+        self.specs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let p = match s {
+                    FileSpec::Path(p) => Some(p.clone()),
+                    FileSpec::Source { src, path } => {
+                        self.note_roots.get(i).cloned().flatten().map(|r| r.join(path)).or_else(|| src.local_path(path))
+                    }
+                    FileSpec::Blank => None,
+                };
+                p.and_then(|p| fastdiff_annotations::normalize_path(&p).ok())
+            })
+            .collect()
+    }
+
+    /// The side of pane `pane` when both panes show the same path (git): old or new.
+    fn note_side(paths: &[Option<PathBuf>], pane: usize) -> Option<fastdiff_annotations::Side> {
+        use fastdiff_annotations::Side;
+        let same = paths.len() == 2 && paths[0].is_some() && paths[0] == paths[1];
+        same.then_some(if pane == 0 { Side::Old } else { Side::New })
+    }
+
+    /// Read the notes on this view's files again (after a change or a reload).
+    fn refresh_notes(&mut self, cx: &mut Context<Self>) {
+        self.notes_dirty = false;
+        let mut per_pane: Vec<Vec<NoteMark>> = vec![Vec::new(); self.specs.len()];
+        self.note_list.clear();
+        let store = super::annotations::store(cx).filter(|_| state::settings(cx).show_annotations);
+        if let (Some(store), Some(model)) = (store, self.model.clone()) {
+            let paths = self.note_paths();
+            let refs: Vec<&std::path::Path> = paths.iter().flatten().map(PathBuf::as_path).collect();
+            let found = if refs.is_empty() { Vec::new() } else { store.for_paths(&refs).unwrap_or_default() };
+            for a in found.into_iter().filter(|a| !a.resolved) {
+                for (pane, p) in paths.iter().enumerate() {
+                    if p.as_ref() != Some(&a.path) {
+                        continue;
+                    }
+                    let shows = match (a.side, Self::note_side(&paths, pane)) {
+                        // Without a side, a note is about the file on disk: the new side.
+                        (None, Some(side)) => side == fastdiff_annotations::Side::New,
+                        (Some(s), Some(side)) => s == side,
+                        _ => true,
+                    };
+                    let Some(f) = model.files.get(pane).filter(|_| shows) else { continue };
+                    let at = fastdiff_annotations::locate(&a, |i| (i < f.line_count()).then(|| f.line(i).to_string()), f.line_count());
+                    let (l0, l1) = (at.line.saturating_sub(1), at.end_line.saturating_sub(1));
+                    let first = !per_pane[pane].iter().any(|m: &NoteMark| m.line == l0);
+                    per_pane[pane].push(NoteMark {
+                        line: l0,
+                        end: l1,
+                        color: super::annotations::kind_color(a.kind, cx),
+                        gist: super::annotations::gist(&a.body),
+                        first,
+                    });
+                    self.note_list.push((pane, a.clone(), l0, l1));
+                }
+            }
+        }
+        self.note_list.sort_by_key(|(p, _, l, _)| (*l, *p));
+        self.notes = Arc::new(per_pane);
+        cx.notify();
+    }
+
+    /// Labels of the gutter items on `line` of `pane`, top first (tests).
+    #[cfg(test)]
+    pub fn gutter_on(&self, pane: usize, line: u32) -> Vec<String> {
+        gutter::on_line(&self.gutter, pane, line).iter().map(|i| i.label.clone()).collect()
+    }
+
+    /// (pane, line) of every annotation shown, 0-based (tests).
+    #[cfg(test)]
+    pub fn note_lines(&self) -> Vec<(usize, u32)> {
+        self.note_list.iter().map(|(p, _, l, _)| (*p, *l)).collect()
+    }
+
+    /// Everything the icon lane shows: annotations and bookmarks for now.
+    fn gutter_items(&self, marks: &[Vec<u32>], cx: &App) -> Vec<GutterItem> {
+        let mut items: Vec<GutterItem> = self
+            .note_list
+            .iter()
+            .map(|(pane, a, l0, l1)| {
+                let kind = GutterKind::Note(a.kind);
+                GutterItem {
+                    pane: *pane,
+                    line: *l0,
+                    end: *l1,
+                    kind,
+                    priority: kind.priority(),
+                    action: GutterAction::ShowNote(a.id),
+                    color: super::annotations::kind_color(a.kind, cx),
+                    label: format!("{}: {}  ({})", a.kind, super::annotations::gist(&a.body), a.author),
+                }
+            })
+            .collect();
+        if let Some((origin, file)) = &self.bookmark_key {
+            for b in state::bookmarks(cx) {
+                if &b.origin == origin && &b.file == file && marks.get(b.pane).is_some_and(|m| m.contains(&b.line)) {
+                    items.push(GutterItem {
+                        pane: b.pane,
+                        line: b.line,
+                        end: b.line,
+                        kind: GutterKind::Bookmark,
+                        priority: GutterKind::Bookmark.priority(),
+                        action: GutterAction::NextBookmark(b.id),
+                        color: gutter::bookmark_color(cx),
+                        label: format!("Bookmark: {}", b.name),
+                    });
+                }
+            }
+        }
+        gutter::sort(&mut items);
+        items
+    }
+
+    /// Display row of each line per pane (rebuilt when the alignment changes).
+    fn gutter_rows(&mut self) -> Rc<Vec<Vec<u32>>> {
+        let key = Arc::as_ptr(&self.align) as usize;
+        if self.gutter.is_empty() {
+            return Rc::new(Vec::new());
+        }
+        if self.row_index.0 != key {
+            let n = self.model.as_ref().map_or(0, |m| m.files.len());
+            let mut idx: Vec<Vec<u32>> = (0..n)
+                .map(|p| vec![0; self.model.as_ref().map_or(0, |m| m.files[p].line_count() as usize)])
+                .collect();
+            for (ri, row) in self.align.rows.iter().enumerate() {
+                let span = if let RowKind::Fold(k) = row.kind { k } else { 1 };
+                for (p, l) in row.lines.iter().enumerate().take(n) {
+                    if let Some(l) = *l {
+                        for i in l..l + span {
+                            if let Some(slot) = idx[p].get_mut(i as usize) {
+                                *slot = ri as u32;
+                            }
+                        }
+                    }
+                }
+            }
+            self.row_index = (key, Rc::new(idx));
+        }
+        self.row_index.1.clone()
+    }
+
+    /// The gutter items of display row `ri` (all panes; a fold's hidden lines too), top first.
+    fn items_at_row(&self, ri: usize) -> Vec<GutterItem> {
+        let Some(row) = self.align.rows.get(ri) else { return Vec::new() };
+        let span = if let RowKind::Fold(k) = row.kind { k } else { 1 };
+        let mut out: Vec<GutterItem> = Vec::new();
+        for (p, l) in row.lines.iter().enumerate() {
+            if let Some(l) = *l {
+                out.extend(gutter::in_lines(&self.gutter, p, l..l + span).into_iter().cloned());
+            }
+        }
+        out.sort_by_key(|i| std::cmp::Reverse(i.priority));
+        out
+    }
+
+    /// Run a gutter item's action.
+    fn run_gutter_action(&mut self, item: &GutterItem, window: &mut Window, cx: &mut Context<Self>) {
+        match item.action {
+            GutterAction::ShowNote(_) => {
+                self.jump_to(item.pane, item.line, 0, cx);
+                self.annotate(window, cx);
+            }
+            GutterAction::NextBookmark(_) => {
+                let mut lines: Vec<(usize, u32)> = self.gutter.iter().filter(|i| i.kind == GutterKind::Bookmark).map(|i| (i.pane, i.line)).collect();
+                lines.dedup();
+                let here = (item.pane, item.line);
+                if let Some(&(p, l)) = lines.iter().find(|x| **x > here).or(lines.first()) {
+                    self.jump_to(p, l, 0, cx);
+                }
+            }
+        }
+    }
+
+    /// Click on the lane, Alt+Enter, g.: one item runs, several open as a menu.
+    fn gutter_menu(&mut self, items: Vec<GutterItem>, window: &mut Window, cx: &mut Context<Self>) {
+        match items.len() {
+            0 => {}
+            1 => self.run_gutter_action(&items[0], window, cx),
+            _ => {
+                let this = cx.entity().downgrade();
+                window.open_dialog(cx, move |dialog, _, cx| {
+                    let rows = items.iter().enumerate().map(|(i, it)| {
+                        let (it, this) = (it.clone(), this.clone());
+                        Button::new(("gutter-item", i))
+                            .ghost()
+                            .w_full()
+                            .justify_start()
+                            .icon(Icon::empty().path(it.kind.icon()).text_color(it.color))
+                            .label(it.label.clone())
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let _ = this.update(cx, |v, cx| v.run_gutter_action(&it, window, cx));
+                            })
+                    });
+                    let _ = cx;
+                    dialog.title("On this line").w(px(620.0)).child(v_flex().gap_1().children(rows))
+                });
+            }
+        }
+    }
+
+    /// Alt+Enter, g.: the items of the cursor line.
+    fn line_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.selection else { return };
+        let items = self.items_at_row(sel.head as usize);
+        if items.is_empty() {
+            window.push_notification("Nothing in the gutter on this line.", cx);
+            return;
+        }
+        self.gutter_menu(items, window, cx);
+    }
+
+    /// F2 / Shift+F2: the next / previous problem in the gutter; without problems, the next
+    /// item of any kind.
+    fn step_problem(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let here = self.cursor_location().map(|(p, l, _)| (l, p));
+        let problems = self.gutter.iter().any(|i| i.kind.is_problem());
+        let mut marks: Vec<(u32, usize)> =
+            self.gutter.iter().filter(|i| !problems || i.kind.is_problem()).map(|i| (i.line, i.pane)).collect();
+        marks.sort();
+        marks.dedup();
+        if marks.is_empty() {
+            window.push_notification("Nothing in the gutter of this file.", cx);
+            return;
+        }
+        let target = match (here, back) {
+            (Some(h), false) => marks.iter().find(|m| **m > h).or(marks.first()),
+            (Some(h), true) => marks.iter().rev().find(|m| **m < h).or(marks.last()),
+            (None, _) => marks.first(),
+        };
+        if let Some(&(line, pane)) = target {
+            self.jump_to(pane, line, 0, cx);
+        }
+    }
+
+    /// The notes on the cursor line.
+    fn cursor_notes(&self) -> Vec<&fastdiff_annotations::Annotation> {
+        let Some((pane, line, _)) = self.cursor_location() else { return Vec::new() };
+        self.note_list.iter().filter(|(p, _, l0, l1)| *p == pane && *l0 <= line && line <= *l1).map(|(_, a, _, _)| a).collect()
+    }
+
+    /// Alt+N / Alt+Shift+N: the next / previous annotated line.
+    fn step_note(&mut self, back: bool, cx: &mut Context<Self>) {
+        let here = self.cursor_location().map(|(p, l, _)| (l, p));
+        let mut marks: Vec<(u32, usize)> = self.note_list.iter().map(|(p, _, l, _)| (*l, *p)).collect();
+        marks.dedup();
+        let target = match (here, back) {
+            (Some(h), false) => marks.iter().find(|m| **m > h).or(marks.first()),
+            (Some(h), true) => marks.iter().rev().find(|m| **m < h).or(marks.last()),
+            (None, _) => marks.first(),
+        };
+        if let Some(&(line, pane)) = target {
+            self.jump_to(pane, line, 0, cx);
+        }
+    }
+
+    /// Ctrl+Shift+M: annotate the cursor line (or the selected lines).
+    fn annotate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sel) = self.selection else { return };
+        let rows = sel.rows();
+        let lines: Vec<u32> = (rows.start..rows.end).filter_map(|r| self.line_at(r, sel.pane)).map(|(_, l)| l).collect();
+        let Some((pane, _)) = self.line_at(sel.head, sel.pane) else {
+            window.push_notification("No line here to annotate.", cx);
+            return;
+        };
+        let paths = self.note_paths();
+        let Some(path) = paths.get(pane).cloned().flatten() else {
+            window.push_notification("This side is not a file on disk, so it cannot be annotated.", cx);
+            return;
+        };
+        let (first, last) = (*lines.iter().min().unwrap_or(&0), *lines.iter().max().unwrap_or(&0));
+        let anchor = self.line_text(pane, first).unwrap_or("").to_string();
+        let existing = self
+            .note_list
+            .iter()
+            .filter(|(p, _, l0, l1)| *p == pane && *l0 <= last && first <= *l1)
+            .map(|(_, a, _, _)| a.clone())
+            .collect();
+        let target = super::annotations::Target {
+            path,
+            side: Self::note_side(&paths, pane),
+            line: first + 1,
+            end_line: last + 1,
+            anchor,
+            existing,
+        };
+        super::annotations::open_add(target, window, cx);
+    }
+
+    /// The list of a gutter line's items while the mouse is on its icon.
+    fn render_hover(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (pos, labels) = self.hover.clone()?;
+        let theme = cx.theme();
+        Some(deferred(
+            anchored().position(point(pos.x + px(18.0), pos.y + px(12.0))).child(
+                v_flex()
+                    .max_w(px(560.0))
+                    .px_2()
+                    .py_1()
+                    .gap_0p5()
+                    .text_sm()
+                    .bg(theme.popover)
+                    .text_color(theme.popover_foreground)
+                    .border_1()
+                    .border_color(theme.border)
+                    .rounded(theme.radius)
+                    .shadow_md()
+                    .children(labels.into_iter().map(|l| div().truncate().child(l))),
+            ),
+        ))
+    }
+
+    fn render_note_panel(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let notes = self.cursor_notes();
+        if notes.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        Some(
+            v_flex()
+                .flex_none()
+                .max_h(px(180.0))
+                .overflow_hidden()
+                .px_3()
+                .py_1p5()
+                .gap_1()
+                .border_t_1()
+                .border_color(theme.border)
+                .bg(theme.title_bar)
+                .children(notes.into_iter().map(|a| {
+                    let color = super::annotations::kind_color(a.kind, cx);
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .text_sm()
+                        .child(div().w(px(84.0)).flex_none().text_color(color).child(a.kind.to_string()))
+                        .child(div().flex_1().min_w_0().child(a.body.clone()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{}{}", a.author, a.topic.as_ref().map(|t| format!(" · {t}")).unwrap_or_default())),
+                        )
+                })),
+        )
+    }
+
+    /// For agents (MCP `get_view`): the panes, the cursor line and the selected lines.
+    pub fn view_info(&self) -> serde_json::Value {
+        let paths = self.note_paths();
+        let panes: Vec<_> = self
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                serde_json::json!({
+                    "label": l,
+                    "file": paths.get(i).cloned().flatten(),
+                    "side": Self::note_side(&paths, i).map(|s| s.to_string()),
+                })
+            })
+            .collect();
+        let cursor = self.cursor_location().map(|(pane, line, _)| {
+            serde_json::json!({ "pane": pane, "line": line + 1, "text": self.line_text(pane, line).unwrap_or("") })
+        });
+        let selection = self.selection.filter(|s| s.anchor != s.head).and_then(|sel| {
+            let rows = sel.rows();
+            let lines: Vec<u32> = (rows.start..rows.end).filter_map(|r| self.line_at(r, sel.pane)).map(|(_, l)| l).collect();
+            let (a, b) = (*lines.iter().min()?, *lines.iter().max()?);
+            let pane = self.line_at(sel.head, sel.pane).map_or(sel.pane, |(p, _)| p);
+            let text: Vec<&str> = (a..=b).filter_map(|l| self.line_text(pane, l)).collect();
+            Some(serde_json::json!({ "pane": pane, "from_line": a + 1, "to_line": b + 1, "text": text.join("\n") }))
+        });
+        let notes: Vec<_> = self.cursor_notes().into_iter().map(|a| a.id).collect();
+        serde_json::json!({ "panes": panes, "cursor": cursor, "selection": selection, "annotations_on_cursor_line": notes })
     }
 
     /// The path in the folder or git comparison this view shows a file of.
@@ -1547,6 +1968,14 @@ impl FileDiffView {
             }
             let ri = self.row_at(v);
             let row = ri as u32;
+            // The icon lane: run the line's item, or offer several as a menu.
+            if m.lane_w > 0.0 && x < m.lane_w - m.gutter_w && ev.button == MouseButton::Left {
+                let items = self.items_at_row(ri);
+                if !items.is_empty() {
+                    self.gutter_menu(items, window, cx);
+                    return;
+                }
+            }
             if let Some(r) = self.align.rows.get(ri)
                 && matches!(r.kind, RowKind::Fold(_)) {
                     self.expand_fold(ri, cx);
@@ -1579,6 +2008,18 @@ impl FileDiffView {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // Hovering the icon lane lists the line's items.
+        let m = self.metrics.get();
+        let hover = m
+            .hit(ev.position, self.scroll_y)
+            .filter(|&(_, v, x)| m.lane_w > 0.0 && x < m.lane_w - m.gutter_w && v < self.vtotal())
+            .map(|(_, v, _)| self.items_at_row(self.row_at(v)))
+            .filter(|items| !items.is_empty())
+            .map(|items| (ev.position, items.into_iter().map(|i| i.label).collect::<Vec<_>>()));
+        if hover.as_ref().map(|h| &h.1) != self.hover.as_ref().map(|h| &h.1) {
+            self.hover = hover;
+            cx.notify();
+        }
         if ev.pressed_button != Some(MouseButton::Left) {
             self.selecting = false;
             self.overview_drag = false;
@@ -1894,6 +2335,10 @@ impl Render for FileDiffView {
             self.scroll_x = 0.0;
         }
         let marks = self.bookmarked_lines(cx);
+        if self.notes_dirty {
+            self.refresh_notes(cx);
+        }
+        self.gutter = Rc::new(self.gutter_items(&marks, cx));
         let cursor = self.selection.map(|s| (s.head, s.pane, s.col));
         let cursor_match = match self.selection {
             Some(sel) => self.line_at(sel.head, sel.pane).map(|(p, l)| {
@@ -1916,6 +2361,10 @@ impl Render for FileDiffView {
             unified: self.is_unified(),
             partners: self.partners.clone(),
             marks,
+            notes: self.notes.clone(),
+            gutter: self.gutter.clone(),
+            row_index: self.gutter_rows(),
+            lane: settings.gutter_icons,
             tab_width: settings.tab_width as usize,
             line_height: settings.line_height,
             inline_highlighting: settings.inline_highlighting,
@@ -2083,12 +2532,31 @@ impl Render for FileDiffView {
             .on_action(cx.listener(|this, _: &GotoDefinition, window, cx| this.goto_definition(false, window, cx)))
             .on_action(cx.listener(|this, _: &GotoDefinitionInTab, window, cx| this.goto_definition(true, window, cx)))
             .on_action(cx.listener(|this, _: &JumpBack, _, cx| this.jump_back(false, cx)))
+            .on_action(cx.listener(|this, _: &AddAnnotation, window, cx| this.annotate(window, cx)))
+            .on_action(cx.listener(|this, _: &NextAnnotation, _, cx| this.step_note(false, cx)))
+            .on_action(cx.listener(|this, _: &NextProblem, window, cx| this.step_problem(false, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevProblem, window, cx| this.step_problem(true, window, cx)))
+            .on_action(cx.listener(|this, _: &LineItems, window, cx| this.line_items(window, cx)))
+            .on_action(cx.listener(|this, _: &PrevAnnotation, _, cx| this.step_note(true, cx)))
             .on_action(cx.listener(|this, _: &JumpForward, _, cx| this.jump_back(true, cx)))
             .child(self.render_toolbar(cx))
             .child(self.render_headers(cx))
             .child(body)
+            .children(self.render_hover(cx))
+            .children(self.render_note_panel(cx))
             .children(find_bar)
     }
+}
+
+/// An annotation as drawn: lines (0-based, inclusive), kind color and the inline gist.
+#[derive(Clone)]
+struct NoteMark {
+    line: u32,
+    end: u32,
+    color: Hsla,
+    gist: String,
+    /// The first note starting on its line (only that one shows its gist).
+    first: bool,
 }
 
 /// Everything the painter needs, captured at render time.
@@ -2106,6 +2574,11 @@ struct PaintState {
     partners: Arc<Vec<Option<u32>>>,
     /// Bookmarked lines per pane.
     marks: Vec<Vec<u32>>,
+    notes: Arc<Vec<Vec<NoteMark>>>,
+    gutter: Rc<Vec<GutterItem>>,
+    /// Display row of each line, per pane (overview ticks).
+    row_index: Rc<Vec<Vec<u32>>>,
+    lane: bool,
     tab_width: usize,
     line_height: f32,
     inline_highlighting: bool,
@@ -2279,8 +2752,9 @@ impl PaintState {
         let digits = (max_lines.max(1) as f32).log10().floor() as usize + 1;
         // Line numbers sit right-aligned with room on both sides, like an IDE gutter.
         let num_w = (digits as f32 + 2.0) * char_w;
-        let gutter_w = if unified { 2.0 * num_w + 2.0 * char_w } else { num_w + char_w };
-        let metrics = Metrics { bounds, row_h, pane_w, panes, char_w, gutter_w };
+        let lane_w = if self.lane { (2.0 * char_w + 10.0).round() } else { 0.0 };
+        let gutter_w = lane_w + if unified { 2.0 * num_w + 2.0 * char_w } else { num_w + char_w };
+        let metrics = Metrics { bounds, row_h, pane_w, panes, char_w, gutter_w, lane_w };
         // The wrap width follows the pane width: lay out again when it changed.
         if self.wrap_wanted && self.wrap.as_ref().is_none_or(|w| w.cols != metrics.text_cols()) && metrics.text_cols() > 0 {
             window.request_animation_frame();
@@ -2342,6 +2816,18 @@ impl PaintState {
                 let shaped = text_system.shape_line(label.clone().into(), self.font_size, &[run(label.len(), c.muted_fg)], None);
                 let lx = f32::from(bounds.origin.x) + (width - OVERVIEW_W) / 2.0 - f32::from(shaped.width) / 2.0;
                 let _ = shaped.paint(point(px(lx), px(y)), px(row_h), TextAlign::Left, None, window, cx);
+                // Folds don't swallow icons: the top item of the hidden lines shows on the fold.
+                if lane_w > 0.0 {
+                    for (pane, start) in row.lines.iter().enumerate().take(model.files.len()) {
+                        let Some(start) = *start else { continue };
+                        let hidden = gutter::in_lines(&self.gutter, pane, start..start + n);
+                        let lx = metrics.pane_x(if unified { 0 } else { pane });
+                        if let Some(top) = hidden.first() {
+                            self.paint_icon(top, hidden.len() > 1, lx, lane_w, y, row_h, window, cx);
+                            break;
+                        }
+                    }
+                }
                 ri += 1;
                 continue;
             }
@@ -2361,14 +2847,18 @@ impl PaintState {
                 if self.selection.is_some_and(|sel| sel.rows().contains(&(ri as u32))) {
                     window.paint_quad(fill(row_bounds(x0, pane_w), c.selection));
                 }
-                if row.lines.iter().enumerate().any(|(p, l)| l.is_some_and(|l| marked(p, l))) {
+                if lane_w == 0.0 && row.lines.iter().enumerate().any(|(p, l)| l.is_some_and(|l| marked(p, l))) {
                     window.paint_quad(fill(row_bounds(x0, 3.0), c.accent));
                 }
+                if lane_w > 0.0 {
+                    self.paint_lane(&row.lines, x0, lane_w, y, h, row_h, window, cx);
+                }
+                self.paint_notes(&model, side, line, x0, pane_w, gutter_w, y, h, &text, window, cx);
                 if let Some(l) = row.lines[0] {
-                    paint_num(window, cx, l, x0 + num_w - char_w, y, c.muted_fg);
+                    paint_num(window, cx, l, x0 + lane_w + num_w - char_w, y, c.muted_fg);
                 }
                 if let Some(l) = row.lines[1] {
-                    paint_num(window, cx, l, x0 + 2.0 * num_w - char_w, y, c.muted_fg);
+                    paint_num(window, cx, l, x0 + lane_w + 2.0 * num_w - char_w, y, c.muted_fg);
                 }
                 let sign = match row.kind {
                     RowKind::Delete => Some(("−", c.del_strong)),
@@ -2377,7 +2867,7 @@ impl PaintState {
                 };
                 if let Some((sign, color)) = sign {
                     let shaped = text_system.shape_line(sign.into(), self.font_size, &[run(sign.len(), color.opacity(1.0))], None);
-                    let _ = shaped.paint(point(px(x0 + 2.0 * num_w), px(y)), px(row_h), TextAlign::Left, None, window, cx);
+                    let _ = shaped.paint(point(px(x0 + lane_w + 2.0 * num_w), px(y)), px(row_h), TextAlign::Left, None, window, cx);
                 }
                 let ranges = match (self.inline_highlighting, self.partners.get(ri).copied().flatten()) {
                     (true, Some(other)) => {
@@ -2419,10 +2909,16 @@ impl PaintState {
                     continue;
                 };
                 let is_marked = marked(pane, line);
-                if is_marked {
+                if is_marked && lane_w == 0.0 {
                     window.paint_quad(fill(row_bounds(px0, 3.0), c.accent));
                 }
-                paint_num(window, cx, line, px0 + num_w - char_w, y, if is_marked { c.accent } else { c.muted_fg });
+                if lane_w > 0.0 {
+                    let mut only = [None; 3];
+                    only[pane] = Some(line);
+                    self.paint_lane(&only[..row.lines.len()], px0, lane_w, y, h, row_h, window, cx);
+                }
+                self.paint_notes(&model, pane, line, px0, pane_w, gutter_w, y, h, &text, window, cx);
+                paint_num(window, cx, line, px0 + lane_w + num_w - char_w, y, if is_marked { c.accent } else { c.muted_fg });
                 let ranges: &[Range<usize>] = inline.as_ref().map(|r| r[pane].as_slice()).unwrap_or(&[]);
                 self.paint_text(&model, pane, line, ranges, px0 + gutter_w, y, &text, cursor_col, c.strong_for(row.kind, pane, panes), window, cx);
             }
@@ -2467,6 +2963,113 @@ impl PaintState {
         }
 
         self.paint_overview(bounds, row_h, window);
+    }
+
+    /// Annotations on `line` of `pane`: a bar at the gutter's edge on every annotated line, and
+    /// the note's gist after the end of its first line, faint, where there is room.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_notes(
+        &self,
+        model: &DiffModel,
+        pane: usize,
+        line: u32,
+        x0: f32,
+        pane_w: f32,
+        gutter_w: f32,
+        y: f32,
+        h: f32,
+        g: &TextGeom,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(notes) = self.notes.get(pane) else { return };
+        let mut on_line = notes.iter().filter(|n| n.line <= line && line <= n.end).peekable();
+        let Some(n) = on_line.peek().copied() else { return };
+        if !self.lane {
+            let bar = Bounds::new(point(px(x0 + gutter_w - g.char_w * 0.55), px(y)), size(px(2.5), px(h)));
+            window.paint_quad(fill(bar, n.color));
+        }
+        // The gist goes after the first line of the note that has room for it.
+        let file = &model.files[pane];
+        let room_at = |l: u32| -> (isize, f32, f32) {
+            let text = file.line(l);
+            let cols = char_to_col(text, text.chars().count(), self.tab_width);
+            let (seg_cols, dy) = match g.wrap_cols {
+                Some(wc) if wc > 0 => (cols % wc, h - g.row_h),
+                _ => (cols.saturating_sub(g.col_start), 0.0),
+            };
+            let x = x0 + gutter_w + g.x_shift + (seg_cols as f32 + 3.0) * g.char_w;
+            (((x0 + pane_w - x) / g.char_w).floor() as isize - 1, x, dy)
+        };
+        const MIN_ROOM: isize = 16;
+        let Some((n, (room, x, dy))) = notes
+            .iter()
+            .filter(|n| n.first && n.line <= line && line <= n.end)
+            .find_map(|n| {
+                let here = room_at(line);
+                let earlier = (n.line..line).any(|l| room_at(l).0 >= MIN_ROOM);
+                (here.0 >= MIN_ROOM && !earlier).then_some((n, here))
+            })
+        else {
+            return;
+        };
+        let seg_y = y + dy;
+        let count = notes.iter().filter(|m| m.line == n.line).count();
+        let mut label = if count > 1 { format!("◆ {}  (+{})", n.gist, count - 1) } else { format!("◆ {}", n.gist) };
+        if label.chars().count() as isize > room {
+            label = label.chars().take(room as usize - 1).collect::<String>() + "…";
+        }
+        let run = TextRun {
+            len: label.len(),
+            font: self.font.clone(),
+            color: n.color.opacity(0.75),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window.text_system().shape_line(label.into(), self.font_size * 0.92, &[run], None);
+        let _ = shaped.paint(point(px(x), px(seg_y)), px(g.row_h), TextAlign::Left, None, window, cx);
+    }
+
+    /// The icon lane of one row: `lines` per file pane (None where the row has no line there).
+    /// The top item's icon, a dot when there are more, and a bar along items spanning lines.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_lane(&self, lines: &[Option<u32>], x0: f32, lane_w: f32, y: f32, h: f32, row_h: f32, window: &mut Window, cx: &mut App) {
+        let mut top: Option<&GutterItem> = None;
+        let mut count = 0;
+        let mut span: Option<Hsla> = None;
+        for (pane, line) in lines.iter().enumerate() {
+            let Some(line) = *line else { continue };
+            for it in gutter::on_line(&self.gutter, pane, line) {
+                count += 1;
+                if top.is_none_or(|t| it.priority > t.priority) {
+                    top = Some(it);
+                }
+            }
+            if span.is_none() {
+                span = self.gutter.iter().find(|i| i.pane == pane && i.line <= line && line <= i.end && i.end > i.line).map(|i| i.color);
+            }
+        }
+        if let Some(color) = span {
+            window.paint_quad(fill(Bounds::new(point(px(x0 + lane_w - 4.0), px(y)), size(px(2.0), px(h))), color.opacity(0.7)));
+        }
+        if let Some(top) = top {
+            self.paint_icon(top, count > 1, x0, lane_w, y, row_h, window, cx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_icon(&self, item: &GutterItem, more: bool, x0: f32, lane_w: f32, y: f32, row_h: f32, window: &mut Window, cx: &mut App) {
+        let s = (row_h * 0.8).min(lane_w - 6.0).max(4.0).round();
+        let ix = (x0 + (lane_w - 4.0 - s) / 2.0).round();
+        let iy = (y + (row_h - s) / 2.0).round();
+        let b = Bounds::new(point(px(ix), px(iy)), size(px(s), px(s)));
+        let _ = window.paint_svg(b, item.kind.icon(), None, TransformationMatrix::unit(), item.color, cx);
+        if more {
+            let d = (s * 0.32).max(3.0);
+            let dot = Bounds::new(point(px(ix + s - d * 0.6), px(iy - d * 0.3)), size(px(d), px(d)));
+            window.paint_quad(fill(dot, self.colors.fg).corner_radii(px(d / 2.0)));
+        }
     }
 
     /// The vim cursor: a block at display column `dcol` of a row starting at `y`.
@@ -2624,6 +3227,17 @@ impl PaintState {
                 Bounds::new(point(px(x + 2.0), px(y0)), size(px(OVERVIEW_W - 4.0), px(hh))),
                 c.marker(span.kind),
             ));
+        }
+        // Gutter items as ticks on the left edge, so the whole file's notes show at a glance.
+        let mut last_y = f32::MIN;
+        for it in self.gutter.iter() {
+            let Some(ri) = self.row_index.get(it.pane).and_then(|r| r.get(it.line as usize)).copied() else { continue };
+            let ty = (top + self.vtop(ri as usize) * scale).round();
+            if ty == last_y {
+                continue;
+            }
+            last_y = ty;
+            window.paint_quad(fill(Bounds::new(point(px(x), px(ty)), size(px(4.0), px(3.0))), it.color));
         }
         let vis = h / row_h;
         let vy = top + self.scroll_y * scale;

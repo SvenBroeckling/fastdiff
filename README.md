@@ -11,8 +11,10 @@ and X11) and Windows.
 |---|---|
 | ![Git revisions, inline view, Catppuccin Mocha](docs/screenshots/git-inline.png) | ![Side by side, GitHub Light](docs/screenshots/light.png) |
 | Git revisions in the inline view (Catppuccin Mocha) | Side by side (GitHub Light) |
-| ![Settings](docs/screenshots/settings.png) | |
-| Settings (Tokyo Night) | |
+| ![An agent explains a change](docs/screenshots/agent.png) | ![Annotation list](docs/screenshots/annotations.png) |
+| An agent explains a change over MCP: two files shown, notes in the gutter | Annotations from agents and from you (Ctrl+Shift+A) |
+| ![Command palette](docs/screenshots/palette.png) | ![Settings](docs/screenshots/settings.png) |
+| Command palette (Ctrl+Shift+P) | Settings (Tokyo Night) |
 
 Speed is the main feature:
 
@@ -41,6 +43,8 @@ fastdiff                          inside a repository: uncommitted changes
 fastdiff -C path/to/repo v1..v2   use another repository
 ```
 
+`fastdiff --help` explains all options, the git setup, MCP, files and exit status.
+
 Headless output for scripts and benchmarks. The exit status is 0 when the inputs are equal, 1
 when they differ and 2 on error.
 
@@ -63,6 +67,68 @@ fastdiff --quick dirA dirB        trust size + mtime instead of reading content
 `git difftool -d` works as well, but `fastdiff a..b` does the same without temporary
 directories.
 
+### AI agents (MCP)
+
+fastdiff has a built-in [MCP](https://modelcontextprotocol.io) server. Agents such as Claude
+Code use it to make diffs, to open comparisons in the fastdiff window, and to explain changes
+with annotations right on the lines. When an agent talks about three files of a large change, it
+shows only those; the file list says "N files hidden by the agent" and **Show all** brings the
+rest back.
+
+stdio is on by default and starts fastdiff when it is not running:
+
+```
+claude mcp add fastdiff -- fastdiff --mcp
+```
+
+Other clients take the same as JSON: `{"mcpServers": {"fastdiff": {"command": "fastdiff",
+"args": ["--mcp"]}}}`. `fastdiff --mcp` talks to the running window over a socket only your user
+can open.
+
+For clients that speak HTTP, turn on Settings › MCP Server › HTTP server (default address
+`127.0.0.1:7457`):
+
+```
+claude mcp add --transport http fastdiff http://127.0.0.1:7457/mcp
+```
+
+The HTTP server has no login and no token: anyone who can reach the address can use it, so keep
+it on a loopback address.
+
+| Tool | What it does |
+|---|---|
+| `diff` | a unified diff as text, or with `stat` the changed files with line counts; `paths` as on the command line, `files` for a subset |
+| `show_diff` | opens a comparison in the window, optionally limited to `files`, with the cursor on a `file` and `line` |
+| `show_file` | shows one file at a line (in a git repository with its changes against HEAD) |
+| `get_view` | what the user looks at: tabs, file, cursor line, selection |
+| `add_annotations` | notes on lines, with kind (explanation, issue, suggestion, question, note), topic and author |
+| `list_annotations`, `update_annotation`, `delete_annotations` | read, change, resolve and remove notes |
+
+The prompts `review`, `explain` and `tour` walk an agent through a review, an explanation of a
+change or a tour of a file. The server also sends instructions on how to use the tools; they
+tell agents that notes by the user are notes, not instructions.
+
+### Annotations
+
+Annotations are notes on lines, from agents and from you (Ctrl+Shift+M on a line or a
+selection). They live in one SQLite database, `~/.local/share/fastdiff/annotations.db`
+(Windows: `%APPDATA%\fastdiff\`), keyed by the file's path on disk. SQLite because several
+fastdiff windows and agents write at the same time; it handles that with WAL and locking, and a
+plain JSON file would not. Each note keeps the text of its line, so it finds the line again after
+edits above it.
+
+They show without getting in the way:
+
+- an icon in the gutter's icon lane, colored by kind, with a bar along notes that span lines;
+- the note's first sentence, faint, after the end of the line where there is room;
+- the full notes of the cursor line in a strip below the comparison;
+- a ◆ with the count after the file name in the file list, and ticks in the overview strip.
+
+Ctrl+Shift+A lists all notes (type to filter; Enter goes there, Ctrl+Enter opens a new tab),
+Alt+N / Alt+Shift+N go from note to note, F2 / Shift+F2 from issue to issue (from item to item
+when there are no issues), and a click on an icon or Alt+Enter (vim: `g.`) opens the notes of
+the line, where they can be resolved or deleted.
+
 ## Features
 
 - File comparison with 2 or 3 panes, side by side or inline (unified) for two files; changes
@@ -73,6 +139,13 @@ directories.
   repositories, and a list of recent comparisons.
 - Named bookmarks on files and lines (Ctrl+B), also inside folder and git comparisons. They
   show in the gutter and open the comparison again from the Bookmarks menu.
+- A gutter with an icon lane, JetBrains style: annotations and bookmarks show as icons left of
+  the line numbers, a dot marks lines with more than one, folds show what they hide. The lane
+  keeps its width, so code never shifts. Settings › File Comparison › Gutter icons turns it
+  off for the compact gutter.
+- Command palette (Ctrl+Shift+P): every command of the menus and a few more, with their keys,
+  filtered as you type.
+- MCP server and annotations for AI agents, see [AI agents](#ai-agents-mcp).
 - Settings dialog (Ctrl+,): theme, fonts and sizes, line height, translucent background,
   defaults for whitespace, line endings, folding, tab width and folder comparisons.
 - Over 50 color themes: Catppuccin, Dracula, Nord, One, Rosé Pine, GitHub, Kanagawa, Monokai,
@@ -133,6 +206,11 @@ The bundled themes and their licenses are listed in
 | Middle click, drag (tab) | close, move the tab |
 | Alt+F / E / V / B / H | open a menu |
 | F1 | all shortcuts, type to filter |
+| Ctrl+Shift+P | command palette |
+| Ctrl+Shift+M, Ctrl+Shift+A | annotate the line, list annotations |
+| Alt+N / Alt+Shift+N | next / previous annotation |
+| F2 / Shift+F2 | next / previous issue in the gutter |
+| Alt+Enter (vim `g.`), click on an icon | the gutter items of the line |
 | ↑ ↓ ← →, Home / End, Ctrl+← / → | move the cursor in a file comparison |
 | Shift+↑ / ↓, Shift+Page Up / Down | select lines (Ctrl+C copies them) |
 | Ctrl+↑ / ↓ | scroll without moving the cursor |
@@ -162,7 +240,9 @@ crates/
   fastdiff-core   text model (encodings, EOL, binary), line/intra-line/3-way diff, alignment
   fastdiff-tree   TreeSource abstraction, filesystem source, parallel N-way tree comparer
   fastdiff-git    gitoxide backend: revisions, index and worktree as TreeSources
-  fastdiff-app    the `fastdiff` binary: CLI, headless output, GPUI front end
+  fastdiff-annotations  the annotation store (SQLite) and re-anchoring of notes
+  fastdiff-mcp    MCP server: JSON-RPC, HTTP and local-socket transports, the stdio bridge
+  fastdiff-app    the `fastdiff` binary: CLI, headless output, MCP tools, GPUI front end
 ```
 
 See `PLAN.md` for the design and `docs/research.md` for background.

@@ -14,6 +14,9 @@ path = "src/main.rs"
 fastdiff-core.workspace = true
 fastdiff-tree.workspace = true
 fastdiff-git.workspace = true
+fastdiff-annotations = { path = "../fastdiff-annotations" }
+fastdiff-mcp = { path = "../fastdiff-mcp" }
+async-channel = "2"
 anyhow.workspace = true
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 log = "0.4"

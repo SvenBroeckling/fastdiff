@@ -1,0 +1,11 @@
+[package]
+name = "fastdiff-mcp"
+description = "Small MCP (Model Context Protocol) server for fastdiff: HTTP, local socket and stdio bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+log = "0.4"
+tiny_http = "0.12"

@@ -4,7 +4,10 @@ mod cli;
 mod config;
 mod definition;
 mod headless;
+mod textdiff;
 mod input;
+mod mcp;
+mod mcp_text;
 mod ui;
 
 use std::process::ExitCode;
@@ -14,6 +17,9 @@ use clap::Parser;
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = cli::Args::parse();
+    if args.mcp {
+        return mcp::bridge();
+    }
     let request = match cli::resolve(&args) {
         Ok(r) => r,
         Err(e) => {

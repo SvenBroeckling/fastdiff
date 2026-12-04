@@ -2,6 +2,7 @@
 
 use gpui::{App, ParentElement as _, SharedString, Styled as _, Window, div, px};
 use gpui_component::{
+    ActiveTheme as _,
     WindowExt as _,
     setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
 };
@@ -176,6 +177,9 @@ fn pages(fonts: &[String], cx: &App) -> Vec<SettingPage> {
             .description("Check the files when the window gets focus and reload those that changed on disk."),
             SettingItem::new("Wrap long lines", switch(|s| s.wrap_lines, |s, v| s.wrap_lines = v))
                 .description("Instead of scrolling sideways. Alt+Z switches in a view."),
+            SettingItem::new("Gutter icons", switch(|s| s.gutter_icons, |s, v| s.gutter_icons = v)).description(
+                "An icon lane left of the line numbers for notes and bookmarks. Off: the compact gutter, with notes as a thin bar.",
+            ),
         ]),
     ]);
 
@@ -235,7 +239,37 @@ fn pages(fonts: &[String], cx: &App) -> Vec<SettingPage> {
         ]),
     ]);
 
-    vec![appearance, files, folders, keyboard]
+    let mcp = SettingPage::new("MCP Server").groups([
+        SettingGroup::new().title("For AI agents").items([
+            SettingItem::new("stdio (fastdiff --mcp)", switch(|s| s.mcp_stdio, |s, v| s.mcp_stdio = v)).description(
+                "Agents such as Claude Code start and use fastdiff by themselves: claude mcp add fastdiff -- fastdiff --mcp. \
+                 They make diffs, open comparisons here and annotate lines. Only your user account can reach it.",
+            ),
+            SettingItem::new("HTTP server", switch(|s| s.mcp_enabled, |s, v| s.mcp_enabled = v)).description(
+                "For clients that speak HTTP: claude mcp add --transport http fastdiff http://ADDRESS/mcp. \
+                 There is no login: anyone who can reach the address can use it.",
+            ),
+            SettingItem::new(
+                "Listen address",
+                SettingField::input(
+                    |cx| SharedString::from(state::settings(cx).mcp_address.clone()),
+                    |v, cx| update_settings(cx, |s| s.mcp_address = v.trim().to_string()),
+                ),
+            )
+            .description("host:port for HTTP, for example 127.0.0.1:7457. Use a loopback address unless you trust your network."),
+            SettingItem::new(
+                "Status",
+                SettingField::render(|_, _, cx| div().text_sm().text_color(cx.theme().muted_foreground).child(crate::mcp::status(cx))),
+            ),
+        ]),
+        SettingGroup::new().title("Annotations").items([SettingItem::new(
+            "Show annotations",
+            switch(|s| s.show_annotations, |s, v| s.show_annotations = v),
+        )
+        .description("Notes from agents and from you, on lines and in the file list.")]),
+    ]);
+
+    vec![appearance, files, folders, keyboard, mcp]
 }
 
 pub fn open(window: &mut Window, cx: &mut App) {
