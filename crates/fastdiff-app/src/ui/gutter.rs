@@ -4,12 +4,27 @@
 //! strip, and offers the items of a line as a menu.
 
 use fastdiff_annotations::Kind;
+use fastdiff_review::Severity;
+
+use super::review::UnitState;
 use gpui::{App, Hsla, SharedString};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GutterKind {
+    /// A heuristic finding of review mode.
+    Finding(Severity),
+    /// The reader's flag: `?` unclear (false) or `!` concern (true).
+    Flag(bool),
     Note(Kind),
+    /// Moved code (start line of the block).
+    Moved,
+    /// Looks like another function, or the same edit as elsewhere.
+    Duplicate,
+    /// A changed signature with users outside the diff.
+    Impact,
     Bookmark,
+    /// Review mode: the state of the unit starting here.
+    Unit(UnitState),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +33,14 @@ pub enum GutterAction {
     ShowNote(i64),
     /// Go to the next bookmark of the file.
     NextBookmark(u64),
+    /// Confirm the unit (by hash) or take the confirmation back.
+    ToggleConfirm(u64),
+    /// Remove the reader's flag (line hash, kind).
+    RemoveFlag(u64, char),
+    /// Show the item's text (a finding) with a way to the related place.
+    Explain,
+    /// Jump to a place in the comparison (path, 0-based line).
+    Jump(String, u32),
 }
 
 #[derive(Clone, Debug)]
@@ -40,17 +63,26 @@ impl GutterKind {
     /// finding > flag > annotation > moved/duplicate/impact > bookmark > unit state
     pub fn priority(self) -> u8 {
         match self {
+            GutterKind::Finding(Severity::High) => 82,
+            GutterKind::Finding(Severity::Medium) => 81,
+            GutterKind::Finding(Severity::Low) => 80,
+            GutterKind::Flag(true) => 71,
+            GutterKind::Flag(false) => 70,
             GutterKind::Note(Kind::Issue) => 62,
             GutterKind::Note(Kind::Question) => 61,
             GutterKind::Note(_) => 60,
+            GutterKind::Impact => 42,
+            GutterKind::Duplicate => 41,
+            GutterKind::Moved => 40,
             GutterKind::Bookmark => 20,
+            GutterKind::Unit(_) => 10,
         }
     }
 
     /// Whether F2 stops here: problems (annotations of kind issue now; findings, the reader's
     /// flags and anything with a severity later).
     pub fn is_problem(self) -> bool {
-        matches!(self, GutterKind::Note(Kind::Issue))
+        matches!(self, GutterKind::Note(Kind::Issue) | GutterKind::Finding(_) | GutterKind::Flag(_))
     }
 
     pub fn icon(self) -> SharedString {
@@ -61,6 +93,15 @@ impl GutterKind {
             GutterKind::Note(Kind::Explanation) => "icons/message-square-text.svg",
             GutterKind::Note(Kind::Note) => "icons/message-square.svg",
             GutterKind::Bookmark => "icons/bookmark.svg",
+            GutterKind::Finding(_) => "icons/triangle-alert.svg",
+            GutterKind::Flag(true) => "icons/flag.svg",
+            GutterKind::Flag(false) => "icons/circle-question-mark.svg",
+            GutterKind::Moved => "icons/arrow-right-left.svg",
+            GutterKind::Duplicate => "icons/copy.svg",
+            GutterKind::Impact => "icons/radio-tower.svg",
+            GutterKind::Unit(UnitState::Confirmed) => "icons/circle-check.svg",
+            GutterKind::Unit(UnitState::Partly) => "icons/circle-dot.svg",
+            GutterKind::Unit(_) => "icons/circle.svg",
         }
         .into()
     }

@@ -2,6 +2,8 @@
 
 mod actions;
 pub mod annotations;
+pub mod review;
+pub mod review_ui;
 mod gutter;
 mod tour;
 mod bookmarks;
@@ -48,7 +50,7 @@ use start::{StartEvent, StartView};
 use tree_view::{TreeEvent, TreeView};
 
 // Icons beyond gpui-kit's default set (the full Lucide catalog would add 7 MB).
-gpui_kit_assets::icon_assets!(ExtraIcons, [BetweenHorizontalStart, Columns2, FoldVertical, Pilcrow, Rows2, Space, TextWrap, ListTree, List, Eye, EyeOff, ChevronsUpDown, ChevronsDownUp, Scale, RefreshCw, CaseSensitive, Search, MessageSquare, MessageSquareText, CircleQuestionMark, TriangleAlert, Lightbulb, Bookmark]);
+gpui_kit_assets::icon_assets!(ExtraIcons, [BetweenHorizontalStart, Columns2, FoldVertical, Pilcrow, Rows2, Space, TextWrap, ListTree, List, Eye, EyeOff, ChevronsUpDown, ChevronsDownUp, Scale, RefreshCw, CaseSensitive, Search, MessageSquare, MessageSquareText, CircleQuestionMark, TriangleAlert, Lightbulb, Bookmark, Circle, CircleDot, CircleCheck, Flag, ArrowRightLeft, Copy, RadioTower, Pin]);
 
 struct AppAssets;
 
@@ -76,6 +78,7 @@ pub fn run(request: Request, origin: Option<Origin>, args: Args) {
         state::init(cx);
         actions::bind(cx);
         annotations::init(cx);
+        review::init(cx);
         crate::mcp::init(cx);
         menus::install(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -241,6 +244,7 @@ impl Workspace {
             this._subs.push(cx.observe_global::<annotations::Notes>(|this, cx| this.reload_tour(cx)));
         }
         this.open(request, origin, window, cx);
+        this.start_review_clock(window, cx);
         // Debug builds: open a dialog at startup for screenshots (FASTDIFF_DEBUG_OPEN=settings|…).
         #[cfg(debug_assertions)]
         if let Ok(what) = std::env::var("FASTDIFF_DEBUG_OPEN") {
@@ -878,6 +882,7 @@ impl Workspace {
                     f.update(cx, |f, cx| f.clear_search(cx));
                 }
             }
+            Ok(command::Command::Review(on)) => self.set_review_mode(on, window, cx),
             Ok(command::Command::Wrap(on)) => state::update_settings(cx, |s| {
                 s.wrap_lines = on.unwrap_or(!s.wrap_lines);
             }),
@@ -1241,6 +1246,16 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &ShowShortcuts, window, cx| shortcuts::open(window, cx)))
             .on_action(cx.listener(|_, _: &CommandPalette, window, cx| palette::open(window, cx)))
             .on_action(cx.listener(|_, _: &ShowTours, window, cx| tour::open_list(cx.entity().downgrade(), window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleReviewMode, window, cx| this.toggle_review_mode(window, cx)))
+            .on_action(cx.listener(|this, _: &ReviewCoverage, window, cx| this.review_action(review_ui::ReviewAction::Coverage, window, cx)))
+            .on_action(cx.listener(|this, _: &ReviewHelp, window, cx| this.review_action(review_ui::ReviewAction::Coverage, window, cx)))
+            .on_action(cx.listener(|this, _: &FinishRound, window, cx| this.review_action(review_ui::ReviewAction::FinishRound, window, cx)))
+            .on_action(cx.listener(|this, _: &MarkRestRead, window, cx| this.review_action(review_ui::ReviewAction::MarkRestRead, window, cx)))
+            .on_action(cx.listener(|this, _: &ClearCoverage, window, cx| this.review_action(review_ui::ReviewAction::Clear, window, cx)))
+            .on_action(cx.listener(|this, _: &DiscardReview, window, cx| this.review_action(review_ui::ReviewAction::Discard, window, cx)))
+            .on_action(cx.listener(|this, _: &SpeedSkim, window, cx| this.review_action(review_ui::ReviewAction::Speed(fastdiff_review::tracker::Speed::Skim), window, cx)))
+            .on_action(cx.listener(|this, _: &SpeedNormal, window, cx| this.review_action(review_ui::ReviewAction::Speed(fastdiff_review::tracker::Speed::Normal), window, cx)))
+            .on_action(cx.listener(|this, _: &SpeedCareful, window, cx| this.review_action(review_ui::ReviewAction::Speed(fastdiff_review::tracker::Speed::Careful), window, cx)))
             .on_action(cx.listener(|this, _: &NextTourStep, window, cx| this.tour_step(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTourStep, window, cx| this.tour_step(-1, window, cx)))
             .on_action(cx.listener(|this, _: &CloseTour, _, cx| {
@@ -1312,6 +1327,7 @@ pub(crate) fn test_app(cx: &mut gpui::TestAppContext, settings: impl FnOnce(&mut
         actions::bind(cx);
         menus::install(cx);
         annotations::init(cx);
+        review::init(cx);
         crate::mcp::init(cx);
         gpui::BorrowAppContext::update_global::<state::AppState, _>(cx, |s, _| settings(&mut s.settings));
     });
@@ -1485,6 +1501,65 @@ mod ui_tests {
     fn dialog_open(cx: &mut VisualTestContext) -> bool {
         cx.run_until_parked();
         cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    #[gpui::test]
+    fn review_mode_tracks_and_clears_coverage(cx: &mut TestAppContext) {
+        let files = [
+            ("x.rs", "fn a() {\n    1\n}\n", "fn a() {\n    2\n    3\n}\n"),
+            ("y.rs", "fn b() {}\n", "fn b() { 4 }\n"),
+        ];
+        let (ws, cx, dir) = tree_workspace(cx, "review", &files, false);
+        let review = cx.update(|_, cx| ws.read(cx).active_review(cx).unwrap());
+        // On; the first time the explanation opens with it.
+        cx.dispatch_action(ToggleReviewMode);
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| review.read(cx).mode()));
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)), "the explanation opens the first time");
+        cx.simulate_keystrokes("escape");
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        let (total, analyzed) = cx.update(|_, cx| (review.update(cx, |r, _| r.total()), review.read(cx).analysis.is_some()));
+        assert!(analyzed, "the comparison is analyzed");
+        assert_eq!((total.read, total.percent()), (0.0, Some(0)));
+        // The previewed file is read while it is on screen and the user is active.
+        let fv = cx.update(|_, cx| ws.read(cx).active_file_view(cx).unwrap());
+        cx.run_until_parked();
+        for _ in 0..40 {
+            cx.update(|_, cx| {
+                review::input(cx);
+                fv.update(cx, |f, cx| f.review_tick(0.5, true, cx));
+            });
+        }
+        let share = cx.update(|_, cx| review.update(cx, |r, _| r.share("x.rs", false).unwrap()));
+        assert_eq!(share.percent(), Some(100), "x.rs is read: {share:?}");
+        let total = cx.update(|_, cx| review.update(cx, |r, _| r.total()));
+        assert!(total.percent().unwrap() < 100, "y.rs is not: {total:?}");
+        // Not while the window is in the background.
+        cx.update(|_, cx| review.update(cx, |r, cx| r.clear_coverage(cx)));
+        for _ in 0..10 {
+            cx.update(|_, cx| fv.update(cx, |f, cx| f.review_tick(0.5, false, cx)));
+        }
+        let share = cx.update(|_, cx| review.update(cx, |r, _| r.share("x.rs", false).unwrap()));
+        assert_eq!(share.read, 0.0, "cleared, and nothing counted while inattentive");
+        // x confirms the unit at the cursor; ? flags a line.
+        cx.update(|window, cx| {
+            let fh = fv.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        cx.simulate_keystrokes("ctrl-home down x ?");
+        cx.run_until_parked();
+        let (confirmed, flags) = cx.update(|_, cx| (review.read(cx).confirmed.len(), review.read(cx).flags.len()));
+        assert_eq!((confirmed, flags), (1, 1));
+        // Clear coverage asks first; confirmations go, flags stay.
+        cx.dispatch_action(ClearCoverage);
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let (confirmed, flags) = cx.update(|_, cx| (review.read(cx).confirmed.len(), review.read(cx).flags.len()));
+        assert_eq!((confirmed, flags), (0, 1));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]

@@ -1,0 +1,296 @@
+//! Review mode in the workspace: the actions of the Review menu, the coverage dialog that
+//! also explains how coverage is measured, and the clock that drives reading credit.
+
+use std::time::{Duration, Instant};
+
+use fastdiff_review::tracker::Speed;
+use gpui::{App, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window, div, px};
+use gpui_component::{
+    ActiveTheme as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex,
+};
+
+use super::Workspace;
+use super::review::{Review, Share};
+use super::state;
+
+impl Workspace {
+    /// The review of the active comparison (its file list's, or a file tab's).
+    pub fn active_review(&self, cx: &App) -> Option<Entity<Review>> {
+        if let Some(t) = self.active_tree() {
+            return Some(t.read(cx).review.clone());
+        }
+        self.active_file_view(cx).and_then(|f| f.read(cx).review().cloned())
+    }
+
+    /// Start the reading clock: about five ticks a second, credit for the visible file view
+    /// while the window is active and no dialog covers it.
+    pub(super) fn start_review_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let mut last = Instant::now();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                let dt = last.elapsed().as_secs_f32();
+                last = Instant::now();
+                let alive = this.update_in(cx, |w, window, cx| {
+                    let mode = w.active_review(cx).is_some_and(|r| r.read(cx).mode());
+                    if super::review::set_active_mode(mode, cx) {
+                        w.sync_review_menu(cx);
+                    }
+                    if !mode {
+                        return;
+                    }
+                    let attentive = window.is_window_active() && !window.has_active_dialog(cx);
+                    if let Some(fv) = w.active_file_view(cx) {
+                        fv.update(cx, |f, cx| f.review_tick(dt, attentive, cx));
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        self._subs.push(gpui::Subscription::new(move || drop(task)));
+    }
+
+    fn sync_review_menu(&mut self, cx: &mut Context<Self>) {
+        super::menus::install(cx);
+        self.menu_bar.update(cx, |m, cx| m.reload(cx));
+    }
+
+    fn with_review(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(Entity<Review>, &mut Window, &mut Context<Self>)) {
+        match self.active_review(cx) {
+            Some(r) => f(r, window, cx),
+            None => window.push_notification("Open a comparison first.", cx),
+        }
+    }
+
+    /// Review mode on or off for the active comparison. The first time ever, the explanation
+    /// opens.
+    pub fn toggle_review_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.active_review(cx).is_some_and(|r| r.read(cx).mode());
+        self.set_review_mode(on, window, cx);
+    }
+
+    pub fn set_review_mode(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_review(window, cx, |r, window, cx| {
+            if r.read(cx).mode() == on {
+                window.push_notification(if on { "Review mode is already on." } else { "Review mode is already off." }, cx);
+                return;
+            }
+            r.update(cx, |r, cx| r.set_mode(on, cx));
+            super::review::set_active_mode(on, cx);
+            cx.notify();
+            if on && !state::settings(cx).review_intro_seen {
+                state::update_settings(cx, |s| s.review_intro_seen = true);
+                open_coverage(r, window, cx);
+            } else {
+                window.push_notification(if on { "Review mode on: coverage is tracked for this comparison." } else { "Review mode off. Your review stays saved." }, cx);
+            }
+        });
+    }
+
+    pub fn review_action(&mut self, what: ReviewAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_review(window, cx, |r, window, cx| {
+            if !r.read(cx).mode() && !matches!(what, ReviewAction::Coverage) {
+                window.push_notification("Review mode is off for this comparison (Review › Review Mode, Ctrl+Shift+R).", cx);
+                return;
+            }
+            match what {
+                ReviewAction::Coverage => open_coverage(r, window, cx),
+                ReviewAction::FinishRound => {
+                    let round = r.update(cx, |r, cx| r.finish_round(cx));
+                    let msg = match round {
+                        Some(n) => format!("Round {n} finished. Lines that change from now on show as changed since this round."),
+                        None => "Wait until the comparison is analyzed.".to_string(),
+                    };
+                    window.push_notification(msg, cx);
+                }
+                ReviewAction::MarkRestRead => {
+                    r.update(cx, |r, cx| r.mark_rest_read(cx));
+                    window.push_notification("The rest is marked as read.", cx);
+                }
+                ReviewAction::Clear => confirm_clear(r, window, cx),
+                ReviewAction::Discard => confirm_discard(r, window, cx),
+                ReviewAction::Speed(s) => {
+                    r.update(cx, |r, cx| r.set_speed(s, cx));
+                    window.push_notification(format!("Reading speed: {}", s.label()), cx);
+                }
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ReviewAction {
+    Coverage,
+    FinishRound,
+    MarkRestRead,
+    Clear,
+    Discard,
+    Speed(Speed),
+}
+
+fn pct(s: Share) -> String {
+    s.percent().map_or("–".into(), |p| format!("{p} %"))
+}
+
+/// The short status text: "Review · 61 % read" (None outside review mode).
+pub fn status_text(review: &Entity<Review>, cx: &mut App) -> Option<String> {
+    if !review.read(cx).mode() {
+        return None;
+    }
+    if review.read(cx).analysis.is_none() {
+        return Some("Review · analyzing…".into());
+    }
+    let total = review.update(cx, |r, _| r.total());
+    let flags = review.read(cx).flags.len();
+    let mut t = format!("Review · {} read", pct(total));
+    if flags > 0 {
+        t.push_str(&format!(" · {flags} flagged"));
+    }
+    Some(t)
+}
+
+pub fn confirm_clear(review: Entity<Review>, window: &mut Window, cx: &mut App) {
+    let label = review.read(cx).label.clone();
+    window.open_alert_dialog(cx, move |d, _, _| {
+        let r = review.clone();
+        d.confirm()
+            .title("Clear coverage?")
+            .description(format!(
+                "Forgets what you have read and confirmed in {label}. Flags, rounds and notes stay. This cannot be undone."
+            ))
+            .on_ok(move |_, _, cx| {
+                r.update(cx, |r, cx| r.clear_coverage(cx));
+                true
+            })
+    });
+}
+
+pub fn confirm_discard(review: Entity<Review>, window: &mut Window, cx: &mut App) {
+    let label = review.read(cx).label.clone();
+    window.open_alert_dialog(cx, move |d, _, _| {
+        let r = review.clone();
+        d.confirm()
+            .title("Discard the review?")
+            .description(format!(
+                "Deletes everything review mode stored for {label}: coverage, confirmations, flags, rounds, guides and pinboards, and turns review mode off. Annotations stay. This cannot be undone."
+            ))
+            .on_ok(move |_, _, cx| {
+                r.update(cx, |r, cx| r.discard(cx));
+                true
+            })
+    });
+}
+
+/// The coverage breakdown, with a plain explanation of what the number means.
+pub fn open_coverage(review: Entity<Review>, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let theme = cx.theme().clone();
+        let r = review.clone();
+        let (mode, label, speed, analyzing) = {
+            let rv = r.read(cx);
+            (rv.mode(), rv.label.clone(), rv.speed, rv.analysis.is_none())
+        };
+        let total = r.update(cx, |r, _| r.total());
+        let rv = r.read(cx);
+        let others = rv.other_readers(cx);
+        let a = rv.analysis.clone();
+        let (lines_total, lines_read, units, confirmed, generated, noise) = match &a {
+            Some(a) => {
+                let mut lt = 0;
+                let mut lr = 0;
+                let mut units = 0;
+                let mut conf = 0;
+                let mut gen_files = 0;
+                let mut noise = 0;
+                for f in &a.files {
+                    if f.generated {
+                        gen_files += 1;
+                        continue;
+                    }
+                    for l in &f.lines {
+                        lt += 1;
+                        if rv.line_read(l.hash, l.cost) >= l.cost * 0.999 {
+                            lr += 1;
+                        }
+                    }
+                    units += f.units.len();
+                    conf += f.units.iter().filter(|u| rv.confirmed.contains(&u.hash)).count();
+                    noise += f.units.iter().filter(|u| u.noise.is_some()).count();
+                }
+                (lt, lr, units, conf, gen_files, noise)
+            }
+            None => (0, 0, 0, 0, 0, 0),
+        };
+        let flags_q = rv.flags.iter().filter(|f| f.kind == "?").count();
+        let flags_x = rv.flags.iter().filter(|f| f.kind == "!").count();
+        let minutes = rv.reading_seconds() / 60.0;
+        let since = rv.since.as_ref().map(|(n, _)| *n);
+        let muted = theme.muted_foreground;
+        let para = |t: &str| div().text_sm().text_color(muted).child(t.to_string());
+        let stat = |k: &str, v: String| h_flex().gap_2().text_sm().child(div().w(px(170.0)).text_color(muted).child(k.to_string())).child(div().child(v));
+        let numbers = v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_baseline()
+                    .child(div().text_2xl().font_weight(gpui::FontWeight::SEMIBOLD).child(if mode { pct(total) } else { "off".into() }))
+                    .child(div().text_sm().text_color(muted).child(if !mode {
+                        "Review mode is off for this comparison.".to_string()
+                    } else if analyzing {
+                        "analyzing the comparison…".to_string()
+                    } else {
+                        format!("read by you · {lines_read} of {lines_total} changed lines")
+                    })),
+            )
+            .when_mode(mode && !analyzing, |el| {
+                el.child(stat("Units confirmed", format!("{confirmed} of {units}")))
+                    .child(stat("Your flags", format!("{flags_x} concerns (!), {flags_q} unclear (?)")))
+                    .child(stat("Reading time", format!("{minutes:.0} min at {}", speed.label().to_lowercase())))
+                    .children(others.iter().map(|(name, s)| stat(&format!("Read by {name}"), pct(*s))))
+                    .child(stat("Set aside", format!("{noise} noise units (moved, renamed, formatting) cost almost nothing; {generated} generated files are not counted")))
+                    .child(stat("Rounds", since.map_or("none finished yet".into(), |n| format!("round {n} is the last snapshot"))))
+            });
+        let how = v_flex()
+            .gap_2()
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("How coverage works"))
+            .child(para(&format!(
+                "Coverage belongs to this comparison ({label}), not to a tab or a tour. Whatever brings changed lines on screen adds to it: you scrolling, a tour, an agent's goto. It adds up across sessions until you clear it."
+            )))
+            .child(para("A changed line (added, removed or replaced) counts as read when it was on screen long enough while you were using this window. The reading speed sets how long: at normal speed about two lines a second, shared by everything visible, so a full screen takes about half a minute, and lines near the cursor are read first. Unchanged lines don't count."))
+            .child(para("Nothing counts while the window is in the background or a dialog is open, after a minute without input, or while you scroll faster than half a screen a second."))
+            .child(para("When the code changes, changed lines count as unread again; lines that stayed the same keep their state. A short closing brace costs less than a long condition; moved code, pure renames, formatting and generated files cost almost nothing."))
+            .child(para("It measures what was on screen, not what you understood. Confirm a unit with x when you have checked it, and flag lines with ? (unclear) or ! (concern) to come back to them. The state lane beside the line numbers shows it: bright while unread, faint once read."));
+        let actions = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .child({
+                let r = r.clone();
+                Button::new("cov-mode").small().label(if mode { "Turn Review Mode Off" } else { "Turn Review Mode On" }).on_click(move |_, window, cx| {
+                    let on = !r.read(cx).mode();
+                    r.update(cx, |r, cx| r.set_mode(on, cx));
+                    window.close_dialog(cx);
+                })
+            })
+            .when_mode(mode, |el| {
+                let (r1, r2) = (r.clone(), r.clone());
+                el.child(Button::new("cov-rest").small().label("Mark Rest as Read").on_click(move |_, _, cx| r1.update(cx, |r, cx| r.mark_rest_read(cx))))
+                    .child(Button::new("cov-clear").small().danger().label("Clear Coverage…").on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        confirm_clear(r2.clone(), window, cx);
+                    }))
+            });
+        dialog.title(format!("Review · {label}")).w(px(720.0)).child(v_flex().gap_4().child(numbers).child(actions).child(how))
+    });
+}
+
+trait WhenMode: Sized {
+    fn when_mode(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if cond { f(self) } else { self }
+    }
+}
+impl<T: IntoElement> WhenMode for T {}

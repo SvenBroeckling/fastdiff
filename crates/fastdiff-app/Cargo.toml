@@ -16,6 +16,7 @@ fastdiff-tree.workspace = true
 fastdiff-git.workspace = true
 fastdiff-annotations = { path = "../fastdiff-annotations" }
 fastdiff-mcp = { path = "../fastdiff-mcp" }
+fastdiff-review = { path = "../fastdiff-review" }
 async-channel = "2"
 anyhow.workspace = true
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }

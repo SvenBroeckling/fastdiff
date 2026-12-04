@@ -33,6 +33,8 @@ pub enum Command {
     NoHighlight,
     /// `:set wrap` (Some(true)), `:set nowrap`, `:set wrap!` / `invwrap` (None: toggle).
     Wrap(Option<bool>),
+    /// `:review` / `:review on` (Some(true)), `:review off`.
+    Review(bool),
     /// Commands that are app actions: `:tabnew`, `:e!`, `:help`, …
     Action(Box<dyn Action>),
 }
@@ -48,6 +50,7 @@ impl std::fmt::Debug for Command {
             Command::Tab(t) => write!(f, "Tab({t:?})"),
             Command::NoHighlight => write!(f, "NoHighlight"),
             Command::Wrap(w) => write!(f, "Wrap({w:?})"),
+            Command::Review(on) => write!(f, "Review({on})"),
         }
     }
 }
@@ -82,6 +85,14 @@ pub fn parse(cmd: &str) -> Result<Command, String> {
         "find" | "fin" | "files" | "ls" | "buffers" => action(Box::new(GotoFile)),
         "marks" | "bookmarks" => action(Box::new(ManageBookmarks)),
         "options" | "settings" => action(Box::new(OpenSettings)),
+        "review" | "rev" => match arg {
+            "" | "on" => Ok(Command::Review(true)),
+            "off" => Ok(Command::Review(false)),
+            "status" | "coverage" | "help" => action(Box::new(ReviewCoverage)),
+            "clear" => action(Box::new(ClearCoverage)),
+            "done" | "round" => action(Box::new(FinishRound)),
+            o => Err(format!("Unknown review command: {o} (on, off, status, clear, round)")),
+        },
         "set" | "se" => match arg {
             "wrap" => Ok(Command::Wrap(Some(true))),
             "nowrap" => Ok(Command::Wrap(Some(false))),

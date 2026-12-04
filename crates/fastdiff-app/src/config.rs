@@ -148,6 +148,9 @@ pub struct Settings {
     pub show_annotations: bool,
     /// The icon lane left of the line numbers (notes, bookmarks); off: the compact gutter.
     pub gutter_icons: bool,
+    /// The explanation of review mode was shown once (it opens the first time review mode is
+    /// turned on).
+    pub review_intro_seen: bool,
 }
 
 
@@ -190,6 +193,7 @@ impl Default for Settings {
             mcp_address: DEFAULT_MCP_ADDRESS.into(),
             show_annotations: true,
             gutter_icons: true,
+            review_intro_seen: false,
         }
     }
 }

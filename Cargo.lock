@@ -1931,6 +1931,7 @@ dependencies = [
  "fastdiff-core",
  "fastdiff-git",
  "fastdiff-mcp",
+ "fastdiff-review",
  "fastdiff-tree",
  "gpui-component",
  "gpui-kit-assets",

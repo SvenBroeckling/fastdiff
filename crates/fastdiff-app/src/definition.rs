@@ -319,6 +319,59 @@ fn local_definition(q: &LangQueries, tree: &Tree, text: &str, reference: Range<u
         .map(|(_, d)| d)
 }
 
+/// The definitions of a file (functions, types, impls, ...) with their line ranges, for review
+/// units and symbol paths. Empty without a grammar or tags query.
+pub fn items(lang: &str, text: &str) -> Vec<fastdiff_review::Item> {
+    let Some(q) = queries(lang) else { return Vec::new() };
+    let (Some(query), Some(tree)) = (&q.tags, parse(&q, text)) else { return Vec::new() };
+    let names = query.capture_names();
+    let mut cursor = QueryCursor::new();
+    let mut out: Vec<fastdiff_review::Item> = Vec::new();
+    let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
+    while let Some(m) = matches.next() {
+        let mut name: Option<Node> = None;
+        let mut def: Option<(Node, &str)> = None;
+        for c in m.captures {
+            let cap = names[c.index as usize];
+            if cap == "name" {
+                name = Some(c.node);
+            } else if let Some(k) = cap.strip_prefix("definition.") {
+                def = Some((c.node, k));
+            }
+        }
+        if let (Some(n), Some((d, kind))) = (name, def) {
+            let lines = d.start_position().row as u32..d.end_position().row as u32 + 1;
+            let name = text[n.byte_range()].to_string();
+            if !out.iter().any(|o| o.name == name && o.lines == lines) {
+                out.push(fastdiff_review::Item { name, kind: kind.to_string(), lines });
+            }
+        }
+    }
+    // Rust impl blocks carry their methods: name them by their type.
+    if lang == "rust" {
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "impl_item" {
+                if let Some(t) = node.child_by_field_name("type") {
+                    let lines = node.start_position().row as u32..node.end_position().row as u32 + 1;
+                    out.push(fastdiff_review::Item { name: text[t.byte_range()].to_string(), kind: "impl".into(), lines });
+                }
+            } else if node.kind() == "mod_item" && let Some(n) = node.child_by_field_name("name") {
+                let lines = node.start_position().row as u32..node.end_position().row as u32 + 1;
+                if !out.iter().any(|o| o.lines == lines) {
+                    out.push(fastdiff_review::Item { name: text[n.byte_range()].to_string(), kind: "module".into(), lines });
+                }
+            }
+            if node.end_position().row - node.start_position().row > 0 {
+                let mut c = node.walk();
+                stack.extend(node.children(&mut c));
+            }
+        }
+    }
+    out.sort_by_key(|i| (i.lines.start, std::cmp::Reverse(i.lines.end)));
+    out
+}
+
 /// Look up the definition of the identifier at byte `at` of `text`, a `lang` file.
 pub fn in_file(lang: &str, text: &str, at: usize) -> Option<InFile> {
     let q = queries(lang);

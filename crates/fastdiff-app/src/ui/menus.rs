@@ -14,6 +14,7 @@ pub fn build(cx: &App) -> Vec<Menu> {
     let mode = s.theme_mode;
     let blur = s.blur;
     let (wrap, vim) = (s.wrap_lines, s.vim_mode);
+    let review_mode = super::review::active_mode(cx);
 
     let mut recent_items: Vec<MenuItem> = state::recent(cx)
         .iter()
@@ -120,6 +121,31 @@ pub fn build(cx: &App) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Next Tab", NextTab),
             MenuItem::action("Previous Tab", PrevTab),
+        ]),
+        Menu::new("Review").items([
+            MenuItem::action("Review Mode", ToggleReviewMode).checked(review_mode),
+            MenuItem::separator(),
+            MenuItem::action("Coverage…", ReviewCoverage),
+            MenuItem::action("Next Unread", NextUnread),
+            MenuItem::action("Previous Unread", PrevUnread),
+            MenuItem::action("Next Flagged", NextFlagged),
+            MenuItem::action("Previous Flagged", PrevFlagged),
+            MenuItem::action("Confirm Unit", ConfirmUnit),
+            MenuItem::action("Flag as Unclear", FlagUnclear),
+            MenuItem::action("Flag as Concern", FlagConcern),
+            MenuItem::separator(),
+            MenuItem::action("Finish Round", FinishRound),
+            MenuItem::separator(),
+            MenuItem::action("Mark Rest as Read", MarkRestRead),
+            MenuItem::action("Clear Coverage…", ClearCoverage),
+            MenuItem::action("Discard Review…", DiscardReview),
+            MenuItem::submenu(Menu::new("Reading Speed").items([
+                MenuItem::action("Skim (about 6 lines/s)", SpeedSkim),
+                MenuItem::action("Normal (about 2 lines/s)", SpeedNormal),
+                MenuItem::action("Careful (about 0.3 lines/s)", SpeedCareful),
+            ])),
+            MenuItem::separator(),
+            MenuItem::action("How Review Works…", ReviewHelp),
         ]),
         Menu::new("Bookmarks").items(bookmark_items),
         Menu::new("Help").items([

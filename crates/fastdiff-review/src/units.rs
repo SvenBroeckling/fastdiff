@@ -15,7 +15,7 @@ pub fn analyze(files: &[FileInput]) -> Analysis {
     let mut a = Analysis { files: files.iter().map(analyze_file).collect(), ..Default::default() };
     crate::noise::apply(files, &mut a);
     a.findings = crate::smells::find(files, &a);
-    a.groups = crate::order::groups(&a);
+    a.groups = crate::order::groups_with(&a, &crate::order::unit_flags(files, &a));
     a
 }
 

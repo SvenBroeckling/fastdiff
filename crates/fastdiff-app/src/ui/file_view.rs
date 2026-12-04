@@ -397,6 +397,17 @@ pub struct FileDiffView {
     jumps_fwd: Vec<(usize, u32, u32)>,
     /// The running lookup; set to cancel it when a new one starts.
     lookup_cancel: Option<Arc<AtomicBool>>,
+    /// Review mode: the comparison's review, and this view's own analysis of its file (line
+    /// identities and costs for its current diff), with the index of each line in it per pane
+    /// (`u32::MAX`: not a changed line).
+    review: Option<Entity<super::review::Review>>,
+    review_file: Option<Arc<fastdiff_review::FileReview>>,
+    review_for: usize,
+    review_idx: Arc<Vec<Vec<u32>>>,
+    review_scroll: f32,
+    review_marks: (u64, usize, Option<Arc<Vec<Vec<u8>>>>),
+    _review_sub: Option<Subscription>,
+    _review_task: gpui::Task<()>,
 }
 
 /// Size and mtime of the local files behind `specs` (None for non-local sides).
@@ -470,6 +481,14 @@ impl FileDiffView {
             jumps_back: Vec::new(),
             jumps_fwd: Vec::new(),
             lookup_cancel: None,
+            review: None,
+            review_file: None,
+            review_for: 0,
+            review_idx: Arc::new(Vec::new()),
+            review_scroll: 0.0,
+            review_marks: (u64::MAX, 0, None),
+            _review_sub: None,
+            _review_task: gpui::Task::ready(()),
         };
         this.unified = state::settings(cx).inline_view && this.specs.len() == 2;
         if cx.has_global::<super::annotations::Notes>() {
@@ -810,6 +829,391 @@ impl FileDiffView {
         row_line(probe, None)
     }
 
+    // --- Review -----------------------------------------------------------------------------
+
+    pub fn set_review(&mut self, review: Entity<super::review::Review>, cx: &mut Context<Self>) {
+        self._review_sub = Some(cx.observe(&review, |_, _, cx| cx.notify()));
+        self.review = Some(review);
+        self.review_for = 0;
+    }
+
+    pub fn review(&self) -> Option<&Entity<super::review::Review>> {
+        self.review.as_ref()
+    }
+
+    fn review_mode(&self, cx: &App) -> bool {
+        self.review.as_ref().is_some_and(|r| r.read(cx).mode())
+    }
+
+    /// "61 % read" for this file in review mode, with the ratio for the ring.
+    fn review_status(&self, cx: &App) -> Option<(String, f32)> {
+        let review = self.review.as_ref()?.read(cx);
+        if !review.mode() {
+            return None;
+        }
+        let Some(fr) = self.review_file.as_ref() else { return Some(("Review · analyzing…".into(), 0.0)) };
+        let (mut read, mut total) = (0.0f32, 0.0f32);
+        for l in &fr.lines {
+            total += l.cost;
+            read += review.line_read(l.hash, l.cost).min(l.cost);
+        }
+        if total <= 0.0 {
+            return Some(("Review · nothing to read".into(), 1.0));
+        }
+        let ratio = read / total;
+        let pct = if read >= total * 0.999 { 100 } else { ((ratio * 100.0).floor() as u32).min(99) };
+        Some((format!("{pct} % read"), ratio))
+    }
+
+    /// ]u / [u: the next changed line that is not read yet (wraps; then the next file).
+    fn step_unread(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(review), Some(fr)) = (self.review.clone(), self.review_file.clone()) else { return };
+        if !self.review_mode(cx) {
+            window.push_notification("Review mode is off (Ctrl+Shift+R).", cx);
+            return;
+        }
+        let rows_of = self.line_rows();
+        let r = review.read(cx);
+        let mut lines: Vec<(u32, usize)> = fr
+            .lines
+            .iter()
+            .filter(|l| l.cost > 0.0 && r.line_read(l.hash, l.cost) < l.cost * 0.999)
+            .filter_map(|l| {
+                let p = l.side.index();
+                let row = *rows_of.get(p)?.get(l.line as usize)?;
+                Some((row, p))
+            })
+            .collect();
+        self.step_rows(&mut lines, back, "Everything in this file is read.", window, cx);
+    }
+
+    /// ]f / [f: the next line you flagged.
+    fn step_flagged(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(review), Some(fr)) = (self.review.clone(), self.review_file.clone()) else { return };
+        let rows_of = self.line_rows();
+        let r = review.read(cx);
+        let mut lines: Vec<(u32, usize)> = r
+            .flags
+            .iter()
+            .filter_map(|f| fr.lines.iter().find(|l| l.hash == f.hash))
+            .filter_map(|l| {
+                let p = l.side.index();
+                Some((*rows_of.get(p)?.get(l.line as usize)?, p))
+            })
+            .collect();
+        self.step_rows(&mut lines, back, "No flagged lines in this file.", window, cx);
+    }
+
+    /// Display row of every line per pane (folded lines: their fold's row).
+    fn line_rows(&self) -> Vec<Vec<u32>> {
+        let n = self.model.as_ref().map_or(0, |m| m.files.len());
+        let mut idx: Vec<Vec<u32>> = (0..n).map(|p| vec![0; self.model.as_ref().map_or(0, |m| m.files[p].line_count() as usize)]).collect();
+        for (ri, row) in self.align.rows.iter().enumerate() {
+            let span = if let RowKind::Fold(k) = row.kind { k } else { 1 };
+            for (p, l) in row.lines.iter().enumerate().take(n) {
+                if let Some(l) = *l {
+                    for i in l..l + span {
+                        if let Some(slot) = idx[p].get_mut(i as usize) {
+                            *slot = ri as u32;
+                        }
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    fn step_rows(&mut self, rows: &mut Vec<(u32, usize)>, back: bool, none: &str, window: &mut Window, cx: &mut Context<Self>) {
+        rows.sort();
+        rows.dedup_by_key(|r| r.0);
+        if rows.is_empty() {
+            window.push_notification(none.to_string(), cx);
+            return;
+        }
+        let here = self.selection.map(|s| s.head);
+        let target = match (here, back) {
+            (Some(h), false) => rows.iter().find(|r| r.0 > h).or(rows.first()),
+            (Some(h), true) => rows.iter().rev().find(|r| r.0 < h).or(rows.last()),
+            (None, _) => rows.first(),
+        };
+        if let Some(&(row, pane)) = target
+            && let Some((p, l)) = self.line_at(row, pane)
+        {
+            self.jump_to(p, l, 0, cx);
+        }
+    }
+
+    /// The analysis line at the cursor.
+    fn review_cursor_line(&self) -> Option<usize> {
+        let (pane, line, _) = self.cursor_location()?;
+        self.review_line(pane, line)
+    }
+
+    /// x: confirm the unit at the cursor (again: take it back).
+    fn confirm_unit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(review), Some(fr)) = (self.review.clone(), self.review_file.clone()) else { return };
+        if !self.review_mode(cx) {
+            window.push_notification("Review mode is off (Ctrl+Shift+R).", cx);
+            return;
+        }
+        let Some(i) = self.review_cursor_line() else {
+            window.push_notification("Put the cursor on a changed line to confirm its unit.", cx);
+            return;
+        };
+        let Some(u) = fr.units.get(fr.lines[i].unit as usize) else { return };
+        let (hash, name) = (u.hash, if u.symbol.is_empty() { "these lines".to_string() } else { u.symbol.clone() });
+        let on = !review.read(cx).confirmed.contains(&hash);
+        review.update(cx, |r, cx| r.set_confirmed(hash, on, cx));
+        window.push_notification(if on { format!("Confirmed: {name}") } else { format!("Confirmation taken back: {name}") }, cx);
+    }
+
+    /// ? / !: flag the cursor line as unclear or as a concern (again: remove the flag).
+    fn flag_line(&mut self, concern: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(review), Some(fr)) = (self.review.clone(), self.review_file.clone()) else { return };
+        if !self.review_mode(cx) {
+            window.push_notification("Review mode is off (Ctrl+Shift+R).", cx);
+            return;
+        }
+        let Some(i) = self.review_cursor_line() else {
+            window.push_notification("Flags go on changed lines.", cx);
+            return;
+        };
+        let l = fr.lines[i].clone();
+        let path = self.review_path();
+        let kind = if concern { "!" } else { "?" };
+        review.update(cx, |r, cx| r.toggle_flag(l.hash, kind, &path, l.side, l.line, cx));
+    }
+
+    /// This view's file in its comparison (the review's key for it).
+    pub fn review_path(&self) -> String {
+        self.file_path.clone().unwrap_or_else(|| {
+            self.specs
+                .last()
+                .map(|s| {
+                    let l = s.label();
+                    std::path::Path::new(&l).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or(l)
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    /// Find the review of this view's comparison (kept tabs and file comparisons find it by
+    /// their origin) and, in review mode, analyze this view's file.
+    fn sync_review(&mut self, cx: &mut Context<Self>) {
+        if self.specs.len() != 2 {
+            return;
+        }
+        if self.review.is_none() {
+            let origin = self.bookmark_key.as_ref().map(|(o, _)| o.clone());
+            let fallback = self.specs.iter().map(FileSpec::label).collect::<Vec<_>>().join(" ↔ ");
+            let r = super::review::get(origin.as_ref(), &fallback, cx);
+            self.set_review(r, cx);
+        }
+        let Some(review) = self.review.clone() else { return };
+        if self.file_path.is_none() && !review.read(cx).has_source() {
+            let job = super::review::Job { path: self.review_path(), old_path: None, old: self.specs[0].clone(), new: self.specs[1].clone() };
+            let opts = self.opts.clone();
+            review.update(cx, |r, cx| r.set_source(Arc::new(move |_: &App| Some(vec![job.clone()])), opts, cx));
+        }
+        let Some(model) = self.model.clone() else { return };
+        let key = Arc::as_ptr(&model) as usize;
+        if !review.read(cx).mode() || self.review_for == key || model.files.len() != 2 {
+            return;
+        }
+        self.review_for = key;
+        let (path, opts) = (self.review_path(), self.opts.clone());
+        let m = model.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { super::review::analyze_pair(&path, Some(&m.files[0]), Some(&m.files[1]), &opts) });
+        self._review_task = cx.spawn(async move |this, cx| {
+            let fr = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let mut idx: Vec<Vec<u32>> = model.files.iter().map(|f| vec![u32::MAX; f.line_count() as usize]).collect();
+                for (i, l) in fr.lines.iter().enumerate() {
+                    if let Some(slot) = idx[l.side.index()].get_mut(l.line as usize) {
+                        *slot = i as u32;
+                    }
+                }
+                this.review_idx = Arc::new(idx);
+                this.review_file = Some(Arc::new(fr));
+                this.review_marks.0 = u64::MAX;
+                cx.notify();
+            });
+        });
+    }
+
+    /// The changed line at (pane, line): its index in the view's analysis.
+    fn review_line(&self, pane: usize, line: u32) -> Option<usize> {
+        let i = *self.review_idx.get(pane)?.get(line as usize)?;
+        (i != u32::MAX).then_some(i as usize)
+    }
+
+    /// Per pane, per line: 0 not a changed line, 1 unread, 2 partly read, 3 read.
+    fn review_marks(&mut self, cx: &App) -> Option<Arc<Vec<Vec<u8>>>> {
+        let review = self.review.as_ref()?.read(cx);
+        if !review.mode() {
+            return None;
+        }
+        let fr = self.review_file.as_ref()?;
+        let key = (review.version, self.review_for);
+        if (self.review_marks.0, self.review_marks.1) == key {
+            return self.review_marks.2.clone();
+        }
+        let mut marks: Vec<Vec<u8>> = self.review_idx.iter().map(|v| vec![0u8; v.len()]).collect();
+        for l in &fr.lines {
+            let read = review.line_read(l.hash, l.cost);
+            let m = if l.cost <= 0.0 || read >= l.cost * 0.999 { 3 } else if read > 0.0 { 2 } else { 1 };
+            if let Some(slot) = marks.get_mut(l.side.index()).and_then(|v| v.get_mut(l.line as usize)) {
+                *slot = m;
+            }
+        }
+        let marks = Some(Arc::new(marks));
+        self.review_marks = (key.0, key.1, marks.clone());
+        marks
+    }
+
+    /// Review mode: hand out reading credit for the changed lines on screen. Called by the
+    /// workspace about five times a second for the visible file view.
+    pub fn review_tick(&mut self, dt: f32, attentive: bool, cx: &mut Context<Self>) {
+        let (Some(review), Some(fr)) = (self.review.clone(), self.review_file.clone()) else { return };
+        if !review.read(cx).mode() || self.align.rows.is_empty() {
+            return;
+        }
+        let m = self.metrics.get();
+        let vis = m.visible_rows().max(1.0);
+        let speed = (self.scroll_y - self.review_scroll).abs() / vis / dt.max(0.001);
+        self.review_scroll = self.scroll_y;
+        let first = self.row_at(self.scroll_y);
+        let last = self.row_at(self.scroll_y + vis - 1.0).min(self.align.rows.len() - 1);
+        let r = review.read(cx);
+        let unified = self.is_unified();
+        let mut visible = Vec::new();
+        for ri in first..=last {
+            let row = self.align.rows[ri];
+            if row.kind.is_unchanged() || matches!(row.kind, RowKind::Fold(_)) {
+                continue;
+            }
+            let sides: &[usize] = if unified {
+                if row.kind == RowKind::Delete || row.lines[1].is_none() { &[0] } else { &[1] }
+            } else {
+                &[0, 1]
+            };
+            for &p in sides {
+                let Some(l) = row.lines[p] else { continue };
+                let Some(i) = self.review_line(p, l) else { continue };
+                let cl = &fr.lines[i];
+                let missing = cl.cost - r.line_read(cl.hash, cl.cost);
+                if missing > 0.0 {
+                    visible.push(fastdiff_review::tracker::Visible { id: i, row: ri as u32, missing });
+                }
+            }
+        }
+        if visible.is_empty() {
+            return;
+        }
+        let frame = fastdiff_review::tracker::Frame {
+            dt,
+            attentive,
+            since_input: super::review::since_input(cx),
+            scroll_speed: speed,
+            focus_row: self.selection.map(|s| s.head),
+            visible,
+        };
+        let credits = fastdiff_review::tracker::tick(r.speed.rate(), &Default::default(), &frame);
+        let list: Vec<(u64, f32, f32)> = credits.iter().map(|&(i, c)| (fr.lines[i].hash, c, fr.lines[i].cost)).collect();
+        if !list.is_empty() {
+            review.update(cx, |r, cx| r.credit(&list, dt, cx));
+        }
+    }
+
+    /// Review gutter items: unit states, the reader's flags, findings, moved code.
+    fn review_items(&self, cx: &App) -> Vec<GutterItem> {
+        let mut items = Vec::new();
+        let (Some(review), Some(fr)) = (self.review.as_ref(), self.review_file.as_ref()) else { return items };
+        let r = review.read(cx);
+        if !r.mode() {
+            return items;
+        }
+        let colors = super::colors::DiffColors::get(cx);
+        let theme = cx.theme();
+        let start = |u: &fastdiff_review::Unit| -> (usize, u32) {
+            if u.new.start < u.new.end { (1, u.new.start) } else { (0, u.old.start) }
+        };
+        for (ui, u) in fr.units.iter().enumerate() {
+            let (pane, line) = start(u);
+            let state = r.unit_state(fr, ui);
+            let what = if u.symbol.is_empty() { format!("lines {}", line + 1) } else { u.symbol.clone() };
+            if state != super::review::UnitState::Read {
+                let (label, color) = match state {
+                    super::review::UnitState::Confirmed => (format!("Confirmed: {what} (click to take back)"), theme.green),
+                    super::review::UnitState::Partly => (format!("Partly read: {what} (click to confirm)"), colors.accent.opacity(0.7)),
+                    _ => (format!("Unread: {what} (click to confirm)"), colors.accent),
+                };
+                let kind = GutterKind::Unit(state);
+                items.push(GutterItem { pane, line, end: line, kind, priority: kind.priority(), action: GutterAction::ToggleConfirm(u.hash), color, label });
+            }
+            if let Some(fastdiff_review::Noise::Moved { path, line: other }) = &u.noise {
+                let kind = GutterKind::Moved;
+                items.push(GutterItem {
+                    pane,
+                    line,
+                    end: line,
+                    kind,
+                    priority: kind.priority(),
+                    action: GutterAction::Jump(path.clone(), *other),
+                    color: theme.muted_foreground,
+                    label: format!("Moved: the other end is {path}:{}", other + 1),
+                });
+            }
+        }
+        for f in &r.flags {
+            if let Some(l) = fr.lines.iter().find(|l| l.hash == f.hash) {
+                let concern = f.kind == "!";
+                let kind = GutterKind::Flag(concern);
+                items.push(GutterItem {
+                    pane: l.side.index(),
+                    line: l.line,
+                    end: l.line,
+                    kind,
+                    priority: kind.priority(),
+                    action: GutterAction::RemoveFlag(f.hash, if concern { '!' } else { '?' }),
+                    color: if concern { theme.red } else { theme.yellow },
+                    label: if concern { "Your flag: a concern (click to remove)".into() } else { "Your flag: unclear (click to remove)".into() },
+                });
+            }
+        }
+        if let (Some(a), Some((fi, _))) = (r.analysis.as_ref(), r.file(&self.review_path())) {
+            for f in a.findings.iter().filter(|f| f.file as usize == fi) {
+                let kind = match f.kind.as_str() {
+                    "duplicate" | "outlier" => GutterKind::Duplicate,
+                    "signature_change" => GutterKind::Impact,
+                    _ => GutterKind::Finding(f.severity),
+                };
+                let color = match f.severity {
+                    fastdiff_review::Severity::High => theme.red,
+                    fastdiff_review::Severity::Medium => theme.yellow,
+                    fastdiff_review::Severity::Low => theme.muted_foreground,
+                };
+                let action = match &f.related {
+                    Some((p, l)) => GutterAction::Jump(p.clone(), *l),
+                    None => GutterAction::Explain,
+                };
+                items.push(GutterItem {
+                    pane: f.side.index(),
+                    line: f.line,
+                    end: f.line,
+                    kind,
+                    priority: kind.priority(),
+                    action,
+                    color,
+                    label: f.message.clone(),
+                });
+            }
+        }
+        items
+    }
+
     pub fn set_bookmark_key(&mut self, origin: Option<Origin>, file: Option<String>) {
         self.file_path = file.clone();
         self.bookmark_key = origin.map(|o| (o, file));
@@ -939,6 +1343,7 @@ impl FileDiffView {
                 }
             }
         }
+        items.extend(self.review_items(cx));
         gutter::sort(&mut items);
         items
     }
@@ -991,6 +1396,27 @@ impl FileDiffView {
             GutterAction::ShowNote(_) => {
                 self.jump_to(item.pane, item.line, 0, cx);
                 self.annotate(window, cx);
+            }
+            GutterAction::ToggleConfirm(h) => {
+                if let Some(r) = self.review.clone() {
+                    r.update(cx, |r, cx| {
+                        let on = !r.confirmed.contains(&h);
+                        r.set_confirmed(h, on, cx)
+                    });
+                }
+            }
+            GutterAction::RemoveFlag(h, k) => {
+                if let Some(r) = self.review.clone() {
+                    r.update(cx, |r, cx| r.toggle_flag(h, &k.to_string(), "", fastdiff_review::Side::New, 0, cx));
+                }
+            }
+            GutterAction::Explain => window.push_notification(item.label.clone(), cx),
+            GutterAction::Jump(ref path, line) => {
+                if *path == self.review_path() {
+                    self.jump_to(1, line, 0, cx);
+                } else {
+                    window.dispatch_action(Box::new(RevealDefinition { path: path.clone(), pane: 1, line }), cx);
+                }
             }
             GutterAction::NextBookmark(_) => {
                 let mut lines: Vec<(usize, u32)> = self.gutter.iter().filter(|i| i.kind == GutterKind::Bookmark).map(|i| (i.pane, i.line)).collect();
@@ -1954,6 +2380,7 @@ impl FileDiffView {
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        super::review::input(cx);
         if ev.modifiers.control {
             return;
         }
@@ -2028,6 +2455,7 @@ impl FileDiffView {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        super::review::input(cx);
         // Hovering the icon lane lists the line's items.
         let m = self.metrics.get();
         let hover = m
@@ -2096,6 +2524,7 @@ impl FileDiffView {
             WhitespaceMode::All => "All",
         };
         let stats = self.model.as_ref().and_then(|m| m.diff2.as_ref().map(|d| d.stats));
+        let review_status = self.review_status(cx);
         let this = cx.entity().downgrade();
         let theme = cx.theme();
         let group_label = |text: &'static str| div().text_xs().text_color(theme.muted_foreground).child(text);
@@ -2153,6 +2582,21 @@ impl FileDiffView {
                             m.load_time.as_secs_f64() * 1e3,
                             m.diff_time.as_secs_f64() * 1e3
                         )),
+                )
+            })
+            .when_some(review_status, |el, (text, ratio)| {
+                el.child(
+                    Button::new("review-status")
+                        .ghost()
+                        .xsmall()
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(super::tree_view::coverage_ring(ratio, theme.accent, theme.border))
+                                .child(text),
+                        )
+                        .tooltip("Review coverage of this file; click for the breakdown and how it is measured")
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(ReviewCoverage), cx)),
                 )
             })
             .child(div().flex_1())
@@ -2358,6 +2802,8 @@ impl Render for FileDiffView {
         if self.notes_dirty {
             self.refresh_notes(cx);
         }
+        self.sync_review(cx);
+        let review_marks = self.review_marks(cx);
         self.gutter = Rc::new(self.gutter_items(&marks, cx));
         let cursor = self.selection.map(|s| (s.head, s.pane, s.col));
         let cursor_match = match self.selection {
@@ -2381,6 +2827,7 @@ impl Render for FileDiffView {
             unified: self.is_unified(),
             partners: self.partners.clone(),
             marks,
+            review_marks,
             notes: self.notes.clone(),
             gutter: self.gutter.clone(),
             row_index: self.gutter_rows(),
@@ -2554,6 +3001,13 @@ impl Render for FileDiffView {
             .on_action(cx.listener(|this, _: &JumpBack, _, cx| this.jump_back(false, cx)))
             .on_action(cx.listener(|this, _: &AddAnnotation, window, cx| this.annotate(window, cx)))
             .on_action(cx.listener(|this, _: &NextAnnotation, _, cx| this.step_note(false, cx)))
+            .on_action(cx.listener(|this, _: &NextUnread, window, cx| this.step_unread(false, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevUnread, window, cx| this.step_unread(true, window, cx)))
+            .on_action(cx.listener(|this, _: &NextFlagged, window, cx| this.step_flagged(false, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevFlagged, window, cx| this.step_flagged(true, window, cx)))
+            .on_action(cx.listener(|this, _: &ConfirmUnit, window, cx| this.confirm_unit(window, cx)))
+            .on_action(cx.listener(|this, _: &FlagUnclear, window, cx| this.flag_line(false, window, cx)))
+            .on_action(cx.listener(|this, _: &FlagConcern, window, cx| this.flag_line(true, window, cx)))
             .on_action(cx.listener(|this, _: &NextProblem, window, cx| this.step_problem(false, window, cx)))
             .on_action(cx.listener(|this, _: &PrevProblem, window, cx| this.step_problem(true, window, cx)))
             .on_action(cx.listener(|this, _: &LineItems, window, cx| this.line_items(window, cx)))
@@ -2595,6 +3049,8 @@ struct PaintState {
     partners: Arc<Vec<Option<u32>>>,
     /// Bookmarked lines per pane.
     marks: Vec<Vec<u32>>,
+    /// Review mode: per pane and line, 0 unchanged, 1 unread, 2 partly read, 3 read.
+    review_marks: Option<Arc<Vec<Vec<u8>>>>,
     notes: Arc<Vec<Vec<NoteMark>>>,
     gutter: Rc<Vec<GutterItem>>,
     /// Display row of each line, per pane (overview ticks).
@@ -2881,6 +3337,7 @@ impl PaintState {
                 if let Some(l) = row.lines[1] {
                     paint_num(window, cx, l, x0 + lane_w + 2.0 * num_w - char_w, y, c.muted_fg);
                 }
+                self.paint_state_lane(side, line, x0 + gutter_w, y, h, char_w, window);
                 let sign = match row.kind {
                     RowKind::Delete => Some(("−", c.del_strong)),
                     RowKind::Insert => Some(("+", c.add_strong)),
@@ -2940,6 +3397,7 @@ impl PaintState {
                 }
                 self.paint_notes(&model, pane, line, px0, pane_w, gutter_w, y, h, &text, window, cx);
                 paint_num(window, cx, line, px0 + lane_w + num_w - char_w, y, if is_marked { c.accent } else { c.muted_fg });
+                self.paint_state_lane(pane, line, px0 + gutter_w, y, h, char_w, window);
                 let ranges: &[Range<usize>] = inline.as_ref().map(|r| r[pane].as_slice()).unwrap_or(&[]);
                 self.paint_text(&model, pane, line, ranges, px0 + gutter_w, y, &text, cursor_col, c.strong_for(row.kind, pane, panes), window, cx);
             }
@@ -2984,6 +3442,22 @@ impl PaintState {
         }
 
         self.paint_overview(bounds, row_h, window);
+    }
+
+    /// Review mode: the 3 px state lane just left of the text, accent while a changed line is
+    /// unread, fading to muted once it is read.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_state_lane(&self, pane: usize, line: u32, text_x: f32, y: f32, h: f32, char_w: f32, window: &mut Window) {
+        let Some(m) = self.review_marks.as_ref().and_then(|m| m.get(pane)?.get(line as usize).copied()) else { return };
+        let c = &self.colors;
+        let color = match m {
+            1 => c.accent,
+            2 => c.accent.opacity(0.5),
+            3 => c.muted_fg.opacity(0.35),
+            _ => return,
+        };
+        let x = text_x - (char_w * 0.5).max(4.0) - 1.5;
+        window.paint_quad(fill(Bounds::new(point(px(x), px(y)), size(px(3.0), px(h))), color));
     }
 
     /// Annotations on `line` of `pane`: a bar at the gutter's edge on every annotated line, and

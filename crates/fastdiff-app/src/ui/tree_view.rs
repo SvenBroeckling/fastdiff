@@ -14,7 +14,7 @@ use fastdiff_tree::{
 use gpui::{
     AppContext as _,
     App, Context, Entity, FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, ScrollStrategy, SharedString,
+    MouseButton, ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
     Styled, Subscription, Task, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _,
     px, rems, uniform_list,
 };
@@ -82,6 +82,8 @@ pub struct TreeView {
     origin: Option<Origin>,
     /// A file to select once the scan has found it, with the line to show (pane, line).
     pending_reveal: Option<(String, Option<(usize, u32)>)>,
+    /// Review state of this comparison (shared with its file views).
+    pub review: Entity<super::review::Review>,
     _poll: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -138,7 +140,9 @@ impl TreeView {
                 cx.notify();
             }
         });
+        let review = super::review::get(origin.as_ref(), &spec.title, cx);
         let mut this = Self {
+            review: review.clone(),
             spec,
             opts,
             session,
@@ -172,8 +176,41 @@ impl TreeView {
             }));
         }
         this.refresh_note_counts(cx);
+        this._subs.push(cx.observe(&review, |_, _, cx| cx.notify()));
+        let weak = cx.entity().downgrade();
+        let opts = this.file_opts.clone();
+        review.update(cx, |r, cx| {
+            r.set_source(std::sync::Arc::new(move |cx: &App| weak.upgrade().and_then(|t| t.read(cx).review_jobs())), opts, cx)
+        });
         this.start_polling(cx);
         this
+    }
+
+    /// The changed files for the review analysis; None while scanning (2-way only).
+    fn review_jobs(&self) -> Option<Vec<super::review::Job>> {
+        if !self.session.is_done() || self.spec.sources.len() != 2 {
+            return None;
+        }
+        let tree = self.session.tree();
+        let ids: Vec<NodeId> = (0..tree.nodes.len())
+            .map(|i| i as NodeId)
+            .filter(|&id| {
+                let n = tree.node(id);
+                !n.is_dir() && matches!(n.status, Status::Modified | Status::Added | Status::Removed | Status::Renamed)
+            })
+            .collect();
+        drop(tree);
+        Some(
+            ids.into_iter()
+                .filter_map(|id| {
+                    let (mut specs, _, path) = self.file_specs(id)?;
+                    let new = specs.pop()?;
+                    let old = specs.pop()?;
+                    let old_path = self.session.tree().node(id).rename_from.clone();
+                    Some(super::review::Job { path, old_path, old, new })
+                })
+                .collect(),
+        )
     }
 
     /// Per pane, the folder on disk its paths are relative to; the working tree for git
@@ -564,10 +601,12 @@ impl TreeView {
         let opts = self.file_opts.clone();
         let origin = self.origin.clone();
         let roots = self.note_roots();
+        let review = self.review.clone();
         self.file_view = Some(cx.new(|cx| {
             let mut v = FileDiffView::new(specs, labels, opts, cx);
             v.set_bookmark_key(origin, Some(file_path));
             v.set_note_roots(roots, cx);
+            v.set_review(review, cx);
             v
         }));
         cx.emit(TreeEvent::Previewed);
@@ -740,6 +779,21 @@ impl TreeView {
     }
 
     fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        // Coverage of the rows in view (review mode only).
+        let review_mode = self.review.read(cx).mode();
+        let mut review_shares: HashMap<(String, bool), Option<super::review::Share>> = HashMap::new();
+        if review_mode {
+            let keys: Vec<(String, bool)> = {
+                let tree = self.session.tree();
+                range.clone().filter_map(|ix| self.rows.get(ix)).map(|r| { let n = tree.node(r.id); (n.path.clone(), n.is_dir()) }).collect()
+            };
+            self.review.update(cx, |r, _| {
+                for (p, d) in keys {
+                    let s = r.share(&p, d);
+                    review_shares.insert((p, d), s);
+                }
+            });
+        }
         let tree = self.session.tree();
         let theme = cx.theme();
         let panes = self.spec.sources.len();
@@ -763,14 +817,15 @@ impl TreeView {
                 n.lines.map(|l| (u64::from(l.added), u64::from(l.removed))).unwrap_or((0, 0))
             };
             let notes = (!is_dir).then(|| self.note_counts.get(&n.path).copied()).flatten();
-            let detail: Option<String> = if is_dir {
-                let changed = n.stats.modified + n.stats.added + n.stats.removed + n.stats.renamed;
-                (changed > 0).then(|| format!("{changed} changed"))
-            } else {
-                n.rename_from.as_ref().map(|f| {
-                    if n.similarity < 100 { format!("← {f} ({}%)", n.similarity) } else { format!("← {f}") }
+            let changed = if is_dir { n.stats.modified + n.stats.added + n.stats.removed + n.stats.renamed } else { 0 };
+            let detail: Option<String> = (!is_dir)
+                .then(|| {
+                    n.rename_from.as_ref().map(|f| {
+                        if n.similarity < 100 { format!("← {f} ({}%)", n.similarity) } else { format!("← {f}") }
+                    })
                 })
-            };
+                .flatten();
+            let coverage = review_mode.then(|| review_shares.get(&(n.path.clone(), is_dir)).copied().flatten()).flatten();
             let show_sizes = self.show_sizes();
             let sizes: Vec<String> = (0..if show_sizes { panes } else { 0 })
                 .map(|i| match &n.entries[i] {
@@ -877,17 +932,44 @@ impl TreeView {
                             )
                             .when_some(detail, |el, d| {
                                 el.child(div().min_w_0().truncate().text_sm().text_color(theme.muted_foreground).child(d))
-                            })
-                            .when_some(notes, |el, n| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(theme.blue)
-                                        .child(if n > 1 { format!("◆ {n}") } else { "◆".to_string() }),
-                                )
                             }),
                     )
+                    // Fixed columns, right-aligned: notes · changed files · coverage · +/− · bar.
+                    .child(
+                        div()
+                            .w(rems(2.0))
+                            .flex_none()
+                            .text_xs()
+                            .text_right()
+                            .text_color(theme.blue)
+                            .when_some(notes, |el, n| el.child(if n > 1 { format!("◆{n}") } else { "◆".to_string() })),
+                    )
+                    .child(
+                        div()
+                            .w(rems(2.4))
+                            .flex_none()
+                            .text_xs()
+                            .text_right()
+                            .text_color(theme.muted_foreground)
+                            .when(changed > 0, |el| el.child(changed.to_string())),
+                    )
+                    .when(review_mode, |el| {
+                        el.child(
+                            div()
+                                .id(("coverage", ix))
+                                .w(rems(1.4))
+                                .flex_none()
+                                .flex()
+                                .justify_center()
+                                .when_some(coverage, |el, share| {
+                                    let pct = share.percent().unwrap_or(0);
+                                    el.child(coverage_ring(share.ratio().unwrap_or(0.0), theme.primary, theme.muted_foreground.opacity(0.5)))
+                                        .tooltip(move |window, cx| {
+                                            gpui_component::tooltip::Tooltip::new(format!("{pct} % read")).build(window, cx)
+                                        })
+                                }),
+                        )
+                    })
                     .child(line_bar(lines, theme.green, theme.red))
                     .children(sizes.into_iter().map(|s| {
                         div()
@@ -904,7 +986,11 @@ impl TreeView {
         out
     }
 
-    fn render_summary(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_summary(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let review_status = super::review_ui::status_text(&self.review, cx).map(|t| {
+            let ratio = if self.review.read(cx).analysis.is_some() { self.review.update(cx, |r, _| r.total()).ratio().unwrap_or(1.0) } else { 0.0 };
+            (t, ratio)
+        });
         let theme = cx.theme();
         let p = self.session.progress();
         let tree = self.session.tree();
@@ -936,6 +1022,18 @@ impl TreeView {
                     .child(div().text_color(theme.red).child(format!("−{}", s.lines_removed))),
             )
             .child(div().flex_1())
+            .when_some(review_status, |el, (text, ratio)| {
+                el.child(
+                    h_flex()
+                        .id("review-status")
+                        .gap_1()
+                        .cursor_pointer()
+                        .child(coverage_ring(ratio, theme.accent, theme.border))
+                        .child(text)
+                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Review coverage of this comparison; click for the breakdown and how it is measured").build(window, cx))
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(super::actions::ReviewCoverage), cx)),
+                )
+            })
             .child(div().text_color(theme.muted_foreground).child(state))
     }
 
@@ -1088,7 +1186,8 @@ impl TreeView {
             .border_b_1()
             .border_color(theme.border)
             .child(div().flex_1().child("Name"))
-            .child(div().w(px(110.0)).text_right().child("Lines"))
+            .child(div().text_right().child("Lines"))
+            .child(div().w(px(26.0)))
             .children(sources.iter().filter(|_| self.show_sizes()).map(|s| {
                 div().w(px(64.0)).text_right().truncate().child(SharedString::from(s.label()))
             }))
@@ -1121,22 +1220,72 @@ fn line_bar(lines: (u64, u64), green: Hsla, red: Hsla) -> impl IntoElement {
     };
     let rb = blocks - ga;
     h_flex()
-        .w(px(110.0))
         .flex_none()
-        .justify_end()
         .gap_1()
         .text_xs()
-        .when(total > 0, |el| {
-            el.child(div().text_color(green).child(format!("+{a}")))
-                .child(div().text_color(red).child(format!("−{r}")))
-                .child(
+        .child(div().w(rems(3.1)).text_right().text_color(green).when(a > 0, |el| el.child(format!("+{}", short_count(a)))))
+        .child(div().w(rems(3.1)).text_right().text_color(red).when(r > 0, |el| el.child(format!("−{}", short_count(r)))))
+        .child(div().w(px(26.0)).flex().justify_end().when(total > 0, |el| {
+            el.child(
                     h_flex()
                         .w(px(24.0))
                         .gap(px(1.0))
                         .children((0..ga).map(move |_| div().w(px(4.0)).h(px(8.0)).bg(green)))
                         .children((0..rb).map(move |_| div().w(px(4.0)).h(px(8.0)).bg(red))),
                 )
-        })
+        }))
+}
+
+/// 1234 → "1234", 12439 → "12.4k", 124390 → "124k", 1.2M.
+pub fn short_count(n: u64) -> String {
+    match n {
+        0..10_000 => n.to_string(),
+        10_000..100_000 => format!("{:.1}k", n as f64 / 1e3),
+        100_000..1_000_000 => format!("{}k", n / 1000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+/// A small ring that fills up with the read share (a pie wedge inside a circle).
+pub fn coverage_ring(ratio: f32, fill: Hsla, track: Hsla) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let d = bounds.size.width.min(bounds.size.height);
+            let r = d / 2.0 - px(0.75);
+            let c = bounds.center();
+            let pt = |a: f32, rr: gpui::Pixels| gpui::point(c.x + rr * a.sin(), c.y - rr * a.cos());
+            let mut ring = gpui::PathBuilder::stroke(px(1.2));
+            ring.move_to(pt(0.0, r));
+            ring.arc_to(gpui::point(r, r), px(0.0), false, true, pt(std::f32::consts::PI, r));
+            ring.arc_to(gpui::point(r, r), px(0.0), false, true, pt(0.0, r));
+            if let Ok(p) = ring.build() {
+                window.paint_path(p, if ratio >= 0.9995 { fill } else { track });
+            }
+            if ratio > 0.0 && ratio < 0.9995 {
+                let inner = r - px(1.6);
+                let a = ratio * std::f32::consts::TAU;
+                let mut pie = gpui::PathBuilder::fill();
+                pie.move_to(c);
+                pie.line_to(pt(0.0, inner));
+                pie.arc_to(gpui::point(inner, inner), px(0.0), a > std::f32::consts::PI, true, pt(a, inner));
+                pie.close();
+                if let Ok(p) = pie.build() {
+                    window.paint_path(p, fill);
+                }
+            } else if ratio >= 0.9995 {
+                let mut dot = gpui::PathBuilder::fill();
+                let inner = r - px(1.6);
+                dot.move_to(pt(0.0, inner));
+                dot.arc_to(gpui::point(inner, inner), px(0.0), false, true, pt(std::f32::consts::PI, inner));
+                dot.arc_to(gpui::point(inner, inner), px(0.0), false, true, pt(0.0, inner));
+                if let Ok(p) = dot.build() {
+                    window.paint_path(p, fill);
+                }
+            }
+        },
+    )
+    .size(px(12.0))
 }
 
 pub(super) fn status_style(s: Status, theme: &gpui_component::Theme) -> (&'static str, Hsla) {
