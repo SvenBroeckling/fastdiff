@@ -2,6 +2,11 @@
 
 All notable changes to fastdiff. The downloads are on the release pages of [Forgejo](https://lorebase.eu/sven/fastdiff/releases) and GitHub.
 
+## Unreleased
+
+### Fixes
+- An agent's status could stay up to 15 minutes when the agent closed its stdio connection while `set_status` was still running. A connection's end now reaches the window only after its tool calls were answered (or at most 5 seconds later).
+
 ## 0.2.2 (2026-12-05)
 
 ### Agents (MCP)

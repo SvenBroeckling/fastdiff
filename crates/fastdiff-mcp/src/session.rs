@@ -81,6 +81,10 @@ impl Session {
     /// their client in `initialize` count (not probes that connect and
     /// leave), and only stdio connections end that way; HTTP sessions have no
     /// end the server sees.
+    ///
+    /// A connection's id is sent only after the tool calls it started were
+    /// answered or gave up (at most a few seconds later), so an app that
+    /// handles both channels sees a connection's calls before its end.
     pub fn with_ended(mut self, ended: Sender<String>) -> Self {
         self.ended = Some(ended);
         self
