@@ -468,6 +468,7 @@ pub fn rank(defs: &mut [Definition], from: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TestDir;
 
     fn at(text: &str, needle: &str, nth: usize) -> usize {
         text.match_indices(needle).nth(nth).unwrap().0
@@ -525,8 +526,7 @@ mod tests {
 
     #[test]
     fn across_files() {
-        let dir = std::env::temp_dir().join(format!("fastdiff-def-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestDir::new("fastdiff-def-test-");
         std::fs::create_dir_all(dir.join("src/util")).unwrap();
         std::fs::create_dir_all(dir.join("target")).unwrap();
         std::fs::write(dir.join("src/main.rs"), "fn main() { util::parse_args(); }\n").unwrap();
@@ -534,10 +534,9 @@ mod tests {
         std::fs::write(dir.join("src/other.rs"), "fn parse_args_too() {}\n").unwrap();
         std::fs::write(dir.join("target/gen.rs"), "pub fn parse_args() {}\n").unwrap();
         std::fs::write(dir.join("notes.txt"), "fn parse_args() {}\n").unwrap();
-        let src = fastdiff_tree::FsSource::new(&dir);
+        let src = fastdiff_tree::FsSource::new(dir.to_path_buf());
         let found = in_source(&src, "parse_args", language_group("rust"), Some("src/main.rs"), &AtomicBool::new(false));
         assert_eq!(found.iter().map(|d| (d.path.as_deref().unwrap(), d.line, d.col)).collect::<Vec<_>>(), vec![("src/util/mod.rs", 1, 7)]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

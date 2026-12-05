@@ -9,6 +9,8 @@ mod textdiff;
 mod input;
 mod mcp;
 mod mcp_text;
+#[cfg(test)]
+mod test_util;
 mod ui;
 
 use std::process::ExitCode;

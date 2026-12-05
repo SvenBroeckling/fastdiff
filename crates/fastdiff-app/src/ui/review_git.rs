@@ -42,11 +42,11 @@ pub fn blame_line(repo: &Path, range: &str, path: &str, line: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TestDir;
 
     #[test]
     fn blame_names_the_commit_inside_the_range() {
-        let dir = std::env::temp_dir().join(format!("fastdiff-blame-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestDir::new("fastdiff-blame-");
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
             let ok = Command::new("git").arg("-C").arg(&dir).args(args).env("GIT_AUTHOR_NAME", "T").env("GIT_AUTHOR_EMAIL", "t@example.invalid").env("GIT_COMMITTER_NAME", "T").env("GIT_COMMITTER_EMAIL", "t@example.invalid").output().unwrap();
@@ -63,6 +63,5 @@ mod tests {
         assert!(msg.contains("Shout the second line") && msg.contains("by T"), "{msg}");
         let msg = blame_line(&dir, "base..HEAD", "f.txt", 1);
         assert!(msg.contains("older than the comparison"), "{msg}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

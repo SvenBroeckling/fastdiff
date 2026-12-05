@@ -208,6 +208,7 @@ pub fn unified(out: &mut String, a: &TextFile, b: &TextFile, d: &FileDiff, name_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TestDir;
 
     fn text(s: &str) -> TextFile {
         TextFile::from_string(s.to_string())
@@ -225,8 +226,7 @@ mod tests {
 
     #[test]
     fn folders_and_subsets() {
-        let dir = std::env::temp_dir().join(format!("fastdiff-headless-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestDir::new("fastdiff-headless-");
         for (side, t) in [("l", "a\n"), ("r", "b\n")] {
             std::fs::create_dir_all(dir.join(side).join("src")).unwrap();
             std::fs::write(dir.join(side).join("src/x.txt"), t).unwrap();
@@ -234,7 +234,7 @@ mod tests {
         }
         let q = |files: Option<Vec<String>>, stat_only| DiffQuery {
             paths: vec!["l".into(), "r".into()],
-            cwd: dir.clone(),
+            cwd: dir.to_path_buf(),
             cached: false,
             repo: None,
             files,
@@ -248,6 +248,5 @@ mod tests {
         let sub = diff(&q(Some(vec!["src".into()]), false)).unwrap();
         assert!(sub.contains("--- a/src/x.txt\n+++ b/src/x.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n"), "{sub}");
         assert!(!sub.contains("y.txt"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
