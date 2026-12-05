@@ -18,7 +18,7 @@ use fastdiff_core::{
 };
 use gpui::{
     AppContext as _,
-    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, Font, Hsla, InteractiveElement,
+    App, Bounds, ClipboardItem, Context, DismissEvent, Entity, FocusHandle, Focusable, Font, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
     Point, Render, ScrollEvent, Styled, Subscription, TextAlign,
     TextRun, TransformationMatrix, Window, anchored, canvas, deferred, div, fill, font, point, prelude::FluentBuilder as _, px, size,
@@ -44,6 +44,7 @@ use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use super::state;
 use crate::config::{Bookmark, Origin};
 use crate::input::FileSpec;
+use fastdiff_annotations::Kind;
 
 const OVERVIEW_W: f32 = 14.0;
 const LINK_W: f32 = 22.0;
@@ -403,6 +404,10 @@ pub struct FileDiffView {
     row_index: (usize, Rc<Vec<Vec<u32>>>),
     /// The gutter items under the mouse (pane, display row) for the hover list.
     hover: Option<(Point<Pixels>, Vec<String>)>,
+    /// The empty lane cell under the mouse (pane, line): it shows a faint "+".
+    lane_plus: Option<(usize, u32)>,
+    /// The right-click menu (where it opens, the menu, its dismiss subscription).
+    context_menu: Option<(Point<Pixels>, Entity<PopupMenu>, Subscription)>,
     note_list: Vec<(usize, fastdiff_annotations::Annotation, u32, u32)>,
     _notes_sub: Option<Subscription>,
     /// The model changed: read the notes again at the next render.
@@ -503,6 +508,8 @@ impl FileDiffView {
             gutter: Rc::new(Vec::new()),
             row_index: (0, Rc::new(Vec::new())),
             hover: None,
+            lane_plus: None,
+            context_menu: None,
             note_list: Vec::new(),
             _notes_sub: None,
             notes_dirty: true,
@@ -1618,7 +1625,7 @@ impl FileDiffView {
         match item.action {
             GutterAction::ShowNote(_) => {
                 self.jump_to(item.pane, item.line, 0, cx);
-                self.annotate(window, cx);
+                self.annotate(Kind::Note, window, cx);
             }
             GutterAction::ToggleConfirm(h) => {
                 if let Some(r) = self.review.clone() {
@@ -1699,7 +1706,7 @@ impl FileDiffView {
             window.push_notification("No annotations on this line.", cx);
             return;
         }
-        self.annotate(window, cx);
+        self.annotate(Kind::Note, window, cx);
     }
 
     /// F2 / Shift+F2: the next / previous problem in the gutter; without problems, the next
@@ -1746,8 +1753,8 @@ impl FileDiffView {
         }
     }
 
-    /// Ctrl+Shift+M: annotate the cursor line (or the selected lines).
-    fn annotate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ctrl+Shift+M: annotate the cursor line (or the selected lines), `kind` preselected.
+    fn annotate(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sel) = self.selection else { return };
         let rows = sel.rows();
         let lines: Vec<u32> = (rows.start..rows.end).filter_map(|r| self.line_at(r, sel.pane)).map(|(_, l)| l).collect();
@@ -1776,7 +1783,108 @@ impl FileDiffView {
             anchor,
             existing,
         };
-        super::annotations::open_add(target, window, cx);
+        super::annotations::open_add(target, kind, window, cx);
+    }
+
+    /// Whether a click on display row `row` of `pane` falls inside the current selection of
+    /// more than the cursor (a note or menu then covers the selection).
+    fn selection_covers(&self, pane: usize, row: u32) -> bool {
+        self.selection.is_some_and(|s| (self.is_unified() || s.pane == pane) && s.rows().contains(&row) && self.has_selection())
+    }
+
+    /// The gutter at display row `row` of `pane`: aim the cursor there unless the click is in
+    /// the selection, then open the add dialog with `kind`.
+    fn add_note_at(&mut self, pane: usize, row: u32, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selection_covers(pane, row) {
+            self.visual = false;
+            self.selection = Some(Selection::caret(pane, row, 0));
+        }
+        cx.notify();
+        self.annotate(kind, window, cx);
+    }
+
+    /// Whether display row `row` of `pane` has a line of a file on disk (it can take a note).
+    fn can_annotate(&self, pane: usize, row: u32) -> bool {
+        self.line_at(row, pane).is_some_and(|(p, _)| self.note_paths().get(p).is_some_and(Option::is_some))
+    }
+
+    /// Right click: a menu to add notes of each kind; on the gutter also the line's items and
+    /// a bookmark, in the text Copy.
+    fn on_right_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let m = self.metrics.get();
+        if f32::from(ev.position.x) >= m.overview_x() {
+            return;
+        }
+        let Some((pane, v, x)) = m.hit(ev.position, self.scroll_y).filter(|&(_, v, _)| v < self.vtotal()) else { return };
+        let ri = self.row_at(v);
+        let row = ri as u32;
+        let in_gutter = x < 0.0;
+        if !self.selection_covers(pane, row) {
+            let col = if in_gutter { 0 } else { self.pos_at(pane, v, x, false).1 };
+            self.visual = false;
+            self.selection = Some(Selection::caret(pane, row, col));
+        }
+        let items = if in_gutter { self.items_at_row(ri) } else { Vec::new() };
+        let copy = !in_gutter && self.has_selection();
+        let this = cx.entity().downgrade();
+        let focus = self.focus.clone();
+        let menu = PopupMenu::build(window, cx, move |mut m, _, cx| {
+            m = m.action_context(focus);
+            if copy {
+                m = m.menu("Copy", Box::new(CopySelection)).separator();
+            }
+            for k in super::annotations::ADD_KINDS {
+                let this = this.clone();
+                let icon = Icon::empty().path(GutterKind::Note(k).icon()).text_color(super::annotations::kind_color(k, cx));
+                m = m.item(PopupMenuItem::new(format!("Add {}…", super::annotations::kind_label(k))).icon(icon).on_click(
+                    move |_, window, cx| {
+                        // The view first, so the dialog gives the focus back to it when it closes.
+                        let _ = this.update(cx, |v, cx| {
+                            window.focus(&v.focus, cx);
+                            v.add_note_at(pane, row, k, window, cx)
+                        });
+                    },
+                ));
+            }
+            if !items.is_empty() {
+                m = m.separator();
+            }
+            for it in items {
+                let this = this.clone();
+                let icon = Icon::empty().path(it.kind.icon()).text_color(it.color);
+                m = m.item(PopupMenuItem::new(it.label.clone()).icon(icon).on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |v, cx| {
+                        window.focus(&v.focus, cx);
+                        v.run_gutter_action(&it, window, cx)
+                    });
+                }));
+            }
+            if in_gutter {
+                m = m.separator().menu("Add Bookmark…", Box::new(AddBookmark));
+            }
+            m
+        });
+        let sub = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
+            this.context_menu = None;
+            cx.notify();
+        });
+        menu.read(cx).focus_handle(cx).focus(window, cx);
+        // Not the view's own focus-on-click: the menu keeps the focus.
+        window.prevent_default();
+        self.context_menu = Some((ev.position, menu, sub));
+        cx.notify();
+    }
+
+    /// The open right-click menu.
+    fn render_context_menu(&self) -> Option<impl IntoElement + use<>> {
+        let (pos, menu, _) = self.context_menu.as_ref()?;
+        Some(deferred(
+            anchored()
+                .position(*pos)
+                .snap_to_window_with_margin(px(8.))
+                .child(div().occlude().child(menu.clone())),
+        ))
     }
 
     /// The list of a gutter line's items while the mouse is on its icon.
@@ -2945,11 +3053,17 @@ impl FileDiffView {
             }
             let ri = self.row_at(v);
             let row = ri as u32;
-            // The icon lane: run the line's item, or offer several as a menu.
+            // The icon lane: run the line's item, or offer several as a menu; an empty cell adds a note.
             if m.lane_w > 0.0 && x < m.lane_w - m.gutter_w && ev.button == MouseButton::Left {
                 let items = self.items_at_row(ri);
                 if !items.is_empty() {
                     self.gutter_menu(items, window, cx);
+                    return;
+                }
+                if self.align.rows.get(ri).is_some_and(|r| !matches!(r.kind, RowKind::Fold(_))) {
+                    // The view keeps no focus: the dialog's text field gets it.
+                    window.prevent_default();
+                    self.add_note_at(pane, row, Kind::Note, window, cx);
                     return;
                 }
             }
@@ -3020,14 +3134,22 @@ impl FileDiffView {
         super::review::input(cx);
         // Hovering the icon lane lists the line's items.
         let m = self.metrics.get();
-        let hover = m
-            .hit(ev.position, self.scroll_y)
-            .filter(|&(_, v, x)| m.lane_w > 0.0 && x < m.lane_w - m.gutter_w && v < self.vtotal())
-            .map(|(_, v, _)| self.items_at_row(self.row_at(v)))
-            .filter(|items| !items.is_empty())
-            .map(|items| (ev.position, items.into_iter().map(|i| i.label).collect::<Vec<_>>()));
-        if hover.as_ref().map(|h| &h.1) != self.hover.as_ref().map(|h| &h.1) {
+        // An empty cell of a line that can take a note shows a faint "+" and "Add note".
+        let lane_hit = m.hit(ev.position, self.scroll_y).filter(|&(_, v, x)| m.lane_w > 0.0 && x < m.lane_w - m.gutter_w && v < self.vtotal());
+        let mut plus = None;
+        let hover = lane_hit.and_then(|(pane, v, _)| {
+            let row = self.row_at(v) as u32;
+            let items = self.items_at_row(row as usize);
+            if !items.is_empty() {
+                return Some((ev.position, items.into_iter().map(|i| i.label).collect::<Vec<_>>()));
+            }
+            let line = self.line_at(row, pane).filter(|_| self.can_annotate(pane, row))?;
+            plus = Some(line);
+            Some((ev.position, vec!["Add note".to_string()]))
+        });
+        if hover.as_ref().map(|h| &h.1) != self.hover.as_ref().map(|h| &h.1) || plus != self.lane_plus {
             self.hover = hover;
+            self.lane_plus = plus;
             cx.notify();
         }
         if ev.pressed_button != Some(MouseButton::Left) {
@@ -3416,6 +3538,7 @@ impl Render for FileDiffView {
                 .map(|m| (m, [theme.green, theme.blue, theme.red])),
             notes: self.notes.clone(),
             gutter: self.gutter.clone(),
+            lane_plus: self.lane_plus,
             row_index: self.gutter_rows(),
             lane: settings.gutter_icons,
             tab_width: settings.tab_width as usize,
@@ -3469,6 +3592,7 @@ impl Render for FileDiffView {
                 .overflow_hidden()
                 .on_scroll(cx.listener(Self::on_scroll))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
                 .on_mouse_move(cx.listener(Self::on_mouse_move))
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                 .child(
@@ -3652,7 +3776,7 @@ impl Render for FileDiffView {
                 this.goto_definition(false, window, cx)
             }))
             .on_action(cx.listener(|this, _: &JumpBack, _, cx| this.jump_back(false, cx)))
-            .on_action(cx.listener(|this, _: &AddAnnotation, window, cx| this.annotate(window, cx)))
+            .on_action(cx.listener(|this, _: &AddAnnotation, window, cx| this.annotate(Kind::Note, window, cx)))
             .on_action(cx.listener(|this, _: &NextAnnotation, _, cx| this.step_note(false, cx)))
             .on_action(cx.listener(|this, _: &NextUnread, window, cx| this.step_unread(false, window, cx)))
             .on_action(cx.listener(|this, _: &PrevUnread, window, cx| this.step_unread(true, window, cx)))
@@ -3671,6 +3795,7 @@ impl Render for FileDiffView {
             .child(self.render_headers(cx))
             .child(body)
             .children(self.render_hover(cx))
+            .children(self.render_context_menu())
             .children(self.render_note_panel(cx))
             .children(find_bar)
     }
@@ -3715,6 +3840,8 @@ struct PaintState {
     ident_marks: Option<IdentMarks>,
     notes: Arc<Vec<Vec<NoteMark>>>,
     gutter: Rc<Vec<GutterItem>>,
+    /// The empty lane cell under the mouse (pane, line): a faint "+".
+    lane_plus: Option<(usize, u32)>,
     /// Display row of each line, per pane (overview ticks).
     row_index: Rc<Vec<Vec<u32>>>,
     lane: bool,
@@ -4351,6 +4478,12 @@ impl PaintState {
         }
         if let Some(top) = top {
             self.paint_icon(top, count > 1, x0, lane_w, y, row_h, window, cx);
+        } else if let Some((pane, line)) = self.lane_plus
+            && lines.get(pane).copied().flatten() == Some(line)
+        {
+            let s = (row_h * 0.7).min(lane_w - 6.0).max(4.0).round();
+            let b = Bounds::new(point(px((x0 + (lane_w - 4.0 - s) / 2.0).round()), px((y + (row_h - s) / 2.0).round())), size(px(s), px(s)));
+            let _ = window.paint_svg(b, "icons/plus.svg".into(), None, TransformationMatrix::unit(), self.colors.muted_fg.opacity(0.6), cx);
         }
     }
 
@@ -4610,6 +4743,11 @@ mod ui_tests {
 
     /// A view of two files with these texts.
     fn setup_files<'a>(cx: &'a mut TestAppContext, vim: bool, left: &str, right: &str) -> Setup<'a> {
+        setup_in(cx, vim, left, right, false)
+    }
+
+    /// As `setup_files`; with `root` the view sits in a Root, as in the app, for dialogs.
+    fn setup_in<'a>(cx: &'a mut TestAppContext, vim: bool, left: &str, right: &str, root: bool) -> Setup<'a> {
         let dir = TestDir::new("fastdiff-ui-test-");
         let (a, b) = (dir.join("left.txt"), dir.join("right.txt"));
         std::fs::write(&a, left).unwrap();
@@ -4618,9 +4756,20 @@ mod ui_tests {
             s.vim_mode = vim;
             s.fold_unchanged = false;
         });
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            FileDiffView::new(vec![FileSpec::Path(a), FileSpec::Path(b)], Vec::new(), DiffOptions::default(), cx)
-        });
+        let new = move |cx: &mut Context<FileDiffView>| FileDiffView::new(vec![FileSpec::Path(a), FileSpec::Path(b)], Vec::new(), DiffOptions::default(), cx);
+        let (view, cx) = if root {
+            let slot = Rc::new(std::cell::RefCell::new(None));
+            let s2 = slot.clone();
+            let (_, cx) = cx.add_window_view(move |window, cx| {
+                let view = cx.new(new);
+                *s2.borrow_mut() = Some(view.clone());
+                gpui_component::Root::new(view, window, cx)
+            });
+            let view: Entity<FileDiffView> = slot.borrow_mut().take().unwrap();
+            (view, cx)
+        } else {
+            cx.add_window_view(|_, cx| new(cx))
+        };
         cx.run_until_parked();
         cx.update(|window, cx| {
             let focus = view.read(cx).focus.clone();
@@ -4941,5 +5090,141 @@ mod ui_tests {
         cx.simulate_keystrokes("escape");
         assert!(cx.update(|_, cx| view.read(cx).find_bar.is_none()));
         assert_eq!(cursor(&view, cx), (1, 2, 0), "escape goes back");
+    }
+
+    /// A point in the gutter of display row `row` in `pane`: the icon lane or the line numbers.
+    fn gutter_point(view: &Entity<FileDiffView>, cx: &mut gpui::VisualTestContext, pane: usize, row: u32, lane: bool) -> Point<Pixels> {
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let m = v.metrics.get();
+            assert!(m.row_h > 0.0 && m.lane_w > 0.0, "the view was painted with the icon lane");
+            let x = m.pane_x(pane) + if lane { m.lane_w / 2.0 } else { m.lane_w + 2.0 };
+            let y = f32::from(m.bounds.origin.y) + (row as f32 - v.scroll_y + 0.5) * m.row_h;
+            point(px(x), px(y))
+        })
+    }
+
+    /// The notes saved on the file of `pane`: (first line, last line, kind, body), 1-based.
+    fn saved_notes(view: &Entity<FileDiffView>, cx: &mut gpui::VisualTestContext, pane: usize) -> Vec<(u32, u32, Kind, String)> {
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let path = view.read(cx).note_paths()[pane].clone().expect("a file on disk");
+            let store = super::super::annotations::store(cx).expect("the test database");
+            let filter = fastdiff_annotations::Filter { path: Some(path), ..Default::default() };
+            let mut v: Vec<_> = store.list(&filter).unwrap().into_iter().map(|a| (a.line, a.end_line, a.kind, a.body)).collect();
+            v.sort_by_key(|n| (n.0, n.3.clone()));
+            v
+        })
+    }
+
+    fn dialog_open(cx: &mut gpui::VisualTestContext) -> bool {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    /// Type a note into the open add dialog and save it with Ctrl+Enter.
+    fn type_note(cx: &mut gpui::VisualTestContext, text: &str) {
+        cx.simulate_input(text);
+        cx.simulate_keystrokes("ctrl-enter");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn lane_click_adds_a_note(cx: &mut TestAppContext) {
+        let (view, cx, _dir) = setup_in(cx, false, LEFT, RIGHT, true);
+        let none = gpui::Modifiers::default();
+        // Row 2 is "baz foo" on both sides; a click on its empty lane cell in the right pane.
+        let at = gutter_point(&view, cx, 1, 2, true);
+        cx.simulate_mouse_move(at, None, none);
+        assert_eq!(cx.update(|_, cx| view.read(cx).lane_plus), Some((1, 2)), "the empty cell shows a +");
+        cx.simulate_mouse_down(at, MouseButton::Left, none);
+        cx.simulate_mouse_up(at, MouseButton::Left, none);
+        assert!(dialog_open(cx), "a click on an empty lane cell opens the add dialog");
+        type_note(cx, "first");
+        assert!(!dialog_open(cx));
+        assert_eq!(saved_notes(&view, cx, 1), vec![(3, 3, Kind::Note, "first".to_string())], "the clicked line, as a note");
+
+        // The filler row of the left pane (row 3 has no left line): no dialog, no +.
+        let filler = gutter_point(&view, cx, 0, 3, true);
+        cx.simulate_mouse_move(filler, None, none);
+        assert_eq!(cx.update(|_, cx| view.read(cx).lane_plus), None);
+        cx.simulate_mouse_down(filler, MouseButton::Left, none);
+        cx.simulate_mouse_up(filler, MouseButton::Left, none);
+        assert!(!dialog_open(cx), "a filler row cannot take a note");
+
+        // A cell with items keeps today's behaviour: two notes open the "On this line" list,
+        // which has no text field, so typing saves nothing.
+        cx.update(|window, cx| view.update(cx, |v, cx| v.add_note_at(1, 2, Kind::Note, window, cx)));
+        type_note(cx, "second");
+        assert_eq!(saved_notes(&view, cx, 1).len(), 2);
+        let at = gutter_point(&view, cx, 1, 2, true);
+        cx.simulate_mouse_move(at, None, none);
+        assert_eq!(cx.update(|_, cx| view.read(cx).lane_plus), None, "no + on a line with items");
+        cx.simulate_mouse_down(at, MouseButton::Left, none);
+        cx.simulate_mouse_up(at, MouseButton::Left, none);
+        assert!(dialog_open(cx), "the line's items open");
+        type_note(cx, "third");
+        assert_eq!(saved_notes(&view, cx, 1).len(), 2, "the items list, not the add dialog");
+    }
+
+    #[gpui::test]
+    fn dialog_kind_by_keyboard(cx: &mut TestAppContext) {
+        let (view, cx, _dir) = setup_in(cx, false, LEFT, RIGHT, true);
+        // Ctrl+Shift+M on the cursor line (row 1), then Alt+3 while the text field has the focus.
+        cx.simulate_keystrokes("ctrl-shift-m");
+        assert!(dialog_open(cx));
+        cx.simulate_keystrokes("alt-3");
+        type_note(cx, "how it works");
+        // Alt+5, then Alt+2: the last one counts; text typed between stays in the field.
+        cx.simulate_keystrokes("ctrl-shift-m alt-5");
+        cx.simulate_input("maybe ");
+        cx.simulate_keystrokes("alt-2");
+        type_note(cx, "this?");
+        assert_eq!(
+            saved_notes(&view, cx, 1),
+            vec![(2, 2, Kind::Explanation, "how it works".to_string()), (2, 2, Kind::Question, "maybe this?".to_string())]
+        );
+    }
+
+    #[gpui::test]
+    fn right_click_adds_a_note_of_a_kind(cx: &mut TestAppContext) {
+        let (view, cx, _dir) = setup_in(cx, false, LEFT, RIGHT, true);
+        let none = gpui::Modifiers::default();
+        // A right click on the line numbers of row 1 (right pane): the menu; its second entry is
+        // Add Question….
+        let at = gutter_point(&view, cx, 1, 1, false);
+        cx.simulate_mouse_down(at, MouseButton::Right, none);
+        cx.simulate_mouse_up(at, MouseButton::Right, none);
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).context_menu.is_some()), "a right click on the gutter opens the menu");
+        cx.simulate_keystrokes("down down enter");
+        assert!(cx.update(|_, cx| view.read(cx).context_menu.is_none()), "the menu closes");
+        assert!(dialog_open(cx), "Add Question… opens the add dialog");
+        type_note(cx, "why?");
+        assert_eq!(saved_notes(&view, cx, 1), vec![(2, 2, Kind::Question, "why?".to_string())]);
+
+        // Inside a selection of two lines the note covers them: the fourth entry is Add Issue….
+        cx.simulate_keystrokes("shift-down");
+        let at = gutter_point(&view, cx, 1, 2, false);
+        cx.simulate_mouse_down(at, MouseButton::Right, none);
+        cx.simulate_mouse_up(at, MouseButton::Right, none);
+        cx.simulate_keystrokes("down down down down enter");
+        type_note(cx, "broken");
+        assert_eq!(
+            saved_notes(&view, cx, 1),
+            vec![(2, 3, Kind::Issue, "broken".to_string()), (2, 2, Kind::Question, "why?".to_string())],
+            "the selected lines, as an issue"
+        );
+
+        // A right click in the text opens the same menu (with Copy when text is selected).
+        let text = gutter_point(&view, cx, 1, 0, false) + point(px(60.0), px(0.0));
+        cx.simulate_mouse_down(text, MouseButton::Right, none);
+        cx.simulate_mouse_up(text, MouseButton::Right, none);
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).context_menu.is_some()), "a right click in the text opens the menu too");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).context_menu.is_none()), "Esc closes it");
     }
 }
