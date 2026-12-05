@@ -379,6 +379,8 @@ struct Inner {
     files_compared: AtomicU64,
     bytes_read: AtomicU64,
     start: Instant,
+    /// Lock order: `phase` before `elapsed` (`on_idle` sets `elapsed` while holding `phase`).
+    /// Never take `phase` while holding `elapsed`, and never take `tree` while holding either.
     elapsed: Mutex<Option<Duration>>,
     /// Number of spawned tasks not yet finished.
     outstanding: AtomicUsize,
@@ -505,6 +507,8 @@ impl Inner {
                 }
                 Phase::LineStats => {
                     *phase = Phase::Done;
+                    // Nested on purpose (`phase`, then `elapsed`): whoever sees `Done` then finds
+                    // the final time in `elapsed`. See the lock order on `Inner::elapsed`.
                     *self.elapsed.lock() = Some(self.start.elapsed());
                 }
                 Phase::Done => {
@@ -1664,12 +1668,15 @@ impl CompareSession {
 
     pub fn progress(&self) -> Progress {
         let i = &self.inner;
+        // Its own statement, so the `elapsed` guard is gone before `is_done()` takes `phase`
+        // (inside the struct literal it lived to the end and deadlocked with `on_idle`).
+        let elapsed = i.elapsed.lock().unwrap_or_else(|| i.start.elapsed());
         Progress {
             dirs_scanned: i.dirs_scanned.load(AtomicOrdering::Relaxed),
             entries_seen: i.entries_seen.load(AtomicOrdering::Relaxed),
             files_compared: i.files_compared.load(AtomicOrdering::Relaxed),
             bytes_read: i.bytes_read.load(AtomicOrdering::Relaxed),
-            elapsed: i.elapsed.lock().unwrap_or_else(|| i.start.elapsed()),
+            elapsed,
             done: self.is_done(),
         }
     }
