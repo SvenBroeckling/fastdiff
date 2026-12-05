@@ -2,7 +2,7 @@
 
 All notable changes to fastdiff. The downloads are on the release pages of [Forgejo](https://lorebase.eu/sven/fastdiff/releases) and GitHub.
 
-## 0.2.2 (unreleased)
+## 0.2.2 (2026-12-05)
 
 ### Agents (MCP)
 - New MCP tool `set_status`: an agent says what it is working on before it researches, and a strip at the top of the window shows "<agent> is working: <message>" with the elapsed time, so the window no longer looks idle. It goes away when the agent shows its comparison, tour or guide, says it is done, disconnects or stays quiet for 15 minutes; × hides it. The server instructions and the prompts `review`, `explain`, `guide`, `catch_up` and `tour` tell agents to call it first. The `review` prompt now opens the comparison in review mode at the end, with its notes, instead of at the start.
