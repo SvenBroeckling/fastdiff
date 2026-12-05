@@ -45,6 +45,8 @@ pub struct Session {
     tool_timeout: Duration,
     /// `clientInfo.name` by connection or HTTP session id.
     clients: Arc<Mutex<HashMap<String, String>>>,
+    /// Told the id of every connection that ends (see [`Session::with_ended`]).
+    ended: Option<Sender<String>>,
 }
 
 /// A JSON-RPC error.
@@ -70,7 +72,18 @@ impl Session {
             calls,
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
             clients: Arc::default(),
+            ended: None,
         }
+    }
+
+    /// Sends the id of every connection that ends to `ended`: the same id
+    /// as [`ToolCall::session`] of its calls. Only connections that named
+    /// their client in `initialize` count (not probes that connect and
+    /// leave), and only stdio connections end that way; HTTP sessions have no
+    /// end the server sees.
+    pub fn with_ended(mut self, ended: Sender<String>) -> Self {
+        self.ended = Some(ended);
+        self
     }
 
     /// Sets how long a `tools/call` waits for the app (default 120 s).
@@ -191,7 +204,11 @@ impl Session {
 
     /// Forget what is kept for a connection or HTTP session that ended.
     pub fn forget(&self, from: &str) {
-        self.clients.lock().unwrap_or_else(|e| e.into_inner()).remove(from);
+        let known = self.clients.lock().unwrap_or_else(|e| e.into_inner()).remove(from).is_some();
+        if let Some(ended) = self.ended.as_ref().filter(|_| known) {
+            // Nobody listens any more if the app is gone. Nothing to do then.
+            let _ = ended.send(from.to_owned());
+        }
     }
 
     fn initialize(&self, params: &Map<String, Value>, from: Option<&str>) -> Value {
@@ -589,6 +606,21 @@ mod tests {
         assert_eq!(text(s.handle_value(call).unwrap()), "None None");
         drop(s);
         app.join().unwrap();
+    }
+
+    #[test]
+    fn ended_connections_are_reported() {
+        let (tx, _rx) = mpsc::channel();
+        let (etx, erx) = mpsc::channel();
+        let s = Session::new(info(), tx).with_ended(etx);
+        s.forget("c0");
+        assert!(erx.try_recv().is_err(), "a connection that never initialized");
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "agent-x", "version": "1"}}});
+        s.handle_value_from(init, Some("c1"));
+        s.forget("c1");
+        assert_eq!(erx.try_recv().as_deref(), Ok("c1"));
+        assert!(erx.try_recv().is_err());
     }
 
     #[test]

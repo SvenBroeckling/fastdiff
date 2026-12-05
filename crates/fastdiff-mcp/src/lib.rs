@@ -29,7 +29,7 @@ use serde_json::{Map, Value};
 
 pub use bridge::bridge_stdio;
 pub use local::{ENDPOINT_ENV, LocalEndpoint, default_local_endpoint};
-pub use server::{ServerHandle, Transport, serve};
+pub use server::{ServerHandle, Transport, serve, serve_session};
 pub use session::Session;
 
 /// Everything the server tells a client about itself.

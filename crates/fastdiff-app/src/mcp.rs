@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use fastdiff_annotations::review::YOU;
 use fastdiff_annotations::{Change, Filter, Kind, NewAnnotation, Side, Store};
-use fastdiff_mcp::{Prompt, PromptArgument, ServerHandle, ServerInfo, Tool, ToolCall, ToolResult, Transport};
+use fastdiff_mcp::{Prompt, PromptArgument, ServerHandle, ServerInfo, Session, Tool, ToolCall, ToolResult, Transport};
 use gpui::{AnyWindowHandle, App, BorrowAppContext as _, Global, WeakEntity};
 use serde_json::{Map, Value, json};
 
@@ -16,6 +16,7 @@ use crate::input::Request;
 use crate::mcp_text as text;
 use crate::textdiff::{self, DiffQuery};
 use crate::ui::Workspace;
+use crate::ui::agent_status;
 use crate::ui::annotations;
 use crate::ui::state;
 
@@ -26,6 +27,8 @@ struct Mcp {
     local: Option<ServerHandle>,
     local_key: Option<bool>,
     calls: std::sync::mpsc::Sender<ToolCall>,
+    /// Told the id of every stdio connection that ends.
+    ended: std::sync::mpsc::Sender<String>,
     info: Arc<ServerInfo>,
     /// The window agents show things in.
     workspace: Option<(AnyWindowHandle, WeakEntity<Workspace>)>,
@@ -36,23 +39,40 @@ struct Mcp {
 
 impl Global for Mcp {}
 
+/// What the server threads pass to the UI thread.
+enum Event {
+    Call(ToolCall),
+    /// A stdio connection ended (its id, as in [`ToolCall::session`]).
+    Ended(String),
+}
+
+/// Pass what arrives on `rx` to the UI thread's channel, on a thread of its own.
+fn forward<T: Send + 'static>(name: &str, rx: std::sync::mpsc::Receiver<T>, to: async_channel::Sender<Event>, wrap: fn(T) -> Event) {
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        while let Ok(v) = rx.recv() {
+            if to.send_blocking(wrap(v)).is_err() {
+                break;
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("MCP {name} thread: {e}");
+    }
+}
+
 pub fn init(cx: &mut App) {
     let (tx, rx) = std::sync::mpsc::channel::<ToolCall>();
-    let (atx, arx) = async_channel::unbounded::<ToolCall>();
+    let (etx, erx) = std::sync::mpsc::channel::<String>();
+    let (atx, arx) = async_channel::unbounded::<Event>();
     // Server threads → UI thread.
-    std::thread::Builder::new()
-        .name("mcp-calls".into())
-        .spawn(move || {
-            while let Ok(c) = rx.recv() {
-                if atx.send_blocking(c).is_err() {
-                    break;
-                }
-            }
-        })
-        .ok();
+    forward("mcp-calls", rx, atx.clone(), Event::Call);
+    forward("mcp-ended", erx, atx, Event::Ended);
     cx.spawn(async move |cx| {
-        while let Ok(call) = arx.recv().await {
-            cx.update(|cx| handle(call, cx));
+        while let Ok(event) = arx.recv().await {
+            cx.update(|cx| match event {
+                Event::Call(call) => handle(call, cx),
+                Event::Ended(id) => connection_ended(&id, cx),
+            });
         }
     })
     .detach();
@@ -62,6 +82,7 @@ pub fn init(cx: &mut App) {
         local: None,
         local_key: None,
         calls: tx,
+        ended: etx,
         info: Arc::new(server_info()),
         workspace: None,
         http_status: "HTTP: off".into(),
@@ -93,9 +114,9 @@ fn sync(cx: &mut App) {
     let http_key = s.mcp_enabled.then(|| s.mcp_address.trim().to_string());
     let stdio = s.mcp_stdio;
     let local_key = Some(stdio);
-    let (calls, info) = {
+    let (calls, ended, info) = {
         let m = cx.global::<Mcp>();
-        (m.calls.clone(), m.info.clone())
+        (m.calls.clone(), m.ended.clone(), m.info.clone())
     };
     if cx.global::<Mcp>().http_key != http_key {
         if let Some(h) = cx.update_global::<Mcp, _>(|m, _| m.http.take()) {
@@ -130,7 +151,7 @@ fn sync(cx: &mut App) {
         let (handle, status) = if stdio {
             let ep = fastdiff_mcp::default_local_endpoint();
             let path = ep.path().display().to_string();
-            match fastdiff_mcp::serve(info, Transport::Local(ep), calls) {
+            match fastdiff_mcp::serve_session(Session::new(info, calls).with_ended(ended), Transport::Local(ep)) {
                 Ok(h) => (Some(h), format!("stdio: ready for fastdiff --mcp ({path})")),
                 // Another fastdiff window serves agents already; this one stays quiet.
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => (None, "stdio: served by another fastdiff window".into()),
@@ -230,6 +251,17 @@ fn server_info() -> ServerInfo {
         "required": ["file", "line", "body"]
     });
     let tools = vec![
+        tool(
+            "set_status",
+            "Say what you are working on",
+            text::SET_STATUS,
+            false,
+            json!({"type": "object", "properties": {
+                "message": {"type": "string", "description": "What you are doing, in a few words (\"Preparing a tour of main..feature\")."},
+                "done": {"type": "boolean", "description": "Take your status away (also: an empty message)."},
+                "author": {"type": "string", "description": "Your name, shown with the status (default: your client's name)."}
+            }}),
+        ),
         tool(
             "diff",
             "Diff",
@@ -547,8 +579,41 @@ fn comparison_args(args: &Value) -> Args {
     }
 }
 
+/// A `fastdiff --mcp` connection ended: its agent works no more.
+fn connection_ended(id: &str, cx: &mut App) {
+    agent_status::clear(id, cx);
+}
+
+/// Who makes a call: the agent's connection or session, and its client's name.
+struct Caller {
+    client: Option<String>,
+    session: Option<String>,
+}
+
+impl Caller {
+    /// The key of the agent's status: its connection or session, else its client's name.
+    fn key(&self) -> String {
+        self.session.clone().or_else(|| self.client.clone()).unwrap_or_else(|| "agent".into())
+    }
+}
+
+/// The tools that bring up an agent's result: they end its "working" status.
+fn shows_result(name: &str) -> bool {
+    matches!(name, "show_diff" | "show_file" | "goto" | "show_tour" | "set_review_guide")
+}
+
+/// After a call: a result the agent showed ends its status.
+fn after_call(name: &str, result: &Result<ToolResult, String>, key: &str, cx: &mut App) {
+    if shows_result(name) && matches!(result, Ok(ToolResult::Ok(_) | ToolResult::Json(_))) {
+        agent_status::clear(key, cx);
+    }
+}
+
 fn handle(call: ToolCall, cx: &mut App) {
     let args = call.arguments.clone();
+    let caller = Caller { client: call.client.clone(), session: call.session.clone() };
+    let key = caller.key();
+    agent_status::touch(&key, cx);
     match call.name.as_str() {
         name @ ("diff" | "get_review" | "get_review_report" | "set_review_guide") => {
             let name = name.to_string();
@@ -556,23 +621,57 @@ fn handle(call: ToolCall, cx: &mut App) {
             let store = annotations::store(cx);
             flush_reviews(cx);
             // Off the UI thread: a large comparison takes a while.
-            cx.background_executor()
-                .spawn(async move {
-                    let result = review_tool(&name, &args, store.as_deref(), &who);
-                    call.reply(result.unwrap_or_else(ToolResult::Err));
-                })
-                .detach();
+            let task = cx.background_executor().spawn({
+                let name = name.clone();
+                async move { review_tool(&name, &args, store.as_deref(), &who) }
+            });
+            cx.spawn(async move |cx| {
+                let result = task.await;
+                cx.update(|cx| after_call(&name, &result, &key, cx));
+                call.reply(result.unwrap_or_else(ToolResult::Err));
+            })
+            .detach();
         }
         name => {
-            let result = call_tool(name, &args, cx);
+            let result = call_tool_as(name, &args, &caller, cx);
             call.reply(result.unwrap_or_else(ToolResult::Err));
         }
     }
 }
 
 /// Call a tool on the UI thread (the review tools and `diff` block it; `handle` runs those in
-/// the background).
+/// the background), as an agent without a connection.
+#[cfg(test)]
 pub(crate) fn call_tool(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult, String> {
+    call_tool_as(name, args, &Caller { client: None, session: None }, cx)
+}
+
+fn call_tool_as(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> Result<ToolResult, String> {
+    if name == "set_status" {
+        return Ok(set_status(args, caller, cx));
+    }
+    let result = call_tool_inner(name, args, cx);
+    after_call(name, &result, &caller.key(), cx);
+    result
+}
+
+/// `set_status`: show what the agent is doing, or take it away.
+fn set_status(args: &Value, caller: &Caller, cx: &mut App) -> ToolResult {
+    let key = caller.key();
+    let message = s(args, "message").map(|m| m.trim().to_string()).unwrap_or_default();
+    if b(args, "done") || message.is_empty() {
+        agent_status::clear(&key, cx);
+        return ToolResult::Ok("Status cleared.".into());
+    }
+    let agent = Who::of(args, caller.client.as_deref(), caller.session.as_deref()).author;
+    agent_status::set(&key, &agent, &message, cx);
+    ToolResult::Ok(format!(
+        "fastdiff shows \"{agent} is working: {message}\". It goes away when you show your result \
+         (show_diff, show_file, goto, show_tour, set_review_guide) or call set_status with done: true."
+    ))
+}
+
+fn call_tool_inner(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult, String> {
     let args = args.clone();
     if matches!(name, "diff" | "get_review" | "get_review_report" | "set_review_guide") {
         flush_reviews(cx);
@@ -987,6 +1086,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "set_status",
                 "diff",
                 "show_diff",
                 "show_file",
@@ -1010,6 +1110,7 @@ mod tests {
             a.insert("file".into(), json!("a.rs"));
             let t = (p.render)(&a);
             assert!(!t.contains('{') && !t.contains("show_buffer"), "{}: {t}", p.name);
+            assert!(t.contains("`set_status`"), "{}: {t}", p.name);
         }
         let review = info.prompts.iter().find(|p| p.name == "review").unwrap();
         let mut a = Map::new();
@@ -1043,6 +1144,55 @@ mod tests {
         });
         let ws = slot.borrow_mut().take().unwrap();
         (ws, cx)
+    }
+
+    #[gpui::test]
+    fn agent_status(cx: &mut gpui::TestAppContext) {
+        let (_ws, cx) = workspace(cx);
+        let dir = std::env::temp_dir().join(format!("fastdiff-mcp-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for side in ["a", "b"] {
+            std::fs::create_dir_all(dir.join(side)).unwrap();
+            std::fs::write(dir.join(side).join("x.rs"), format!("{side}\n")).unwrap();
+        }
+        let agent = |session: &str| Caller { client: Some("claude-code".into()), session: Some(session.into()) };
+        let call = |cx: &mut gpui::VisualTestContext, name: &str, args: Value, caller: &Caller| {
+            let r = std::ops::DerefMut::deref_mut(cx).update(|cx| call_tool_as(name, &args, caller, cx));
+            cx.run_until_parked();
+            match r {
+                Ok(ToolResult::Ok(t)) => t,
+                Ok(ToolResult::Json(v)) => v.to_string(),
+                Ok(ToolResult::Err(e)) | Err(e) => panic!("{name}: {e}"),
+            }
+        };
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                cx.global::<agent_status::Statuses>().list().iter().map(|s| format!("{}: {}: {}", s.key, s.agent, s.message)).collect::<Vec<_>>()
+            })
+        };
+        // Two agents; a new message replaces the old one.
+        let r = call(cx, "set_status", json!({ "message": "Reading" }), &agent("c1"));
+        assert!(r.contains("claude-code is working: Reading"), "{r}");
+        call(cx, "set_status", json!({ "message": "Preparing a tour", "author": "bot" }), &agent("c2"));
+        call(cx, "set_status", json!({ "message": "Writing notes" }), &agent("c1"));
+        assert_eq!(shown(cx), ["c1: claude-code: Writing notes", "c2: bot: Preparing a tour"]);
+        // Reading tools leave it; showing the result takes it away, for that agent only.
+        call(cx, "get_view", json!({}), &agent("c1"));
+        assert_eq!(shown(cx).len(), 2);
+        call(cx, "show_diff", json!({ "cwd": dir, "paths": ["a", "b"] }), &agent("c1"));
+        assert_eq!(shown(cx), ["c2: bot: Preparing a tour"]);
+        // A failed show leaves it.
+        assert!(std::ops::DerefMut::deref_mut(cx).update(|cx| call_tool_as("show_file", &json!({ "file": "/no/such" }), &agent("c2"), cx)).is_err());
+        assert_eq!(shown(cx).len(), 1);
+        // done, an empty message and the end of the connection clear it.
+        call(cx, "set_status", json!({ "done": true }), &agent("c2"));
+        assert!(shown(cx).is_empty());
+        call(cx, "set_status", json!({ "message": "x" }), &agent("c3"));
+        assert_eq!(call(cx, "set_status", json!({ "message": "  " }), &agent("c3")), "Status cleared.");
+        call(cx, "set_status", json!({ "message": "x" }), &agent("c4"));
+        std::ops::DerefMut::deref_mut(cx).update(|cx| connection_ended("c4", cx));
+        assert!(shown(cx).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]

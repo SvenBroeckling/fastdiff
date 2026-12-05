@@ -1,6 +1,7 @@
 //! GPUI front end.
 
 mod actions;
+pub mod agent_status;
 pub mod annotations;
 pub mod review;
 pub mod buffer;
@@ -206,6 +207,8 @@ pub struct Workspace {
     /// The tour being shown, if any (the card on the right).
     pub(crate) tour: Option<tour::Tour>,
     tour_runs: u64,
+    /// The once-a-second repaint of the agent status runs.
+    status_clock: bool,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -241,8 +244,12 @@ impl Workspace {
             zoom_acc: 0.0,
             tour: None,
             tour_runs: 0,
+            status_clock: false,
             _subs: vec![appearance_sub, activation_sub, state_sub],
         };
+        cx.default_global::<agent_status::Statuses>();
+        this._subs.push(cx.observe_global::<agent_status::Statuses>(|this, cx| this.status_changed(cx)));
+        this.status_changed(cx);
         if cx.has_global::<annotations::Notes>() {
             // Notes of the running tour changed (an agent added steps): read them again.
             this._subs.push(cx.observe_global::<annotations::Notes>(|this, cx| this.reload_tour(cx)));
@@ -1285,6 +1292,7 @@ impl Render for Workspace {
                         .children(self.active_review(cx).and_then(|r| review_ui::status_text(&r, cx))),
                 )
             })
+            .children(self.render_agent_status(cx))
             .child(div().flex_1().min_h_0().children(content))
             .children(tour_card);
         // The navigator of a folder or git comparison stays beside all of its tabs.

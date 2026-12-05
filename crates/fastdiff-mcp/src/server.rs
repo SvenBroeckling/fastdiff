@@ -87,7 +87,13 @@ pub fn serve(
     transport: Transport,
     calls: Sender<ToolCall>,
 ) -> io::Result<ServerHandle> {
-    let session = Arc::new(Session::new(info, calls));
+    serve_session(Session::new(info, calls), transport)
+}
+
+/// Like [`serve`], with a [`Session`] set up by the caller (for example
+/// with [`Session::with_ended`]).
+pub fn serve_session(session: Session, transport: Transport) -> io::Result<ServerHandle> {
+    let session = Arc::new(session);
     let running = match transport {
         Transport::Http(addr) => Running::Http(HttpServer::start(addr, session)?),
         Transport::Local(endpoint) => Running::Local(LocalServer::start(endpoint, session)?),
