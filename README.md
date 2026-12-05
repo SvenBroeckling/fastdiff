@@ -109,6 +109,14 @@ it on a loopback address.
 | `show_tour` | starts the tour of a topic, optionally at a step |
 | `add_annotations` | notes on lines, with kind (explanation, issue, suggestion, question, note), topic and author; `tour: true` makes them the steps of a tour |
 | `list_annotations`, `update_annotation`, `delete_annotations` | read, change, resolve and remove notes |
+| `set_status` | says what the agent is working on; the window shows it until the agent shows its result |
+
+An agent often reads for minutes before it shows anything. Meanwhile it calls `set_status`, and
+a strip at the top of the window says "claude-code is working: Preparing a tour of
+main..feature" with a pulsing dot and the time that has passed, one line per agent. The strip
+goes away when the agent opens its comparison, tour or guide, when it says it is done, when its
+`fastdiff --mcp` connection ends, or after 15 minutes without a call from it. × hides it
+earlier.
 
 The prompts `review`, `explain` and `tour` walk an agent through a review, an explanation of a
 change or a tour of a file; the review tools are below, under "Review from the command line and

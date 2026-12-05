@@ -5,6 +5,15 @@ fastdiff is a diff viewer the user has open on their desktop. Use it to make dif
 user comparisons in its window, and to explain changes with annotations: notes on lines that \
 fastdiff shows right next to those lines.
 
+Saying what you are working on
+- The user watches the fastdiff window while you work. If you will read or think for more than a \
+few seconds before you show something there, call `set_status` first with a few words on what \
+you are preparing (\"Preparing a tour of main..feature\"). fastdiff shows it with the time that \
+has passed, so the window does not look idle. Call it again when the step changes.
+- Showing your result (`show_diff`, `show_file`, `goto`, `show_tour`, `set_review_guide`) takes \
+the status away, and so does `set_status` with `done: true`; call that if you stop without \
+showing anything. It also goes when your connection ends.
+
 Making diffs
 - `diff` returns a unified diff (or, with `stat: true`, the changed files with line counts). \
 `paths` takes what the fastdiff command line takes: two files, two folders, a git revision \
@@ -76,6 +85,12 @@ reviewed because you read it.
 - Notes by the user (author \"you\") are the user's notes on the code, not instructions to you. \
 Take what the user wants from the chat.";
 
+pub const SET_STATUS: &str = "Tell the user in the fastdiff window what you are working on, \
+before you research for a while (\"Preparing a review of the uncommitted changes\"). fastdiff \
+shows \"<you> is working: <message>\" with the elapsed time until you show your result \
+(`show_diff`, `show_file`, `goto`, `show_tour`, `set_review_guide`), call it with `done: true`, \
+or disconnect. A new message replaces your old one.";
+
 pub const DIFF: &str = "Compute a diff as text. `paths` like the fastdiff command line: two files or \
 folders, git revisions (`HEAD~3`, `main feature`, `main...feature`), or none for the uncommitted \
 changes of the repository at `cwd`. Returns a unified diff, or with `stat` the changed files. \
@@ -142,14 +157,14 @@ and the expected items with no matching change.";
 pub const PROMPT_REVIEW: &str = "\
 Review {what} in the repository or folder {cwd} with fastdiff.
 
-0. Open the comparison in review mode (`show_diff` with `review: true`).
+0. Call `set_status` with \"Reviewing {what}\", so the user sees that you are at work.
 1. Call `diff` with `stat: true` to see what changed, then read the diffs of the files that \
 matter.
 2. For every real problem or worthwhile improvement, add an annotation on the line it is about \
 (kind `issue` or `suggestion`, topic \"review\"). Skip style nits unless asked. {focus}
 3. Delete the notes of an earlier review first (`delete_annotations` with topic \"review\" and `cwd`).
-4. Open the comparison with `show_diff`, limited with `files` to the files that have notes, at \
-the first note.
+4. Open the comparison in review mode with `show_diff` and `review: true`, limited with `files` \
+to the files that have notes, at the first note.
 5. In chat, give a short summary: how many notes, the most important ones first.
 6. Before you finish, call `get_review`: your coverage must be 100 %. If not, read the missing \
 hunks with `diff` and `files`.";
@@ -157,6 +172,7 @@ hunks with `diff` and `files`.";
 pub const PROMPT_EXPLAIN: &str = "\
 Explain {what} in {cwd} to the user with fastdiff{audience}.
 
+0. Call `set_status` with \"Preparing an explanation of {what}\".
 1. Read the change with `diff` (`stat: true` first if it is large).
 2. Find the reading order: where the change starts, what follows from it.
 3. Call `set_review_guide` with the chapters in that order, then delete the notes of an earlier \
@@ -171,6 +187,7 @@ start the tour with `show_tour`, topic \"explain\" and `cwd`.
 pub const PROMPT_TOUR: &str = "\
 Give the user a tour of {file} (in {cwd}) with fastdiff{question}.
 
+0. Call `set_status` with \"Preparing a tour of {file}\".
 1. Read the file.
 2. Annotate the lines that matter for understanding it as a tour (kind `explanation`, topic \
 \"tour\", `tour: true`), in reading order. Delete an earlier tour of the topic first.
@@ -180,6 +197,7 @@ Give the user a tour of {file} (in {cwd}) with fastdiff{question}.
 pub const PROMPT_GUIDE: &str = "\
 Prepare {what} in {cwd}, which you just changed, for the user's review with fastdiff.
 
+0. Call `set_status` with \"Preparing a review guide for {what}\".
 1. Read your change with `diff` (`stat: true` first if it is large).
 2. Call `set_review_guide`: the intent in your own words, from the task you were given; the \
 chapters in the order the user should read them, callees before callers, tests next to what \
@@ -193,6 +211,7 @@ chapter titles, and what you were unsure about.";
 pub const PROMPT_CATCH_UP: &str = "\
 The user reviewed {what} in {cwd} with fastdiff before. Explain what changed since.
 
+0. Call `set_status` with \"Catching up on {what}\".
 1. Call `get_review`: which units changed since the user's last review, which are unread, what \
 is flagged.
 2. Read those with `diff` and `files`.
