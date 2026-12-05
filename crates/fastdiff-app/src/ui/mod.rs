@@ -1623,6 +1623,39 @@ mod ui_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A full middle click (down and up) on tab `ix`.
+    fn middle_click_tab(cx: &mut VisualTestContext, ix: usize) {
+        let tab = cx.debug_bounds(["tab:0", "tab:1", "tab:2", "tab:3"][ix]).unwrap().center();
+        cx.simulate_mouse_down(tab, MouseButton::Middle, gpui::Modifiers::default());
+        cx.simulate_mouse_up(tab, MouseButton::Middle, gpui::Modifiers::default());
+    }
+
+    #[gpui::test]
+    fn middle_click_closes_only_that_tab(cx: &mut TestAppContext) {
+        let files = [("x.txt", "1\n", "2\n"), ("y.txt", "1\n", "3\n"), ("z.txt", "1\n", "4\n")];
+        let (ws, cx, dir) = tree_workspace(cx, "middle-click", &files, false);
+        // Keep x.txt and y.txt in tabs of their own, then the overview in the comparison's tab.
+        cx.simulate_keystrokes("ctrl-enter");
+        cx.simulate_keystrokes("down");
+        let row = cx.debug_bounds("tree-row:y.txt").unwrap().center();
+        cx.simulate_mouse_down(row, MouseButton::Middle, gpui::Modifiers::default());
+        cx.simulate_mouse_up(row, MouseButton::Middle, gpui::Modifiers::default());
+        cx.update(|window, cx| ws.update(cx, |w, cx| w.select_tab(0, window, cx)));
+        cx.update(|window, cx| ws.update(cx, |w, cx| w.show_overview(window, cx)));
+        cx.update(|_, cx| ws.update(cx, |w, cx| w.move_tab(0, 1, cx)));
+        cx.run_until_parked();
+        let (tabs, active, _) = state(&ws, cx);
+        assert_eq!(tabs, vec!["y.txt".to_string(), "test".into(), "x.txt".into()]);
+        assert_eq!(active, 1);
+        assert!(cx.update(|_, cx| ws.read(cx).tabs[1].tree.as_ref().unwrap().read(cx).overview().is_some()));
+        // The overview's tab, the active one: the files kept from the comparison stay.
+        middle_click_tab(cx, 1);
+        assert_eq!(state(&ws, cx).0, vec!["y.txt".to_string(), "x.txt".into()]);
+        middle_click_tab(cx, 0);
+        assert_eq!(state(&ws, cx).0, vec!["x.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[gpui::test]
     fn scroll_the_preview_from_the_navigator(cx: &mut TestAppContext) {
         let long: String = (0..200).map(|i| format!("line {i}\n")).collect();
