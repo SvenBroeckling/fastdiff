@@ -1685,14 +1685,22 @@ mod ui_tests {
                 std::fs::write(p, text).unwrap();
             }
         }
-        crate::ui::test_app(cx, |_| {});
+        // The default columns, whatever another test saved to the shared settings file.
+        crate::ui::test_app(cx, |s| s.file_columns = crate::config::FileColumns::default());
         let spec = TreeSpec {
             sources: vec![Arc::new(fastdiff_tree::FsSource::new(dir.join("a"))), Arc::new(fastdiff_tree::FsSource::new(dir.join("b")))],
             repo: None,
             title: "test".into(),
         };
         let (view, cx) = cx.add_window_view(|window, cx| TreeView::new(spec, None, false, DiffOptions::default(), window, cx));
-        cx.update(|_, cx| view.update(cx, |v, _| v.session.wait()));
+        // Draw again: the frame so far may be from before the scan was done (the poll's timer
+        // doesn't run on the test clock).
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.wait_for_scan();
+                cx.notify();
+            })
+        });
         cx.run_until_parked();
         (view, cx, dir)
     }
@@ -1763,10 +1771,7 @@ mod ui_tests {
         let other = cx.update(|window, cx| {
             let spec = view.read(cx).spec.clone();
             let other = cx.new(|cx| TreeView::new(spec, None, false, DiffOptions::default(), window, cx));
-            other.update(cx, |v, _| {
-                v.session.wait();
-                v.rebuild_rows();
-            });
+            other.update(cx, |v, _| v.wait_for_scan());
             other
         });
         let layout = cx.update(|window, cx| other.read(cx).column_layout(window.rem_size(), cx));
