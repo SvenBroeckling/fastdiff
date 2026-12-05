@@ -4,6 +4,9 @@ All notable changes to fastdiff. The downloads are on the release pages of [Forg
 
 ## Unreleased
 
+### Features
+- Select text, not only whole lines, in a file comparison: Shift+←/→/↑/↓, Ctrl+Shift+←/→, Shift+Home/End, Ctrl+Shift+Home/End and Ctrl+A like in an editor, a drag in the text, a double click for a word and a triple click for a line. Ctrl+C and Edit › Copy copy exactly the selected characters. In vim mode `v` selects characters (`V` still lines, `o` goes to the other end), and visual mode knows the text objects `iw aw iW aW`, `i( a( ib`, `i[ a[`, `i{ a{ iB`, `i< a<`, `i" i'`, `` i` `` and their `a` forms; `vi)` again takes the enclosing pair, `yiw` and `yi(` copy without visual mode. Without vim the cursor can now stand after a line's last char, and ← / → go on to the next or previous line.
+
 ### Fixes
 - An agent's status could stay up to 15 minutes when the agent closed its stdio connection while `set_status` was still running. A connection's end now reaches the window only after its tool calls were answered (or at most 5 seconds later).
 

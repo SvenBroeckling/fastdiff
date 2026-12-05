@@ -58,7 +58,8 @@ pub fn build(cx: &App) -> Vec<Menu> {
             MenuItem::action("Quit", Quit),
         ]),
         Menu::new("Edit").items([
-            MenuItem::action("Copy Lines", CopySelection),
+            MenuItem::action("Copy", CopySelection),
+            MenuItem::action("Select All", SelectAll),
             MenuItem::action("Compare Selection with Clipboard", CompareWithClipboard),
             MenuItem::separator(),
             MenuItem::action("Find…", FindText),

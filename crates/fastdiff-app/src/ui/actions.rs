@@ -70,6 +70,17 @@ actions!(
         CursorBottom,
         CenterCursor,
         ToggleVisual,
+        ToggleVisualChars,
+        SwapSelectionEnds,
+        SelectLeft,
+        SelectRight,
+        SelectWordLeft,
+        SelectWordRight,
+        SelectLineStart,
+        SelectLineEnd,
+        SelectTop,
+        SelectBottom,
+        SelectAll,
         ExitVisual,
         Yank,
         CursorLeft,
@@ -182,6 +193,23 @@ pub struct OpenTabAt {
     pub line: u32,
 }
 
+/// Vim visual mode `i{key}` / `a{key}` (`around`): select the text object `key` (`w`, `W`,
+/// a bracket or a quote, see `text_select::Object::from_key`).
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fastdiff, no_json)]
+pub struct SelectObject {
+    pub key: char,
+    pub around: bool,
+}
+
+/// Vim `yi{key}` / `ya{key}`: copy the text object `key` at the cursor.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = fastdiff, no_json)]
+pub struct YankObject {
+    pub key: char,
+    pub around: bool,
+}
+
 /// Open menu `.0` of the menu bar (Alt+F and the other mnemonics).
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = fastdiff, no_json)]
@@ -246,6 +274,15 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("shift-up", ExtendUp, fd),
         KeyBinding::new("shift-pagedown", ExtendPageDown, fd),
         KeyBinding::new("shift-pageup", ExtendPageUp, fd),
+        KeyBinding::new("shift-left", SelectLeft, fd),
+        KeyBinding::new("shift-right", SelectRight, fd),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, fd),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, fd),
+        KeyBinding::new("shift-home", SelectLineStart, fd),
+        KeyBinding::new("shift-end", SelectLineEnd, fd),
+        KeyBinding::new("ctrl-shift-home", SelectTop, fd),
+        KeyBinding::new("ctrl-shift-end", SelectBottom, fd),
+        KeyBinding::new("ctrl-a", SelectAll, fd),
         KeyBinding::new("escape", ExitVisual, fd),
         KeyBinding::new("ctrl-down", LineDown, fd),
         KeyBinding::new("ctrl-up", LineUp, fd),
@@ -372,8 +409,11 @@ fn bind_vim(cx: &mut App) {
         KeyBinding::new("[ c", PrevChange, fd),
         KeyBinding::new("z a", ToggleFold, fd),
         KeyBinding::new("shift-v", ToggleVisual, fd),
+        KeyBinding::new("v", ToggleVisualChars, fd),
+        KeyBinding::new("o", SwapSelectionEnds, Some("FileDiff && vim && visual && !Input")),
         KeyBinding::new("escape", ExitVisual, fd),
         KeyBinding::new("y", Yank, fd),
+        KeyBinding::new("y y", Yank, Some("FileDiff && vim && !visual && !Input")),
         KeyBinding::new("h", CursorLeft, fd),
         KeyBinding::new("left", CursorLeft, fd),
         KeyBinding::new("l", CursorRight, fd),
@@ -440,11 +480,27 @@ fn bind_vim(cx: &mut App) {
         KeyBinding::new("] c", NextFile, tc),
         KeyBinding::new("[ c", PrevFile, tc),
     ];
+    // Text objects: `viw`, `va(` … in visual mode, `yiw`, `ya(` … outside it.
+    let keys = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    let objects = [
+        ('w', "w"), ('W', "shift-w"), ('W', "W"), ('b', "b"), ('B', "shift-b"), ('B', "B"),
+        ('(', "("), ('(', "shift-9"), (')', ")"), (')', "shift-0"),
+        ('[', "["), (']', "]"), ('{', "{"), ('{', "shift-["), ('}', "}"), ('}', "shift-]"),
+        ('<', "<"), ('<', "shift-,"), ('>', ">"), ('>', "shift-."),
+        ('"', "\""), ('"', "shift-'"), ('\'', "'"), ('`', "`"),
+    ];
+    let visual = Some("FileDiff && vim && visual && !Input");
+    let normal = Some("FileDiff && vim && !visual && !Input");
+    for (key, stroke) in objects {
+        for (prefix, around) in [("i", false), ("a", true)] {
+            b.push(KeyBinding::new(keys(format!("{prefix} {stroke}")), SelectObject { key, around }, visual));
+            b.push(KeyBinding::new(keys(format!("y {prefix} {stroke}")), YankObject { key, around }, normal));
+        }
+    }
     for ctx in [fd, tc] {
         b.push(KeyBinding::new("g t", NextTab, ctx));
         b.push(KeyBinding::new("g shift-t", PrevTab, ctx));
         // Key bindings take static strings; these few are built once at startup.
-        let keys = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
         for c in 'a'..='z' {
             b.push(KeyBinding::new(keys(format!("m {c}")), SetMark(c), ctx));
             b.push(KeyBinding::new(keys(format!("' {c}")), JumpMark(c), ctx));
@@ -460,7 +516,9 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Alt+Shift+↓ / Alt+Shift+↑", "Next / previous changed file"),
     ("↑ ↓ ← → Enter", "Move, collapse, expand, open (file list)"),
     ("↑ ↓ ← →, Home / End, Ctrl+← / →", "Move the cursor (file comparison)"),
-    ("Shift+↑ / ↓, Shift+Page Up / Down", "Select lines (Ctrl+C copies them)"),
+    ("Shift+← → ↑ ↓, Shift+Home / End, Shift+Page Up / Down", "Select text (Ctrl+C copies it)"),
+    ("Ctrl+Shift+← / →, Ctrl+Shift+Home / End, Ctrl+A", "Select by word, to the start / end, all of the pane"),
+    ("Drag, double click, triple click", "Select text, a word, a line (drag in the line numbers: whole lines)"),
     ("Ctrl+↑ / ↓", "Scroll without moving the cursor"),
     ("Ctrl+F", "Filter files"),
     ("Alt+1", "Focus the file list / the comparison"),
@@ -483,7 +541,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Alt+Z", "Wrap long lines"),
     ("Ctrl+P", "Go to file"),
     ("Ctrl+F, F3 / Shift+F3", "Find text, next / previous match"),
-    ("Ctrl+C", "Copy selected lines"),
+    ("Ctrl+C", "Copy the selected text (the cursor line without a selection)"),
     ("Ctrl+B / Ctrl+Shift+B", "Add bookmark / manage bookmarks"),
     ("Ctrl+N, Ctrl+O, Ctrl+Shift+O", "New comparison, open files, open folders"),
     ("Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+wheel", "Zoom in / out / reset"),
@@ -512,7 +570,9 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Q", "Quit"),
     ("Vim mode: j k h l, gg G, Ctrl+D/U", "Move the cursor line, scroll"),
     ("Vim mode: ]c [c, za, zz", "Next / previous change, fold, center"),
-    ("Vim mode: V, y, m{a-z}, '{a-z}", "Select lines, copy, set mark, jump to mark"),
+    ("Vim mode: v, V, o, y", "Select characters / lines, other end, copy"),
+    ("Vim mode: iw aw iW aW, i( a( ib, i[, i{ iB, i<, i\" i' i`", "Text objects in visual mode (vi) again: the enclosing pair), yiw yi( …"),
+    ("Vim mode: m{a-z}, '{a-z}", "Set mark, jump to mark"),
     ("Vim mode: w b e, 0 ^ $", "Word and line motions"),
     ("Vim mode: / ?, n N, * #", "Find forward / backward, next / previous, word under cursor"),
     ("Vim mode: gt gT, Ctrl+W h/l/w", "Next / previous tab; file list and panes"),

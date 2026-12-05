@@ -300,7 +300,9 @@ guides.
   name, so a method name can have several hits; a list lets you pick one. Ctrl+F12 or vim
   `gD` (Ctrl+Enter in the list) open the definition in a tab of its own.
 - Optional vim keys (Settings › Keyboard): `hjkl`, `w b e`, `0 ^ $`, `gg G`, Ctrl+D/U/F/B,
-  `]c [c` for changes, `/ ?` with `n N`, `* #`, `V` and `y`, `m{a-z}` marks (saved as
+  `]c [c` for changes, `/ ?` with `n N`, `* #`, `v`, `V`, `o` and `y`, text objects in visual
+  mode (`iw aw iW aW`, `i( a( ib`, `i[`, `i{ iB`, `i<`, `i" i'` and `` i` ``; `vi)i)` takes the
+  enclosing pair) and as `yiw`, `yi(` …, `m{a-z}` marks (saved as
   bookmarks) and `'{a-z}` to jump back, `gt gT`, Ctrl+W h/l/w (also between the file list and
   the comparison). `:` opens a command line: `:q` / `:wq` / `:x` close the tab, `:w` does
   nothing (nothing to save), `:qa` quits, `:42` and `:$` go to a line, `:tabnew`, `:tabn`,
@@ -350,7 +352,11 @@ The bundled themes and their licenses are listed in
 | Ctrl+Shift+F | search the changed lines (as a buffer) |
 | Alt+F12 | peek at a definition |
 | ↑ ↓ ← →, Home / End, Ctrl+← / → | move the cursor in a file comparison |
-| Shift+↑ / ↓, Shift+Page Up / Down | select lines (Ctrl+C copies them) |
+| Shift+← → ↑ ↓, Shift+Home / End, Shift+Page Up / Down | select text (Ctrl+C copies it) |
+| Ctrl+Shift+← / →, Ctrl+Shift+Home / End, Ctrl+A | select by word, to the start / end, all of the pane |
+| drag, double click, triple click | select text, a word, a line; a drag in the line numbers selects whole lines |
+| vim `v`, `V`, `o`, `y` | select characters / lines, go to the other end, copy |
+| vim `viw`, `vi(`, `vi"` … `yiw`, `yi(` … | select / copy a text object |
 | Ctrl+↑ / ↓ | scroll without moving the cursor |
 | Ctrl+P | go to file |
 | Ctrl+F, F3 / Shift+F3 | find in the file comparison, next / previous match |
@@ -367,7 +373,7 @@ The bundled themes and their licenses are listed in
 | Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+wheel | zoom in / out / reset |
 | Ctrl+, | settings |
 | F1 | keyboard shortcuts |
-| Ctrl+C | copy selected lines |
+| Ctrl+C | copy the selected text (the cursor line without a selection) |
 | F5 / Ctrl+R | refresh |
 | Ctrl+W, Ctrl+Tab | close tab, next tab |
 

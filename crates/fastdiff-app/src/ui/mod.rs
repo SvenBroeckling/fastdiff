@@ -23,6 +23,7 @@ mod search;
 mod settings_dialog;
 mod shortcuts;
 mod start;
+mod text_select;
 pub mod state;
 pub(crate) mod syntax;
 mod tree_view;
