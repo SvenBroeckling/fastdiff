@@ -133,8 +133,10 @@ optional: notes without steps stay plain notes. The `explain` and `tour` prompts
 
 ### Annotations
 
-Annotations are notes on lines, from agents and from you (Ctrl+Shift+M on a line or a
-selection). They live in one SQLite database, `~/.local/share/fastdiff/annotations.db`
+Annotations are notes on lines, from agents and from you: Ctrl+Shift+M on a line or a
+selection, a click on an empty cell of the gutter's icon lane (a faint + shows there), or a
+right click on the gutter or the text, whose menu adds a note, question, explanation, issue or
+suggestion. In the dialog the buttons or Alt+1…5 change the kind before you save. They live in one SQLite database, `~/.local/share/fastdiff/annotations.db`
 (Windows: `%APPDATA%\fastdiff\`), keyed by the file's path on disk. SQLite because several
 fastdiff windows and agents write at the same time; it handles that with WAL and locking, and a
 plain JSON file would not. Each note keeps the text of its line, so it finds the line again after
@@ -344,6 +346,8 @@ The bundled themes and their licenses are listed in
 | Alt+N / Alt+Shift+N | next / previous annotation |
 | F2 / Shift+F2 | next / previous issue in the gutter |
 | Alt+Enter (vim `g.`), click on an icon | the gutter items of the line |
+| click on an empty icon-lane cell, right click (gutter, text) | add a note; the menu picks the kind |
+| Alt+1 … Alt+5 (add-note dialog) | note, question, explanation, issue, suggestion |
 | vim `K` | the annotations of the line |
 | Alt+. / Alt+,, Esc | next / previous tour step, close the tour |
 | Ctrl+Shift+R | review mode on / off |
