@@ -1672,12 +1672,12 @@ impl Render for TreeView {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+    use crate::test_util::TestDir;
     use gpui::TestAppContext;
 
     /// A folder comparison of `files` (path, left text, right text) in a window of its own.
-    fn tree_window<'a>(cx: &'a mut TestAppContext, name: &str, files: &[(&str, &str, &str)]) -> (Entity<TreeView>, &'a mut gpui::VisualTestContext, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("fastdiff-tree-test-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn tree_window<'a>(cx: &'a mut TestAppContext, name: &str, files: &[(&str, &str, &str)]) -> (Entity<TreeView>, &'a mut gpui::VisualTestContext, TestDir) {
+        let dir = TestDir::new(&format!("fastdiff-tree-test-{name}-"));
         for (path, a, b) in files {
             for (side, text) in [("a", a), ("b", b)] {
                 let p = dir.join(side).join(path);
@@ -1714,7 +1714,7 @@ mod ui_tests {
     fn empty_columns_take_no_width(cx: &mut TestAppContext) {
         let long = "00 Plot 81 Spielleitung mit einem sehr langen Namen.md";
         let files = [(long, "a\nb\n", "a\nc\n"), ("d/f.txt", "1\n", "2\n")];
-        let (view, cx, dir) = tree_window(cx, "cols-empty", &files);
+        let (view, cx, _dir) = tree_window(cx, "cols-empty", &files);
         let rem = cx.update(|window, _| window.rem_size());
         // Notes: none in this comparison, so no notes column in the rows or the header.
         assert!(bounds(cx, format!("tree-col-notes:{long}")).is_none());
@@ -1736,14 +1736,13 @@ mod ui_tests {
         // The header's title of the +/− cells sits right above them.
         let head = bounds(cx, "tree-head-lines".into()).unwrap();
         assert!((head.left() - lines.left()).abs() <= px(1.0) && head.right() == lines.right(), "{head:?} above {lines:?}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn columns_are_chosen_and_saved(cx: &mut TestAppContext) {
         let long = "a rather long file name for the list.md";
         let files = [(long, "a\nb\n", "a\nc\n"), ("d/f.txt", "1\n", "2\n")];
-        let (view, cx, dir) = tree_window(cx, "cols-choice", &files);
+        let (view, cx, _dir) = tree_window(cx, "cols-choice", &files);
         assert!(bounds(cx, format!("tree-col-lines:{long}")).is_some());
         assert!(bounds(cx, format!("tree-col-size0:{long}")).is_some());
         assert!(bounds(cx, "tree-head-size1".into()).is_some());
@@ -1779,13 +1778,11 @@ mod ui_tests {
         // Back to the defaults (the settings file is shared by the tests).
         cx.update(|_, cx| state::update_settings(cx, |s| s.file_columns = crate::config::FileColumns::default()));
         assert!(bounds(cx, format!("tree-col-lines:{long}")).is_some());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn expand_and_collapse_all(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("fastdiff-tree-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestDir::new("fastdiff-tree-test-");
         for (side, text) in [("a", "one\n"), ("b", "two\n")] {
             for f in ["x/y/f.txt", "z/g.txt"] {
                 let p = dir.join(side).join(f);
@@ -1831,13 +1828,11 @@ mod ui_tests {
         });
         cx.simulate_keystrokes("ctrl-shift-[");
         assert_eq!(names(&view, cx), vec!["x", "x/y", "x/y/f.txt", "z"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn chevron_click_and_middle_click(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("fastdiff-tree-test-click-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestDir::new("fastdiff-tree-test-click-");
         for (side, text) in [("a", "one\n"), ("b", "two\n")] {
             std::fs::create_dir_all(dir.join(side).join("x")).unwrap();
             std::fs::write(dir.join(side).join("x/f.txt"), text).unwrap();
@@ -1879,7 +1874,6 @@ mod ui_tests {
         cx.simulate_mouse_down(file, gpui::MouseButton::Middle, none);
         cx.run_until_parked();
         assert_eq!(*opened.borrow(), vec!["x/f.txt".to_string()], "middle click opens a tab");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

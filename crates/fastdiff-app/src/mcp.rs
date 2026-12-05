@@ -1078,6 +1078,7 @@ fn annotation_call(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TestDir;
 
     #[test]
     fn tools_and_prompts() {
@@ -1149,8 +1150,7 @@ mod tests {
     #[gpui::test]
     fn agent_status(cx: &mut gpui::TestAppContext) {
         let (_ws, cx) = workspace(cx);
-        let dir = std::env::temp_dir().join(format!("fastdiff-mcp-status-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestDir::new("fastdiff-mcp-status-");
         for side in ["a", "b"] {
             std::fs::create_dir_all(dir.join(side)).unwrap();
             std::fs::write(dir.join(side).join("x.rs"), format!("{side}\n")).unwrap();
@@ -1179,7 +1179,7 @@ mod tests {
         // Reading tools leave it; showing the result takes it away, for that agent only.
         call(cx, "get_view", json!({}), &agent("c1"));
         assert_eq!(shown(cx).len(), 2);
-        call(cx, "show_diff", json!({ "cwd": dir, "paths": ["a", "b"] }), &agent("c1"));
+        call(cx, "show_diff", json!({ "cwd": &*dir, "paths": ["a", "b"] }), &agent("c1"));
         assert_eq!(shown(cx), ["c2: bot: Preparing a tour"]);
         // A failed show leaves it.
         assert!(std::ops::DerefMut::deref_mut(cx).update(|cx| call_tool_as("show_file", &json!({ "file": "/no/such" }), &agent("c2"), cx)).is_err());
@@ -1192,14 +1192,12 @@ mod tests {
         call(cx, "set_status", json!({ "message": "x" }), &agent("c4"));
         std::ops::DerefMut::deref_mut(cx).update(|cx| connection_ended("c4", cx));
         assert!(shown(cx).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn agents_and_the_review(cx: &mut gpui::TestAppContext) {
         let (ws, cx) = workspace(cx);
-        let dir = std::env::temp_dir().join(format!("fastdiff-mcp-review-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestDir::new("fastdiff-mcp-review-");
         let files = [("x.rs", "fn a() {\n    1\n}\n", "fn a() {\n    2\n}\n"), ("y.rs", "fn b() {}\n", "fn b() { 3 }\n")];
         for (path, old, new) in files {
             for (side, t) in [("a", old), ("b", new)] {
@@ -1216,7 +1214,7 @@ mod tests {
                 Ok(ToolResult::Err(e)) | Err(e) => panic!("{name}: {e}"),
             }
         };
-        let cmp = json!({ "cwd": dir, "paths": ["a", "b"] });
+        let cmp = json!({ "cwd": &*dir, "paths": ["a", "b"] });
         let with = |extra: Value| {
             let mut v = cmp.clone();
             v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -1266,6 +1264,5 @@ mod tests {
         assert!(md.contains("- Read by test-agent: 100 %"), "{md}");
         assert!(md.contains("## Intent and chapters (by test-agent)"), "{md}");
         assert!(md.contains("Not in any chapter:\n\n- `y.rs:1`"), "{md}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

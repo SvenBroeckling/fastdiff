@@ -268,19 +268,22 @@ fn char_to_col(line: &str, idx: usize, tab: usize) -> usize {
     col
 }
 
-/// Char index at display column `col` of `line` (clamped to the last char).
-fn col_to_char(line: &str, col: usize, tab: usize) -> usize {
+/// Char index of `line` at the (fractional) display column `fcol`. `boundary` false: the char
+/// under it (clamped to the last char). `boundary` true: the nearest place between two chars,
+/// as an editor puts its caret: the right half of a char (or past the line's end) counts as
+/// the place after it.
+fn char_at(line: &str, fcol: f32, tab: usize, boundary: bool) -> usize {
     let mut c = 0usize;
     let mut n = 0usize;
     for ch in line.chars() {
         let w = if ch == '\t' { tab - c % tab } else { 1 };
-        if c + w > col {
-            return n;
+        if fcol < (c + w) as f32 {
+            return if boundary && fcol >= c as f32 + w as f32 / 2.0 { n + 1 } else { n };
         }
         c += w;
         n += 1;
     }
-    n.saturating_sub(1)
+    if boundary { n } else { n.saturating_sub(1) }
 }
 
 /// Start of the word before char `col` (vim `b`), None at the line start.
@@ -2996,8 +2999,8 @@ impl FileDiffView {
     }
 
     /// Display row and char column under visual line `v` and `x` (from the text start of the
-    /// selection pane `pane`). `after`: a column right of a char's middle or past the line's
-    /// end counts as the place after it (for an editor's drag selection).
+    /// selection pane `pane`). `after`: the nearest place between two chars instead of the
+    /// char under the pointer (see `char_at`). Press and drag must use the same rule.
     fn pos_at(&self, pane: usize, v: f32, x: f32, after: bool) -> (u32, u32) {
         let m = self.metrics.get();
         let ri = self.row_at(v).min(self.align.rows.len().saturating_sub(1));
@@ -3007,14 +3010,10 @@ impl FileDiffView {
             Some(w) => seg as f32 * w.cols as f32 + (x / cw).max(0.0),
             None => ((x + self.scroll_x) / cw).max(0.0),
         };
-        let dcol = if after { fcol.round() } else { fcol } as usize;
-        let col = self.line_at(ri as u32, pane).and_then(|(fp, l)| self.line_text(fp, l)).map_or(0, |t| {
-            if after && dcol >= line_width(t, self.tab_width) as usize {
-                t.chars().count()
-            } else {
-                col_to_char(t, dcol, self.tab_width)
-            }
-        });
+        let col = self
+            .line_at(ri as u32, pane)
+            .and_then(|(fp, l)| self.line_text(fp, l))
+            .map_or(0, |t| char_at(t, fcol, self.tab_width, after));
         (ri as u32, col as u32)
     }
 
@@ -3074,11 +3073,14 @@ impl FileDiffView {
                     return;
                 }
             // Cursor column from the click: wrapped segment and x position. A press in the text
-            // selects characters, one in the line numbers whole lines.
-            let (_, col) = self.pos_at(pane, v, x, false);
+            // selects characters, one in the line numbers whole lines. Without vim the caret
+            // goes to the nearest place between two chars, by the same rule as the drag's end
+            // (`on_mouse_move`); vim's cursor is on the char under the pointer.
             let in_text = x >= 0.0;
-            self.drag_chars = in_text;
             let inclusive = self.vim;
+            let under = self.pos_at(pane, v, x, false).1;
+            let col = if in_text && !inclusive { self.pos_at(pane, v, x, true).1 } else { under };
+            self.drag_chars = in_text;
             if ev.modifiers.shift {
                 if let Some(mut sel) = self.selection {
                     if in_text && sel.kind == SelKind::Lines && sel.anchor == sel.head {
@@ -3086,7 +3088,7 @@ impl FileDiffView {
                         sel.kind = SelKind::Chars { inclusive };
                     }
                     sel.head = row;
-                    sel.col = if in_text && !inclusive { self.pos_at(pane, v, x, true).1 } else { col };
+                    sel.col = col;
                     self.selection = Some(sel);
                     self.visual = true;
                     self.selecting = true;
@@ -3095,7 +3097,7 @@ impl FileDiffView {
                 // Double click: the word; triple click: the line.
                 self.visual = true;
                 let chars: Vec<char> = self.line_at(row, pane).and_then(|(p, l)| self.line_text(p, l)).unwrap_or("").chars().collect();
-                let word = text_select::find(&[chars], Pos::new(0, col as usize), Object::Word, false, None);
+                let word = text_select::find(&[chars], Pos::new(0, under as usize), Object::Word, false, None);
                 self.selection = Some(match word {
                     Some((s, e)) if ev.click_count == 2 => Selection {
                         anchor_col: s.col as u32,
@@ -3103,7 +3105,15 @@ impl FileDiffView {
                         kind: SelKind::Chars { inclusive },
                         ..Selection::caret(pane, row, 0)
                     },
-                    _ => Selection::caret(pane, row, col),
+                    // In vim a one-line `V`.
+                    _ if inclusive => Selection::caret(pane, row, under),
+                    // Else the line and its line break, as in an editor: Shift+arrows go on
+                    // from its end (the next row's start; the line's end on the last row).
+                    _ => {
+                        let next = row + 1 < self.align.rows.len() as u32;
+                        let (head, col) = if next { (row + 1, 0) } else { (row, self.clamp_col(row, u32::MAX, false)) };
+                        Selection { anchor: row, anchor_col: 0, head, col, kind: SelKind::Chars { inclusive: false }, pane }
+                    }
                 });
                 self.selecting = false;
             } else {
@@ -3607,7 +3617,9 @@ impl Render for FileDiffView {
                 if super::review::focus_mode(cx) {
                     k.add("focusmode");
                 }
-                if self.visual {
+                // Also for a selection made without visual mode (a drag in the line numbers): then
+                // `y` copies it at once instead of waiting whether `yy` or `yiw` follows.
+                if self.visual || self.has_selection() {
                     k.add("visual");
                 }
                 k
@@ -4712,28 +4724,31 @@ impl PaintState {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
-    use gpui::TestAppContext;
+    use crate::test_util::TestDir;
+    use gpui::{Modifiers, TestAppContext};
 
     const LEFT: &str = "alpha beta\nfoo bar\nbaz foo\n";
     const RIGHT: &str = "alpha beta\nfoo BAR\nbaz foo\nqux foo\n";
 
-    fn setup(cx: &mut TestAppContext) -> (Entity<FileDiffView>, &mut gpui::VisualTestContext) {
+    /// The view, its window and the dir of its files (removed when dropped).
+    type Setup<'a> = (Entity<FileDiffView>, &'a mut gpui::VisualTestContext, TestDir);
+
+    fn setup(cx: &mut TestAppContext) -> Setup<'_> {
         setup_with(cx, true)
     }
 
-    fn setup_with(cx: &mut TestAppContext, vim: bool) -> (Entity<FileDiffView>, &mut gpui::VisualTestContext) {
-        setup_files(cx, vim, "", LEFT, RIGHT)
+    fn setup_with(cx: &mut TestAppContext, vim: bool) -> Setup<'_> {
+        setup_files(cx, vim, LEFT, RIGHT)
     }
 
-    /// A view of two files with these texts; `name` keeps the files of tests apart.
-    fn setup_files<'a>(cx: &'a mut TestAppContext, vim: bool, name: &str, left: &str, right: &str) -> (Entity<FileDiffView>, &'a mut gpui::VisualTestContext) {
-        setup_in(cx, vim, name, left, right, false)
+    /// A view of two files with these texts.
+    fn setup_files<'a>(cx: &'a mut TestAppContext, vim: bool, left: &str, right: &str) -> Setup<'a> {
+        setup_in(cx, vim, left, right, false)
     }
 
     /// As `setup_files`; with `root` the view sits in a Root, as in the app, for dialogs.
-    fn setup_in<'a>(cx: &'a mut TestAppContext, vim: bool, name: &str, left: &str, right: &str, root: bool) -> (Entity<FileDiffView>, &'a mut gpui::VisualTestContext) {
-        let dir = std::env::temp_dir().join(format!("fastdiff-ui-test-{}-{vim}{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn setup_in<'a>(cx: &'a mut TestAppContext, vim: bool, left: &str, right: &str, root: bool) -> Setup<'a> {
+        let dir = TestDir::new("fastdiff-ui-test-");
         let (a, b) = (dir.join("left.txt"), dir.join("right.txt"));
         std::fs::write(&a, left).unwrap();
         std::fs::write(&b, right).unwrap();
@@ -4761,7 +4776,7 @@ mod ui_tests {
             window.focus(&focus, cx);
         });
         cx.run_until_parked();
-        (view, cx)
+        (view, cx, dir)
     }
 
     fn cursor(view: &Entity<FileDiffView>, cx: &mut gpui::VisualTestContext) -> (usize, u32, u32) {
@@ -4774,7 +4789,7 @@ mod ui_tests {
 
     #[gpui::test]
     fn vim_motions_and_search(cx: &mut TestAppContext) {
-        let (view, cx) = setup(cx);
+        let (view, cx, _dir) = setup(cx);
         assert!(cx.update(|_, cx| view.read(cx).vim));
         assert_eq!(cursor(&view, cx), (1, 1, 0), "loading jumps to the first change");
         cx.simulate_keystrokes("j w");
@@ -4803,8 +4818,7 @@ mod ui_tests {
 
     #[gpui::test]
     fn goto_definition_in_file(cx: &mut TestAppContext) {
-        let dir = std::env::temp_dir().join(format!("fastdiff-gd-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("fastdiff-gd-test-");
         let src = "fn helper(x: u32) -> u32 {\n    x + 1\n}\n\nfn main() {\n    helper(2);\n}\n";
         let (a, b) = (dir.join("a.rs"), dir.join("b.rs"));
         std::fs::write(&a, src).unwrap();
@@ -4832,12 +4846,11 @@ mod ui_tests {
         // A parameter, with F12.
         cx.simulate_keystrokes("j w f12");
         assert_eq!(cursor(&view, cx), (1, 0, 10), "x + 1 goes to the parameter");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn cursor_without_vim(cx: &mut TestAppContext) {
-        let (view, cx) = setup_with(cx, false);
+        let (view, cx, _dir) = setup_with(cx, false);
         assert!(!cx.update(|_, cx| view.read(cx).vim));
         assert_eq!(cursor(&view, cx), (1, 1, 0), "the cursor starts on the first change");
         cx.simulate_keystrokes("down ctrl-right");
@@ -4849,7 +4862,7 @@ mod ui_tests {
         assert_eq!(cursor(&view, cx), (1, 2, 7));
         cx.simulate_keystrokes("shift-up shift-up");
         let sel = cx.update(|_, cx| view.read(cx).selection.unwrap());
-        assert_eq!((sel.anchor, sel.head), (2, 0), "Shift+↑ selects lines");
+        assert_eq!((sel.anchor, sel.head), (2, 0), "Shift+↑ selects up from the cursor (char-wise without vim)");
         cx.simulate_keystrokes("down");
         let sel = cx.update(|_, cx| view.read(cx).selection.unwrap());
         assert_eq!((sel.anchor, sel.head), (1, 1), "a plain move drops the selection");
@@ -4869,7 +4882,7 @@ mod ui_tests {
 
     #[gpui::test]
     fn select_chars_without_vim(cx: &mut TestAppContext) {
-        let (view, cx) = setup_with(cx, false);
+        let (view, cx, _dir) = setup_with(cx, false);
         assert_eq!(cursor(&view, cx), (1, 1, 0), "on 'foo BAR'");
         cx.simulate_keystrokes("shift-right shift-right shift-right ctrl-c");
         assert_eq!(clipboard(cx), "foo", "three chars");
@@ -4903,7 +4916,7 @@ mod ui_tests {
 
     #[gpui::test]
     fn vim_visual_chars_and_text_objects(cx: &mut TestAppContext) {
-        let (view, cx) = setup(cx);
+        let (view, cx, _dir) = setup(cx);
         assert_eq!(cursor(&view, cx), (1, 1, 0), "on 'foo BAR'");
         cx.simulate_keystrokes("w v i w");
         assert_eq!(selected(&view, cx).as_deref(), Some("BAR"));
@@ -4930,7 +4943,7 @@ mod ui_tests {
     fn vim_bracket_objects(cx: &mut TestAppContext) {
         let left = "call(a, g(b, c), x)\nnext\n";
         let right = "call(a, g(b, c), d)\nnext\n";
-        let (view, cx) = setup_files(cx, true, "-brackets", left, right);
+        let (view, cx, _dir) = setup_files(cx, true, left, right);
         assert_eq!(cursor(&view, cx), (1, 0, 0));
         cx.simulate_keystrokes("w w w w w w");
         assert_eq!(cursor(&view, cx), (1, 0, 10), "on 'b'");
@@ -4948,9 +4961,121 @@ mod ui_tests {
         assert_eq!(selected(&view, cx).as_deref(), Some("t"), "no pair: the selection stays as it was (the last char, under the cursor)");
     }
 
+    /// The window position of display column `fcol` (fractional) of `row` in `pane`'s text.
+    fn text_point(view: &Entity<FileDiffView>, cx: &mut gpui::VisualTestContext, pane: usize, row: usize, fcol: f32) -> Point<Pixels> {
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let m = v.metrics.get();
+            let x = m.pane_x(pane) + m.gutter_w + fcol * m.char_w - v.scroll_x;
+            let y = f32::from(m.bounds.origin.y) + (v.row_top(row) - v.scroll_y + 0.5) * m.row_h;
+            point(px(x), px(y))
+        })
+    }
+
+    fn mouse_down(cx: &mut gpui::VisualTestContext, at: Point<Pixels>, click_count: usize) {
+        cx.simulate_event(MouseDownEvent { position: at, modifiers: Modifiers::default(), button: MouseButton::Left, click_count, first_mouse: false });
+        cx.simulate_event(MouseUpEvent { position: at, modifiers: Modifiers::default(), button: MouseButton::Left, click_count });
+    }
+
+    #[gpui::test]
+    fn vim_y_with_a_selection_copies_at_once(cx: &mut TestAppContext) {
+        let (view, cx, _dir) = setup(cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("old".into()));
+        // The test clock never reaches gpui's timeout for pending keys: whatever needs it
+        // hasn't happened when these asserts run.
+        cx.simulate_keystrokes("0 v l l y");
+        assert_eq!(clipboard(cx), "foo", "visual mode");
+        // Lines selected without visual mode (as a drag in the line numbers does).
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.selection = Some(Selection { anchor: 1, head: 2, ..Selection::caret(1, 1, 0) });
+                v.visual = false;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("y");
+        assert_eq!(clipboard(cx), "foo BAR\nbaz foo\n", "a selection without visual mode");
+        // Without a selection `y` waits whether `yy` or `yiw` follows, then copies the line.
+        cx.write_to_clipboard(ClipboardItem::new_string("old".into()));
+        cx.simulate_keystrokes("j y");
+        assert_eq!(clipboard(cx), "old", "y alone waits");
+        cx.executor().advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(clipboard(cx), "baz foo\n", "and copies the cursor line after the timeout");
+    }
+
+    #[gpui::test]
+    fn triple_click_selects_the_line(cx: &mut TestAppContext) {
+        let (view, cx, _dir) = setup_with(cx, false);
+        let at = text_point(&view, cx, 1, 1, 2.2);
+        mouse_down(cx, at, 3);
+        assert_eq!(selected(&view, cx).as_deref(), Some("foo BAR\n"), "the line and its line break");
+        cx.simulate_keystrokes("shift-right");
+        assert_eq!(selected(&view, cx).as_deref(), Some("foo BAR\nb"), "Shift+→ goes on from its end");
+        cx.simulate_keystrokes("shift-up ctrl-c");
+        assert_eq!(clipboard(cx), "f", "Shift+↑ from there: the anchor stays at the line start");
+        // The last row: up to the line's end.
+        let at = text_point(&view, cx, 1, 3, 1.0);
+        mouse_down(cx, at, 3);
+        assert_eq!(selected(&view, cx).as_deref(), Some("qux foo"));
+    }
+
+    #[gpui::test]
+    fn vim_triple_click_is_a_line_visual(cx: &mut TestAppContext) {
+        let (view, cx, _dir) = setup(cx);
+        let at = text_point(&view, cx, 1, 2, 5.5);
+        mouse_down(cx, at, 3);
+        assert!(cx.update(|_, cx| view.read(cx).visual));
+        cx.simulate_keystrokes("j y");
+        assert_eq!(clipboard(cx), "baz foo\nqux foo\n", "V on the clicked line, j takes the next one");
+    }
+
+    /// Press on the right half of 'f' in 'foo BAR', drag to the right half of the second 'o'.
+    fn drag_over_foo(view: &Entity<FileDiffView>, cx: &mut gpui::VisualTestContext) -> Option<String> {
+        let (from, to) = (text_point(view, cx, 1, 1, 0.7), text_point(view, cx, 1, 1, 2.7));
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        selected(view, cx)
+    }
+
+    #[gpui::test]
+    fn drag_press_and_end_use_the_same_boundary_rule(cx: &mut TestAppContext) {
+        let (view, cx, _dir) = setup_with(cx, false);
+        assert_eq!(drag_over_foo(&view, cx).as_deref(), Some("oo"), "both ends at the nearest boundary");
+    }
+
+    #[gpui::test]
+    fn vim_drag_takes_the_chars_under_both_ends(cx: &mut TestAppContext) {
+        let (view, cx, _dir) = setup(cx);
+        assert_eq!(drag_over_foo(&view, cx).as_deref(), Some("foo"));
+    }
+
+    #[test]
+    fn char_at_rounds_to_the_nearest_boundary() {
+        // (line, fcol) -> (char under it, nearest boundary)
+        for (line, fcol, under, boundary) in [
+            ("abc", 0.0, 0, 0),
+            ("abc", 0.4, 0, 0),
+            ("abc", 0.6, 0, 1),
+            ("abc", 2.6, 2, 3),
+            ("abc", 9.0, 2, 3),
+            ("", 3.0, 0, 0),
+            // A tab from column 0 to 4: its middle is column 2.
+            ("\tx", 1.0, 0, 0),
+            ("\tx", 2.5, 0, 1),
+            ("\tx", 4.2, 1, 1),
+            ("\tx", 4.6, 1, 2),
+        ] {
+            assert_eq!(char_at(line, fcol, 4, false), under, "{line:?} at {fcol}");
+            assert_eq!(char_at(line, fcol, 4, true), boundary, "{line:?} at {fcol}, boundary");
+        }
+    }
+
     #[gpui::test]
     fn vim_find_bar(cx: &mut TestAppContext) {
-        let (view, cx) = setup(cx);
+        let (view, cx, _dir) = setup(cx);
         cx.simulate_keystrokes("j l");
         cx.simulate_keystrokes("/");
         assert!(cx.update(|_, cx| view.read(cx).find_bar.is_some()));
@@ -5007,7 +5132,7 @@ mod ui_tests {
 
     #[gpui::test]
     fn lane_click_adds_a_note(cx: &mut TestAppContext) {
-        let (view, cx) = setup_in(cx, false, "-lane", LEFT, RIGHT, true);
+        let (view, cx, _dir) = setup_in(cx, false, LEFT, RIGHT, true);
         let none = gpui::Modifiers::default();
         // Row 2 is "baz foo" on both sides; a click on its empty lane cell in the right pane.
         let at = gutter_point(&view, cx, 1, 2, true);
@@ -5045,7 +5170,7 @@ mod ui_tests {
 
     #[gpui::test]
     fn dialog_kind_by_keyboard(cx: &mut TestAppContext) {
-        let (view, cx) = setup_in(cx, false, "-kindkeys", LEFT, RIGHT, true);
+        let (view, cx, _dir) = setup_in(cx, false, LEFT, RIGHT, true);
         // Ctrl+Shift+M on the cursor line (row 1), then Alt+3 while the text field has the focus.
         cx.simulate_keystrokes("ctrl-shift-m");
         assert!(dialog_open(cx));
@@ -5064,7 +5189,7 @@ mod ui_tests {
 
     #[gpui::test]
     fn right_click_adds_a_note_of_a_kind(cx: &mut TestAppContext) {
-        let (view, cx) = setup_in(cx, false, "-rclick", LEFT, RIGHT, true);
+        let (view, cx, _dir) = setup_in(cx, false, LEFT, RIGHT, true);
         let none = gpui::Modifiers::default();
         // A right click on the line numbers of row 1 (right pane): the menu; its second entry is
         // Add Question….

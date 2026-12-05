@@ -472,6 +472,7 @@ pub fn set_guide(store: &Store, cmp: &Comparison, a: &Analysis, author: &str, gu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::TestDir;
 
     #[test]
     fn dates() {
@@ -482,8 +483,7 @@ mod tests {
 
     #[test]
     fn folders_review_and_report() {
-        let dir = std::env::temp_dir().join(format!("fastdiff-review-cli-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TestDir::new("fastdiff-review-cli-");
         for (side, t) in [("l", "fn a() {\n    1\n}\n"), ("r", "fn a() {\n    2\n}\n")] {
             std::fs::create_dir_all(dir.join(side)).unwrap();
             std::fs::write(dir.join(side).join("x.rs"), t).unwrap();
@@ -520,6 +520,5 @@ mod tests {
         assert!(md.contains("- Read by claude (1234): 100 %"), "{md}");
         assert!(md.contains("### Your notes\n\n- `x.rs:2` (note): Why 2?\n\n  ```diff\n  -    1\n  +    2\n  ```"), "{md}");
         assert!(md.contains("No human has read these units:\n\n- `x.rs:2`"), "{md}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

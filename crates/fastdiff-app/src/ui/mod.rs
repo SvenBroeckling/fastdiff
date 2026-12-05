@@ -1529,23 +1529,8 @@ mod ui_tests {
     use super::*;
     use crate::input::TreeSpec;
     use gpui::{TestAppContext, VisualTestContext};
+    use crate::test_util::TestDir;
     use std::sync::Arc;
-
-    /// A test's files in a temp dir of its own, removed when the test ends (also when it fails).
-    struct TestDir(tempfile::TempDir);
-
-    impl TestDir {
-        fn new(prefix: &str) -> Self {
-            Self(tempfile::Builder::new().prefix(prefix).tempdir().unwrap())
-        }
-    }
-
-    impl std::ops::Deref for TestDir {
-        type Target = std::path::Path;
-        fn deref(&self) -> &std::path::Path {
-            self.0.path()
-        }
-    }
 
     /// A workspace with a folder comparison of `files` (path, left text, right text).
     fn tree_workspace<'a>(
