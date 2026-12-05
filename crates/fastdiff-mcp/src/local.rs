@@ -446,14 +446,19 @@ fn write_line(writer: &Mutex<Stream>, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The connection tests need Unix sockets (Stream::pair); so do their helpers.
+    #[cfg(unix)]
     use crate::{ServerInfo, Tool, ToolCall, ToolResult};
+    #[cfg(unix)]
     use serde_json::json;
 
     /// Long enough never to run out in a test that expects the calls to finish.
     const PATIENT: Duration = Duration::from_secs(60);
     /// How long a test waits for something that must happen.
+    #[cfg(unix)]
     const MUST: Duration = Duration::from_secs(10);
 
+    #[cfg(unix)]
     fn session() -> (
         Arc<Session>,
         mpsc::Receiver<ToolCall>,
