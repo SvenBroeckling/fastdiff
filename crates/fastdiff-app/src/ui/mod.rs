@@ -1492,6 +1492,16 @@ impl Render for Workspace {
 pub(crate) fn test_app(cx: &mut gpui::TestAppContext, settings: impl FnOnce(&mut config::Settings)) {
     static CONFIG: std::sync::Once = std::sync::Once::new();
     CONFIG.call_once(|| {
+        // Each test process has its own config dir, which outlives it (statics are not dropped):
+        // remove those of earlier runs, left for an hour so parallel runs keep theirs.
+        if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+            for e in entries.flatten() {
+                let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 3600);
+                if old && e.file_name().to_string_lossy().starts_with("fastdiff-test-config-") {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
         let dir = std::env::temp_dir().join(format!("fastdiff-test-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // SAFETY: set once, before any test reads it.
@@ -1520,13 +1530,29 @@ mod ui_tests {
     use gpui::{TestAppContext, VisualTestContext};
     use std::sync::Arc;
 
+    /// A test's files in a temp dir of its own, removed when the test ends (also when it fails).
+    struct TestDir(tempfile::TempDir);
+
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            Self(tempfile::Builder::new().prefix(prefix).tempdir().unwrap())
+        }
+    }
+
+    impl std::ops::Deref for TestDir {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            self.0.path()
+        }
+    }
+
     /// A workspace with a folder comparison of `files` (path, left text, right text).
     fn tree_workspace<'a>(
         cx: &'a mut TestAppContext,
         name: &str,
         files: &[(&str, &str, &str)],
         vim: bool,
-    ) -> (Entity<Workspace>, &'a mut VisualTestContext, PathBuf) {
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext, TestDir) {
         tree_workspace_from(cx, name, files, vim, false)
     }
 
@@ -1537,9 +1563,8 @@ mod ui_tests {
         files: &[(&str, &str, &str)],
         vim: bool,
         with_origin: bool,
-    ) -> (Entity<Workspace>, &'a mut VisualTestContext, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("fastdiff-ws-test-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    ) -> (Entity<Workspace>, &'a mut VisualTestContext, TestDir) {
+        let dir = TestDir::new(&format!("fastdiff-ws-test-{name}-"));
         for (path, a, b) in files {
             for (side, text) in [("a", a), ("b", b)] {
                 let p = dir.join(side).join(path);
@@ -1569,6 +1594,10 @@ mod ui_tests {
         let ws: Entity<Workspace> = slot.borrow_mut().take().unwrap();
         let tree = cx.update(|_, cx| ws.read(cx).active_tree().unwrap());
         cx.update(|_, cx| tree.update(cx, |t, _| t.wait_for_scan()));
+        // The scan ran on threads of its own. What follows it (select the first change, draw
+        // again) is up to the view's poll, which runs on a timer that only the test clock
+        // moves: without this the tests go on with a stale frame and nothing selected.
+        cx.executor().advance_clock(std::time::Duration::from_millis(100));
         cx.run_until_parked();
         (ws, cx, dir)
     }
@@ -1586,7 +1615,7 @@ mod ui_tests {
     #[gpui::test]
     fn navigator_beside_kept_tabs(cx: &mut TestAppContext) {
         let files = [("x.txt", "1\n", "2\n"), ("y.txt", "1\n", "3\n")];
-        let (ws, cx, dir) = tree_workspace(cx, "tabs", &files, false);
+        let (ws, cx, _dir) = tree_workspace(cx, "tabs", &files, false);
         assert_eq!(state(&ws, cx), (vec!["test".into()], 0, true), "the first change is previewed");
         // Ctrl+Enter keeps the file in a tab of its own and switches to it; the navigator goes on.
         cx.simulate_keystrokes("ctrl-enter");
@@ -1620,12 +1649,15 @@ mod ui_tests {
         cx.update(|window, cx| ws.update(cx, |w, cx| w.close(1, window, cx)));
         cx.update(|window, cx| ws.update(cx, |w, cx| w.close(0, window, cx)));
         assert_eq!(state(&ws, cx).0, vec!["New comparison".to_string()]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A full middle click (down and up) on tab `ix`.
-    fn middle_click_tab(cx: &mut VisualTestContext, ix: usize) {
-        let tab = cx.debug_bounds(["tab:0", "tab:1", "tab:2", "tab:3"][ix]).unwrap().center();
+    fn middle_click_tab(ws: &Entity<Workspace>, cx: &mut VisualTestContext, ix: usize) {
+        let n = cx.update(|_, cx| ws.read(cx).tabs.len());
+        assert!(ix < n, "tab {ix} of {n}");
+        // debug_bounds takes a &'static str; a few leaked bytes per click in a test.
+        let selector: &'static str = Box::leak(format!("tab:{ix}").into_boxed_str());
+        let tab = cx.debug_bounds(selector).unwrap().center();
         cx.simulate_mouse_down(tab, MouseButton::Middle, gpui::Modifiers::default());
         cx.simulate_mouse_up(tab, MouseButton::Middle, gpui::Modifiers::default());
     }
@@ -1633,7 +1665,7 @@ mod ui_tests {
     #[gpui::test]
     fn middle_click_closes_only_that_tab(cx: &mut TestAppContext) {
         let files = [("x.txt", "1\n", "2\n"), ("y.txt", "1\n", "3\n"), ("z.txt", "1\n", "4\n")];
-        let (ws, cx, dir) = tree_workspace(cx, "middle-click", &files, false);
+        let (ws, cx, _dir) = tree_workspace(cx, "middle-click", &files, false);
         // Keep x.txt and y.txt in tabs of their own, then the overview in the comparison's tab.
         cx.simulate_keystrokes("ctrl-enter");
         cx.simulate_keystrokes("down");
@@ -1649,18 +1681,17 @@ mod ui_tests {
         assert_eq!(active, 1);
         assert!(cx.update(|_, cx| ws.read(cx).tabs[1].tree.as_ref().unwrap().read(cx).overview().is_some()));
         // The overview's tab, the active one: the files kept from the comparison stay.
-        middle_click_tab(cx, 1);
+        middle_click_tab(&ws, cx, 1);
         assert_eq!(state(&ws, cx).0, vec!["y.txt".to_string(), "x.txt".into()]);
-        middle_click_tab(cx, 0);
+        middle_click_tab(&ws, cx, 0);
         assert_eq!(state(&ws, cx).0, vec!["x.txt".to_string()]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn scroll_the_preview_from_the_navigator(cx: &mut TestAppContext) {
         let long: String = (0..200).map(|i| format!("line {i}\n")).collect();
         let files = [("x.txt", long.as_str(), "other\n")];
-        let (ws, cx, dir) = tree_workspace(cx, "scroll", &files, true);
+        let (ws, cx, _dir) = tree_workspace(cx, "scroll", &files, true);
         let top = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
             cx.update(|_, cx| ws.read(cx).active_file_view(cx).unwrap().read(cx).scroll_top())
@@ -1671,13 +1702,12 @@ mod ui_tests {
         cx.simulate_keystrokes("ctrl-up");
         assert_eq!(top(cx), before + 5.0);
         assert!(state(&ws, cx).2, "the navigator keeps the focus");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn vim_ctrl_w_moves_between_list_and_comparison(cx: &mut TestAppContext) {
         let files = [("f.txt", "one\n", "two\n")];
-        let (ws, cx, dir) = tree_workspace(cx, "ctrlw", &files, true);
+        let (ws, cx, _dir) = tree_workspace(cx, "ctrlw", &files, true);
         let focused = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
             cx.update(|window, cx| {
@@ -1700,7 +1730,6 @@ mod ui_tests {
         assert_eq!(focused(cx), (false, true), "Alt+1 to the comparison");
         cx.simulate_keystrokes("alt-1");
         assert_eq!(focused(cx), (true, false), "and back");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
@@ -1709,7 +1738,7 @@ mod ui_tests {
             ("src/main.rs", "fn main() {\n    parse_args(1);\n}\n", "fn main() {\n    parse_args(2);\n}\n"),
             ("src/args.rs", "\npub fn parse_args(n: u32) {}\n", "\npub fn parse_args(n: u32) {}\n"),
         ];
-        let (ws, cx, dir) = tree_workspace(cx, "gd", &files, true);
+        let (ws, cx, _dir) = tree_workspace(cx, "gd", &files, true);
         let open_file = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
             cx.update(|_, cx| ws.read(cx).active_location(cx))
@@ -1733,7 +1762,6 @@ mod ui_tests {
         cx.simulate_keystrokes("g g j ^ g d");
         assert_eq!(state(&ws, cx).1, 0, "the comparison's tab shows the definition");
         assert_eq!(open_file(cx).map(|l| l.0), Some("src/args.rs".into()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn dialog_open(cx: &mut VisualTestContext) -> bool {
@@ -1810,7 +1838,6 @@ mod ui_tests {
         cx.run_until_parked();
         let (confirmed, flags) = cx.update(|_, cx| (review.read(cx).confirmed.len(), review.read(cx).flags.len()));
         assert_eq!((confirmed, flags), (0, 1));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
@@ -1820,7 +1847,7 @@ mod ui_tests {
             ("b.rs", "fn two() {\n    old_b();\n}\n", "fn two() {\n    new_b();\n    one();\n}\n"),
             ("c.rs", "fn three() {\n    one();\n}\n", "fn three() {\n    one();\n}\n"),
         ];
-        let (ws, cx, dir) = tree_workspace_from(cx, "buffers", &files, false, true);
+        let (ws, cx, _dir) = tree_workspace_from(cx, "buffers", &files, false, true);
         let settle = |cx: &mut VisualTestContext| {
             for _ in 0..10 {
                 cx.executor().advance_clock(std::time::Duration::from_millis(300));
@@ -1886,13 +1913,12 @@ mod ui_tests {
         cx.dispatch_action(ShowOnly(0));
         settle(cx);
         assert_eq!(only(cx), None);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[gpui::test]
     fn escape_closes_dialogs(cx: &mut TestAppContext) {
         let files = [("x.txt", "one\n", "two\n")];
-        let (_ws, cx, dir) = tree_workspace(cx, "esc", &files, false);
+        let (_ws, cx, _dir) = tree_workspace(cx, "esc", &files, false);
         for keys in ["ctrl-p", "f1"] {
             cx.simulate_keystrokes(keys);
             assert!(dialog_open(cx), "{keys} opens a dialog");
@@ -1906,13 +1932,12 @@ mod ui_tests {
         cx.simulate_input("two");
         cx.simulate_keystrokes("escape");
         assert!(!dialog_open(cx), "escape closes Find");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn menu_mnemonics(cx: &mut TestAppContext) {
         let files = [("x.txt", "one\n", "two\n")];
-        let (ws, cx, dir) = tree_workspace(cx, "menu", &files, false);
+        let (ws, cx, _dir) = tree_workspace(cx, "menu", &files, false);
         let open = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
             cx.update(|_, cx| ws.read(cx).menu_bar.read(cx).open_menu())
@@ -1930,14 +1955,13 @@ mod ui_tests {
             cx.simulate_keystrokes(keys);
             assert_eq!(open(cx), Some(ix), "{keys} opens {name}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
     fn vim_command_line_and_ctrl_w(cx: &mut TestAppContext) {
         let long: String = (1..=50).map(|i| format!("line {i}\n")).collect();
         let files = [("x.txt", long.as_str(), "changed\n"), ("y.txt", "1\n", "2\n")];
-        let (ws, cx, dir) = tree_workspace(cx, "cmd", &files, true);
+        let (ws, cx, _dir) = tree_workspace(cx, "cmd", &files, true);
         cx.simulate_keystrokes("ctrl-enter");
         assert_eq!(state(&ws, cx).0.len(), 2);
         // A lone Ctrl+W (vim's window prefix) does not close the tab.
@@ -1963,7 +1987,6 @@ mod ui_tests {
         cx.simulate_input("q");
         cx.simulate_keystrokes("enter");
         assert_eq!(state(&ws, cx).0, vec!["test".to_string()], ":q closes the kept tab");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
@@ -1972,14 +1995,13 @@ mod ui_tests {
             ("src/main.rs", "fn main() {\n    parse_args(1);\n}\n", "fn main() {\n    parse_args(2);\n}\n"),
             ("src/args.rs", "\npub fn parse_args(n: u32) {}\n", "\npub fn parse_args(n: u32) {}\n"),
         ];
-        let (ws, cx, dir) = tree_workspace(cx, "gD", &files, true);
+        let (ws, cx, _dir) = tree_workspace(cx, "gD", &files, true);
         cx.simulate_keystrokes("ctrl-w l ^ g D");
         let (titles, active, _) = state(&ws, cx);
         assert_eq!(titles, vec!["test".to_string(), "args.rs".into()]);
         assert_eq!(active, 1);
         let loc = cx.update(|_, cx| ws.read(cx).active_location(cx));
         assert_eq!(loc, Some(("src/args.rs".into(), Some((1, 1)))));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn file_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<FileDiffView> {
@@ -1993,7 +2015,7 @@ mod ui_tests {
         let (ws, cx, dir) = tree_workspace(cx, "notes", &files, true);
         let x = fastdiff_annotations::normalize_path(&dir.join("b/x.rs")).unwrap();
         let store = cx.update(|_, cx| annotations::store(cx).unwrap());
-        let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.clone()), include_resolved: true, ..Default::default() });
+        let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.to_path_buf()), include_resolved: true, ..Default::default() });
         let note = |line: u32, body: &str| fastdiff_annotations::NewAnnotation {
             path: x.clone(),
             side: None,
@@ -2036,8 +2058,7 @@ mod ui_tests {
         let f = file_view(&ws, cx);
         assert_eq!(cx.update(|_, cx| f.read(cx).cursor_location().map(|c| (c.0, c.1))), Some((1, 1)));
         assert!(cx.update(|window, cx| f.focus_handle(cx).is_focused(window)), "the comparison has the focus");
-        let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.clone()), include_resolved: true, ..Default::default() });
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.to_path_buf()), include_resolved: true, ..Default::default() });
     }
 
     #[gpui::test]
@@ -2109,7 +2130,6 @@ mod ui_tests {
         cx.run_until_parked();
         assert!(!cx.update(|window, cx| window.has_active_dialog(cx)), "no notes, no dialog");
         let _ = store.delete_where(&fastdiff_annotations::Filter { topic: Some("gutter-test".into()), include_resolved: true, ..Default::default() });
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
@@ -2158,7 +2178,6 @@ mod ui_tests {
         cx.simulate_keystrokes("escape");
         assert_eq!(here(cx).0, None, "Esc closes the tour");
         call(cx, "delete_annotations", serde_json::json!({ "topic": "tour-test" })).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
@@ -2227,7 +2246,6 @@ mod ui_tests {
         std::ops::DerefMut::deref_mut(cx)
             .update(|cx| crate::mcp::call_tool("delete_annotations", &serde_json::json!({ "topic": "goto-test" }), cx))
             .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
@@ -2235,8 +2253,7 @@ mod ui_tests {
         let files = [("x.rs", "a\nb\n", "a\nB\n")];
         let (ws, cx, dir) = tree_workspace(cx, "topics", &files, false);
         // A second project with the same topic.
-        let other = std::env::temp_dir().join(format!("fastdiff-topics-other-{}", std::process::id()));
-        std::fs::create_dir_all(&other).unwrap();
+        let other = TestDir::new("fastdiff-topics-other-");
         std::fs::write(other.join("y.rs"), "1\n2\n").unwrap();
         let call = |cx: &mut VisualTestContext, name: &str, args: serde_json::Value| {
             let r = std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool(name, &args, cx));
@@ -2244,7 +2261,8 @@ mod ui_tests {
             r
         };
         let b = dir.join("b");
-        for (cwd, file) in [(&b, "x.rs"), (&other, "y.rs")] {
+        let other_path = other.to_path_buf();
+        for (cwd, file) in [(&b, "x.rs"), (&other_path, "y.rs")] {
             call(cx, "add_annotations", serde_json::json!({ "cwd": cwd, "topic": "same-topic", "tour": true, "notes": [
                 { "file": file, "line": 2, "body": "One." }, { "file": file, "line": 1, "body": "Two." }] }))
             .unwrap();
@@ -2262,14 +2280,12 @@ mod ui_tests {
         assert_eq!(left.len(), 2);
         assert!(left.iter().all(|a| a["path"].as_str().unwrap().contains("topics-other")));
         call(cx, "delete_annotations", serde_json::json!({ "topic": "same-topic" })).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&other);
     }
 
     #[gpui::test]
     fn command_palette_runs_menu_commands(cx: &mut TestAppContext) {
         let files = [("x.txt", "1\n", "2\n")];
-        let (ws, cx, dir) = tree_workspace(cx, "palette", &files, false);
+        let (ws, cx, _dir) = tree_workspace(cx, "palette", &files, false);
         let cmds = cx.update(|window, cx| palette::commands(window.focused(cx).as_ref(), window, cx));
         let find = |label: &str| cmds.iter().find(|c| c.label == label).map(|c| c.keys.clone());
         assert_eq!(find("Edit › Annotations…").as_deref(), Some("Ctrl+Shift+A"), "with its keys");
@@ -2286,7 +2302,6 @@ mod ui_tests {
         cx.run_until_parked();
         assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
         assert_eq!(state(&ws, cx).0.len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]
@@ -2334,6 +2349,5 @@ mod ui_tests {
         cx.simulate_click(bar, gpui::Modifiers::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("tree-row:x.rs").is_some());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
