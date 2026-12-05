@@ -9,7 +9,7 @@ use std::net::{Shutdown, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -25,6 +25,10 @@ type Listener = std::os::unix::net::UnixListener;
 pub(crate) type Stream = std::net::TcpStream;
 #[cfg(windows)]
 type Listener = std::net::TcpListener;
+
+/// How long a connection that ended waits for its tool calls to be handled
+/// before it reports its end anyway (see [`Session::with_ended`]).
+const END_WAIT: Duration = Duration::from_secs(5);
 
 /// Environment variable that overrides [`default_local_endpoint`].
 pub const ENDPOINT_ENV: &str = "FASTDIFF_MCP_ENDPOINT";
@@ -297,7 +301,7 @@ fn accept_loop(
         let spawned = thread::Builder::new()
             .name("mcp-local-conn".into())
             .spawn(move || {
-                if let Err(e) = serve_connection(stream, &session) {
+                if let Err(e) = serve_connection(stream, &session, END_WAIT) {
                     log::debug!("MCP local connection ended: {e}");
                 }
                 connections.lock().unwrap().remove(&id);
@@ -313,14 +317,76 @@ fn accept_loop(
 /// Tool calls and batches run on their own thread, so a slow tool does not
 /// hold up pings or other requests. Their responses may come out of order,
 /// which JSON-RPC allows.
-fn serve_connection(stream: Stream, session: &Arc<Session>) -> io::Result<()> {
+///
+/// When the connection ends, its end is reported (see [`Session::forget`])
+/// only after the tool calls it started have been handled, at most
+/// `end_wait` later. The app gets calls and ends on separate channels; this
+/// way it never sees a connection end before one of its calls.
+fn serve_connection(stream: Stream, session: &Arc<Session>, end_wait: Duration) -> io::Result<()> {
     let id = crate::http::new_session_id();
-    let result = serve_lines(stream, session, &id);
-    session.forget(&id);
+    let in_flight = Arc::new(InFlight::default());
+    let result = serve_lines(stream, session, &id, &in_flight);
+    finish(session, &id, &in_flight, end_wait);
     result
 }
 
-fn serve_lines(stream: Stream, session: &Arc<Session>, id: &str) -> io::Result<()> {
+/// Waits for the connection's calls (at most `end_wait`), then forgets it.
+fn finish(session: &Session, id: &str, in_flight: &InFlight, end_wait: Duration) {
+    if !in_flight.wait_idle(end_wait) {
+        log::warn!(
+            "MCP local connection ended with tool calls still running after {end_wait:?}; \
+             reporting its end anyway"
+        );
+    }
+    session.forget(id);
+}
+
+/// Counts the tool calls of one connection that are still being handled.
+#[derive(Debug, Default)]
+struct InFlight {
+    count: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl InFlight {
+    /// Counts a call until the returned guard is dropped.
+    fn start(self: &Arc<Self>) -> CallGuard {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        CallGuard(self.clone())
+    }
+
+    /// Waits until no call is in flight, at most `timeout`. False if calls
+    /// were still running when the time was up.
+    fn wait_idle(&self, timeout: Duration) -> bool {
+        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let (count, _) = self
+            .idle
+            .wait_timeout_while(count, timeout, |n| *n > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *count == 0
+    }
+}
+
+/// One call counted by [`InFlight`]. Dropping it ends the call, also when
+/// the call's thread panics or cannot be started.
+struct CallGuard(Arc<InFlight>);
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        let mut count = self.0.count.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+fn serve_lines(
+    stream: Stream,
+    session: &Arc<Session>,
+    id: &str,
+    in_flight: &Arc<InFlight>,
+) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
@@ -348,10 +414,15 @@ fn serve_lines(stream: Stream, session: &Arc<Session>, id: &str) -> io::Result<(
             let session = session.clone();
             let writer = writer.clone();
             let id = id.to_owned();
+            // Counted before the next line is read, so the end of the
+            // connection always finds it.
+            let call = in_flight.start();
             thread::Builder::new()
                 .name("mcp-local-call".into())
                 .spawn(move || {
-                    if let Some(response) = session.handle_value_from(message, Some(&id))
+                    let response = session.handle_value_from(message, Some(&id));
+                    drop(call);
+                    if let Some(response) = response
                         && let Err(e) = write_line(&writer, &response.to_string())
                     {
                         log::debug!("MCP local write failed: {e}");
@@ -370,4 +441,161 @@ fn write_line(writer: &Mutex<Stream>, text: &str) -> io::Result<()> {
     buffer.push(b'\n');
     stream.write_all(&buffer)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ServerInfo, Tool, ToolCall, ToolResult};
+    use serde_json::json;
+
+    /// Long enough never to run out in a test that expects the calls to finish.
+    const PATIENT: Duration = Duration::from_secs(60);
+    /// How long a test waits for something that must happen.
+    const MUST: Duration = Duration::from_secs(10);
+
+    fn session() -> (
+        Arc<Session>,
+        mpsc::Receiver<ToolCall>,
+        mpsc::Receiver<String>,
+    ) {
+        let info = Arc::new(ServerInfo {
+            name: "fastdiff".into(),
+            title: None,
+            version: "0".into(),
+            instructions: String::new(),
+            tools: vec![Tool {
+                name: "set_status".into(),
+                title: None,
+                description: "Sets a status".into(),
+                input_schema: json!({"type": "object"}),
+                read_only: false,
+            }],
+            prompts: Vec::new(),
+        });
+        let (calls, call_rx) = mpsc::channel();
+        let (ended, ended_rx) = mpsc::channel();
+        (
+            Arc::new(Session::new(info, calls).with_ended(ended)),
+            call_rx,
+            ended_rx,
+        )
+    }
+
+    /// Serves a connection on which an agent initialized, made a tool call
+    /// and closed its side, up to the end of input. Returns the agent's side
+    /// and the connection's in-flight calls. The tool call is still waiting
+    /// for the app then: nobody has received it yet.
+    #[cfg(unix)]
+    fn serve_until_closed(session: &Arc<Session>, id: &str) -> (Stream, Arc<InFlight>) {
+        let (agent, server) = Stream::pair().unwrap();
+        let lines = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"clientInfo": {"name": "agent", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "set_status", "arguments": {}}}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        (&agent).write_all(text.as_bytes()).unwrap();
+        agent.shutdown(Shutdown::Write).unwrap();
+        let in_flight = Arc::new(InFlight::default());
+        serve_lines(server, session, id, &in_flight).unwrap();
+        (agent, in_flight)
+    }
+
+    /// The lines the server wrote to the agent, in order.
+    #[cfg(unix)]
+    fn replies(agent: Stream) -> Vec<Value> {
+        agent.set_read_timeout(Some(MUST)).unwrap();
+        BufReader::new(agent)
+            .lines()
+            .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn end_waits_for_calls_in_flight() {
+        let (session, calls, ended) = session();
+        let (agent, in_flight) = serve_until_closed(&session, "c1");
+
+        // The connection is closed; its end waits for the call.
+        let finishing = {
+            let session = session.clone();
+            let in_flight = in_flight.clone();
+            thread::spawn(move || finish(&session, "c1", &in_flight, PATIENT))
+        };
+        let call = calls.recv_timeout(MUST).unwrap();
+        assert_eq!(call.name, "set_status");
+        assert_eq!(call.session.as_deref(), Some("c1"));
+        // Not a timing assumption: with the call unanswered, the end must not
+        // come at all. This only bounds how long the test looks for a bug.
+        assert!(ended.recv_timeout(Duration::from_millis(200)).is_err());
+
+        call.reply(ToolResult::Ok("done".into()));
+        assert_eq!(ended.recv_timeout(MUST).as_deref(), Ok("c1"));
+        finishing.join().unwrap();
+
+        // The agent's side was closed for writing only: it got both answers.
+        let mut replies = replies(agent);
+        replies.sort_by_key(|r| r["id"].as_i64());
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[1]["result"]["content"][0]["text"], "done");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn end_is_reported_when_calls_take_too_long() {
+        let (session, calls, ended) = session();
+        let (_agent, in_flight) = serve_until_closed(&session, "c2");
+        let call = calls.recv_timeout(MUST).unwrap();
+
+        // The app does not answer: the end comes after the wait anyway.
+        finish(&session, "c2", &in_flight, Duration::from_millis(20));
+        assert_eq!(ended.try_recv().as_deref(), Ok("c2"));
+        call.reply(ToolResult::Ok("late".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_connection_reports_the_end_after_its_calls() {
+        let (session, calls, ended) = session();
+        let (agent, server) = Stream::pair().unwrap();
+        let serving = {
+            let session = session.clone();
+            thread::spawn(move || serve_connection(server, &session, PATIENT))
+        };
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": {"clientInfo": {"name": "agent", "version": "1"}}});
+        let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                          "params": {"name": "set_status", "arguments": {}}});
+        (&agent)
+            .write_all(format!("{init}\n{call}\n").as_bytes())
+            .unwrap();
+        let call = calls.recv_timeout(MUST).unwrap();
+        // Like the bridge on end of stdin: close both directions at once.
+        agent.shutdown(Shutdown::Both).unwrap();
+        assert!(ended.recv_timeout(Duration::from_millis(200)).is_err());
+        let id = call.session.clone().unwrap();
+        call.reply(ToolResult::Ok("done".into()));
+        assert_eq!(ended.recv_timeout(MUST), Ok(id));
+        // The answer could not be written any more; the connection still ends cleanly.
+        let _ = serving.join().unwrap();
+    }
+
+    #[test]
+    fn in_flight_counts_guards() {
+        let in_flight = Arc::new(InFlight::default());
+        assert!(in_flight.wait_idle(Duration::ZERO));
+        let a = in_flight.start();
+        let b = in_flight.start();
+        drop(a);
+        assert!(!in_flight.wait_idle(Duration::from_millis(1)));
+        let waiter = {
+            let in_flight = in_flight.clone();
+            thread::spawn(move || in_flight.wait_idle(PATIENT))
+        };
+        drop(b);
+        assert!(waiter.join().unwrap());
+    }
 }
