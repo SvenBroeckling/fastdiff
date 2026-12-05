@@ -11,6 +11,7 @@ All notable changes to fastdiff. The downloads are on the release pages of [Forg
 - The file list no longer cuts names short: columns that are empty for every listed file (notes, changed files) take no room, and the +/− cells are only as wide as their numbers. A Columns button above the list picks which columns are shown (notes, changed files, coverage, lines, change bar, sizes); the choice is saved for all comparisons.
 
 ### Fixes
+- The window could freeze for good when a folder or git comparison finished its scan while the window was redrawn (two locks taken in opposite orders).
 - An agent's status could stay up to 15 minutes when the agent closed its stdio connection while `set_status` was still running. A connection's end now reaches the window only after its tool calls were answered (or at most 5 seconds later).
 
 ## 0.2.2 (2026-12-05)

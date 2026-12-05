@@ -562,3 +562,41 @@ fn missing_root_is_error() {
     assert_eq!(t.node(CompareTree::ROOT).status, Status::Error);
     assert!(t.node(CompareTree::ROOT).error.as_deref().unwrap().contains("nope"));
 }
+
+/// A scan that ends while other threads read its progress must not deadlock: `progress()`
+/// once held the `elapsed` lock while `is_done()` took `phase`, and the end of the last phase
+/// takes them the other way round. Fails by timeout instead of hanging.
+#[test]
+fn progress_while_scans_finish() {
+    const SCANS: usize = 300;
+    const READERS: usize = 4;
+    let a = Arc::new(MemSource::new(&[("d/x.txt", "one\ntwo\n"), ("gone.txt", "old"), ("same.txt", "s")]));
+    let b = Arc::new(MemSource::new(&[("d/x.txt", "one\n2\n"), ("new.txt", "new"), ("same.txt", "s")]));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    let finished = Arc::new(AtomicUsize::new(0));
+    let count = finished.clone();
+    std::thread::spawn(move || {
+        for _ in 0..SCANS {
+            let s = CompareSession::start(vec![a.clone(), b.clone()], CompareOptions::default());
+            std::thread::scope(|scope| {
+                for _ in 0..READERS {
+                    scope.spawn(|| while !s.progress().done && !s.is_done() {});
+                }
+                s.wait();
+            });
+            assert_eq!(s.tree().node(CompareTree::ROOT).status, Status::Modified);
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = tx.send(());
+    });
+    match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+            "deadlock: {} of {SCANS} scans done after {:?}",
+            finished.load(Ordering::Relaxed),
+            started.elapsed()
+        ),
+        Err(e) => panic!("scan thread failed: {e}"),
+    }
+}
