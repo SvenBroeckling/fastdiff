@@ -264,7 +264,8 @@ guides.
 - File comparison with 2 or 3 panes, side by side or inline (unified) for two files; changes
   within lines are highlighted, syntax is colored with tree-sitter.
 - Folder and git comparison: a tree or flat list that fills while the scan runs, with +/− line
-  counts per file and folder, rename detection and a file filter.
+  counts per file and folder, rename detection and a file filter. The Columns button above the
+  list picks the columns (notes, changed files, coverage, +/−, change bar, sizes) for all comparisons.
 - Main menu (File, Edit, View, Review, Bookmarks, Help), open dialogs for files, folders and
   repositories, and a list of recent comparisons.
 - Named bookmarks on files and lines (Ctrl+B), also inside folder and git comparisons. They

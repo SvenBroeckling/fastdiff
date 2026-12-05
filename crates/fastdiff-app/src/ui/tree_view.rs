@@ -41,6 +41,50 @@ struct TreeRow {
     depth: u16,
 }
 
+/// The longest text of each optional column over all listed rows, in characters (0: the
+/// column is empty for every row and takes no width). Over all rows, not only the ones on
+/// screen, so the columns don't jump while scrolling.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ColumnStats {
+    notes: usize,
+    changed: usize,
+    added: usize,
+    removed: usize,
+}
+
+/// The widths of the optional columns for this frame (None: not shown), shared by the header
+/// and the rows so they stay aligned.
+#[derive(Clone, Copy, Debug)]
+struct ColumnLayout {
+    notes: Option<gpui::Pixels>,
+    changed: Option<gpui::Pixels>,
+    coverage: Option<gpui::Pixels>,
+    added: Option<gpui::Pixels>,
+    removed: Option<gpui::Pixels>,
+    bar: bool,
+    sizes: bool,
+}
+
+impl ColumnLayout {
+    fn lines(&self) -> bool {
+        self.added.is_some() || self.removed.is_some() || self.bar
+    }
+}
+
+/// Width of the change bar column.
+const BAR_W: f32 = 26.0;
+/// Width of a size column.
+const SIZE_W: f32 = 64.0;
+
+/// The width of a small (text_xs) right-aligned column for `chars` characters.
+fn text_col_width(chars: usize, rem: gpui::Pixels) -> Option<gpui::Pixels> {
+    (chars > 0).then(|| rem * (0.5 * chars as f32 + 0.3))
+}
+
+fn notes_text(n: usize) -> String {
+    if n > 1 { format!("◆{n}") } else { "◆".to_string() }
+}
+
 pub enum TreeEvent {
     /// Keep a file of the comparison open in a tab of its own (middle click, Alt+Enter).
     OpenInTab { files: Vec<FileSpec>, labels: Vec<String>, origin: Option<Origin>, path: String },
@@ -76,6 +120,7 @@ pub struct TreeView {
     hidden: usize,
     /// Unresolved annotations per file path of the comparison (badges in the list).
     note_counts: HashMap<String, usize>,
+    col_stats: ColumnStats,
     filter_input: Entity<InputState>,
     filter: String,
     selected: Option<NodeId>,
@@ -165,6 +210,7 @@ impl TreeView {
             only_why: String::new(),
             hidden: 0,
             note_counts: HashMap::new(),
+            col_stats: ColumnStats::default(),
             filter_input,
             filter: String::new(),
             selected: None,
@@ -317,6 +363,7 @@ impl TreeView {
                 }
             }
         }
+        self.update_column_stats();
     }
 
     pub fn title(&self) -> String {
@@ -537,6 +584,7 @@ impl TreeView {
         let filter = self.filter.to_lowercase();
         if tree.nodes.is_empty() {
             self.rows = rows;
+            self.col_stats = ColumnStats::default();
             return;
         }
         if self.flat {
@@ -564,6 +612,52 @@ impl TreeView {
         };
         drop(tree);
         self.rows = rows;
+        self.update_column_stats();
+    }
+
+    /// What the optional columns hold over all listed rows (after the rows or the notes change).
+    fn update_column_stats(&mut self) {
+        let tree = self.session.tree();
+        let mut st = ColumnStats::default();
+        if !tree.nodes.is_empty() {
+            for r in &self.rows {
+                let n = tree.node(r.id);
+                let (a, rm) = if n.is_dir() {
+                    let changed = n.stats.modified + n.stats.added + n.stats.removed + n.stats.renamed;
+                    if changed > 0 {
+                        st.changed = st.changed.max(changed.to_string().len());
+                    }
+                    (n.stats.lines_added, n.stats.lines_removed)
+                } else {
+                    if let Some(&c) = self.note_counts.get(&n.path) {
+                        st.notes = st.notes.max(notes_text(c).chars().count());
+                    }
+                    n.lines.map(|l| (u64::from(l.added), u64::from(l.removed))).unwrap_or((0, 0))
+                };
+                if a > 0 {
+                    st.added = st.added.max(1 + short_count(a).len());
+                }
+                if rm > 0 {
+                    st.removed = st.removed.max(1 + short_count(rm).len());
+                }
+            }
+        }
+        self.col_stats = st;
+    }
+
+    /// The columns to show: the user's choice (settings), minus those empty for every row.
+    fn column_layout(&self, rem: gpui::Pixels, cx: &App) -> ColumnLayout {
+        let c = state::settings(cx).file_columns;
+        let st = self.col_stats;
+        ColumnLayout {
+            notes: text_col_width(st.notes, rem).filter(|_| c.notes),
+            changed: text_col_width(st.changed, rem).filter(|_| c.changed),
+            coverage: (c.coverage && self.review.read(cx).mode()).then(|| rem * 1.4),
+            added: text_col_width(st.added, rem).filter(|_| c.lines),
+            removed: text_col_width(st.removed, rem).filter(|_| c.lines),
+            bar: c.bar && (st.added > 0 || st.removed > 0),
+            sizes: c.sizes && self.show_sizes(),
+        }
     }
 
     /// "N files hidden · Show all", while an agent shows a subset.
@@ -889,9 +983,10 @@ impl TreeView {
         cx.notify();
     }
 
-    fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+    fn render_rows(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let cols = self.column_layout(window.rem_size(), cx);
         // Coverage of the rows in view (review mode only).
-        let review_mode = self.review.read(cx).mode();
+        let review_mode = cols.coverage.is_some();
         let mut review_shares: HashMap<(String, bool), Option<super::review::Share>> = HashMap::new();
         if review_mode {
             let keys: Vec<(String, bool)> = {
@@ -937,8 +1032,7 @@ impl TreeView {
                 })
                 .flatten();
             let coverage = review_mode.then(|| review_shares.get(&(n.path.clone(), is_dir)).copied().flatten()).flatten();
-            let show_sizes = self.show_sizes();
-            let sizes: Vec<String> = (0..if show_sizes { panes } else { 0 })
+            let sizes: Vec<String> = (0..if cols.sizes { panes } else { 0 })
                 .map(|i| match &n.entries[i] {
                     Some(e) if !is_dir => e.size.map(human_size).unwrap_or_default(),
                     Some(_) => String::new(),
@@ -1026,6 +1120,7 @@ impl TreeView {
                     .when(glyph == "!", |el| el.child(div().text_color(color).child(glyph)))
                     .child(
                         h_flex()
+                            .debug_selector(|| format!("tree-namebox:{debug_path}"))
                             .flex_1()
                             // Names stay readable in a narrow sidebar (the columns overflow instead).
                             .min_w(rems(6.0))
@@ -1033,6 +1128,7 @@ impl TreeView {
                             .overflow_hidden()
                             .child(
                                 div()
+                                    .debug_selector(|| format!("tree-name:{debug_path}"))
                                     .flex_shrink_0()
                                     .min_w(rems(5.0))
                                     .max_w_full()
@@ -1045,30 +1141,37 @@ impl TreeView {
                                 el.child(div().min_w_0().truncate().text_sm().text_color(theme.muted_foreground).child(d))
                             }),
                     )
-                    // Fixed columns, right-aligned: notes · changed files · coverage · +/− · bar.
-                    .child(
-                        div()
-                            .w(rems(2.0))
-                            .flex_none()
-                            .text_xs()
-                            .text_right()
-                            .text_color(theme.blue)
-                            .when_some(notes, |el, n| el.child(if n > 1 { format!("◆{n}") } else { "◆".to_string() })),
-                    )
-                    .child(
-                        div()
-                            .w(rems(2.4))
-                            .flex_none()
-                            .text_xs()
-                            .text_right()
-                            .text_color(theme.muted_foreground)
-                            .when(changed > 0, |el| el.child(changed.to_string())),
-                    )
-                    .when(review_mode, |el| {
+                    // The optional columns, right-aligned: notes · changed files · coverage · +/− · bar
+                    // · sizes (only those chosen and not empty for every row: see column_layout).
+                    .when_some(cols.notes, |el, w| {
+                        el.child(
+                            div()
+                                .debug_selector(|| format!("tree-col-notes:{debug_path}"))
+                                .w(w)
+                                .flex_none()
+                                .text_xs()
+                                .text_right()
+                                .text_color(theme.blue)
+                                .when_some(notes, |el, n| el.child(notes_text(n))),
+                        )
+                    })
+                    .when_some(cols.changed, |el, w| {
+                        el.child(
+                            div()
+                                .debug_selector(|| format!("tree-col-changed:{debug_path}"))
+                                .w(w)
+                                .flex_none()
+                                .text_xs()
+                                .text_right()
+                                .text_color(theme.muted_foreground)
+                                .when(changed > 0, |el| el.child(changed.to_string())),
+                        )
+                    })
+                    .when_some(cols.coverage, |el, w| {
                         el.child(
                             div()
                                 .id(("coverage", ix))
-                                .w(rems(1.4))
+                                .w(w)
                                 .flex_none()
                                 .flex()
                                 .justify_center()
@@ -1081,10 +1184,13 @@ impl TreeView {
                                 }),
                         )
                     })
-                    .child(line_bar(lines, theme.green, theme.red))
-                    .children(sizes.into_iter().map(|s| {
+                    .when(cols.lines(), |el| {
+                        el.child(line_cells(lines, &cols, theme.green, theme.red).debug_selector(|| format!("tree-col-lines:{debug_path}")))
+                    })
+                    .children(sizes.into_iter().enumerate().map(|(i, s)| {
                         div()
-                            .w(px(64.0))
+                            .debug_selector(|| format!("tree-col-size{i}:{debug_path}"))
+                            .w(px(SIZE_W))
                             .flex_none()
                             .text_xs()
                             .text_right()
@@ -1269,6 +1375,7 @@ impl TreeView {
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_text_opts(cx))),
                             ),
                     )
+                    .child(self.render_columns_button(cx))
                     .child(
                         Button::new("refresh")
                             .icon(Icon::new(K::RefreshCw))
@@ -1280,27 +1387,68 @@ impl TreeView {
             )
     }
 
+    /// The Columns menu: which optional columns the file list shows (saved for all comparisons).
+    fn render_columns_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let has_sizes = self.show_sizes();
+        Button::new("columns")
+            .icon(Icon::new(gpui_kit_assets::IconName::Columns3Cog))
+            .outline()
+            .xsmall()
+            .tooltip("Columns")
+            .dropdown_menu(move |menu, _, cx| {
+                let c = state::settings(cx).file_columns;
+                let item = |menu: PopupMenu, label: &'static str, on: bool, enabled: bool, set: fn(&mut crate::config::FileColumns)| {
+                    let this = this.clone();
+                    menu.item(PopupMenuItem::new(label).checked(on).disabled(!enabled).on_click(move |_, _, cx| {
+                        state::update_settings(cx, |s| set(&mut s.file_columns));
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    }))
+                };
+                let menu = item(menu, "Notes", c.notes, true, |c| c.notes = !c.notes);
+                let menu = item(menu, "Changed files (folders)", c.changed, true, |c| c.changed = !c.changed);
+                let menu = item(menu, "Coverage (review mode)", c.coverage, true, |c| c.coverage = !c.coverage);
+                let menu = item(menu, "Lines (+/−)", c.lines, true, |c| c.lines = !c.lines);
+                let menu = item(menu, "Change bar", c.bar, true, |c| c.bar = !c.bar);
+                item(menu, "Sizes", c.sizes, has_sizes, |c| c.sizes = !c.sizes)
+            })
+    }
+
     /// Size columns only make sense when sizes are known (not for git trees).
     fn show_sizes(&self) -> bool {
         self.spec.repo.is_none()
     }
 
-    fn render_columns_header(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// The column titles, with the same widths and gaps as the rows (see `render_rows`).
+    fn render_columns_header(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let cols = self.column_layout(window.rem_size(), cx);
         let sources = &self.spec.sources;
+        // gap_1 of the line cells.
+        let gap = window.rem_size() * 0.25;
+        // The +/− cells and the bar under one title.
+        let lines_w = [cols.added, cols.removed, cols.bar.then_some(px(BAR_W))].into_iter().flatten().fold(None, |acc: Option<gpui::Pixels>, w| {
+            Some(acc.map_or(w, |a| a + gap + w))
+        });
         h_flex()
             .px_2()
-            .gap_1()
+            .gap_1p5()
             .h(px(22.0))
             .text_xs()
             .text_color(theme.muted_foreground)
             .border_b_1()
             .border_color(theme.border)
-            .child(div().flex_1().child("Name"))
-            .child(div().text_right().child("Lines"))
-            .child(div().w(px(26.0)))
-            .children(self.short_labels().into_iter().zip(sources.iter()).filter(|_| self.show_sizes()).map(|(name, s)| {
-                div().id(SharedString::from(format!("col-{name}"))).w(px(64.0)).text_right().truncate().child(SharedString::from(name)).tooltip({
+            .child(div().flex_1().min_w_0().truncate().child("Name"))
+            .when_some(cols.notes, |el, w| {
+                el.child(div().debug_selector(|| "tree-head-notes".into()).w(w).flex_none().text_right().child("◆"))
+            })
+            .when_some(cols.changed, |el, w| el.child(div().debug_selector(|| "tree-head-changed".into()).w(w).flex_none()))
+            .when_some(cols.coverage, |el, w| el.child(div().debug_selector(|| "tree-head-coverage".into()).w(w).flex_none()))
+            .when_some(lines_w, |el, w| {
+                el.child(div().debug_selector(|| "tree-head-lines".into()).w(w).flex_none().text_right().truncate().child("Lines"))
+            })
+            .children(self.short_labels().into_iter().zip(sources.iter()).filter(|_| cols.sizes).enumerate().map(|(i, (name, s))| {
+                div().id(SharedString::from(format!("col-{name}"))).debug_selector(move || format!("tree-head-size{i}")).w(px(SIZE_W)).flex_none().text_right().truncate().child(SharedString::from(name)).tooltip({
                     let full = s.label();
                     move |window, cx| gpui_component::tooltip::Tooltip::new(full.clone()).build(window, cx)
                 })
@@ -1308,7 +1456,8 @@ impl TreeView {
     }
 }
 
-fn line_bar(lines: (u64, u64), green: Hsla, red: Hsla) -> impl IntoElement {
+/// The +/− cells and the change bar, those of `cols` that are shown.
+fn line_cells(lines: (u64, u64), cols: &ColumnLayout, green: Hsla, red: Hsla) -> gpui::Div {
     let (a, r) = lines;
     let total = a + r;
     // Bar length grows with the size of the change (1..=5 blocks), split by added/removed.
@@ -1337,17 +1486,19 @@ fn line_bar(lines: (u64, u64), green: Hsla, red: Hsla) -> impl IntoElement {
         .flex_none()
         .gap_1()
         .text_xs()
-        .child(div().w(rems(3.1)).text_right().text_color(green).when(a > 0, |el| el.child(format!("+{}", short_count(a)))))
-        .child(div().w(rems(3.1)).text_right().text_color(red).when(r > 0, |el| el.child(format!("−{}", short_count(r)))))
-        .child(div().w(px(26.0)).flex().justify_end().when(total > 0, |el| {
-            el.child(
+        .when_some(cols.added, |el, w| el.child(div().w(w).text_right().text_color(green).when(a > 0, |el| el.child(format!("+{}", short_count(a))))))
+        .when_some(cols.removed, |el, w| el.child(div().w(w).text_right().text_color(red).when(r > 0, |el| el.child(format!("−{}", short_count(r))))))
+        .when(cols.bar, |el| {
+            el.child(div().w(px(BAR_W)).flex().justify_end().when(total > 0, |el| {
+                el.child(
                     h_flex()
                         .w(px(24.0))
                         .gap(px(1.0))
                         .children((0..ga).map(move |_| div().w(px(4.0)).h(px(8.0)).bg(green)))
                         .children((0..rb).map(move |_| div().w(px(4.0)).h(px(8.0)).bg(red))),
                 )
-        }))
+            }))
+        })
 }
 
 /// 1234 → "1234", 12439 → "12.4k", 124390 → "124k", 1.2M.
@@ -1430,7 +1581,7 @@ pub fn human_size(n: u64) -> String {
 }
 
 impl Render for TreeView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let count = self.rows.len();
         let list = uniform_list("tree-rows", count, cx.processor(Self::render_rows))
@@ -1503,7 +1654,7 @@ impl Render for TreeView {
             }))
             .child(self.render_toolbar(cx))
             .children(self.render_hidden_bar(cx))
-            .child(self.render_columns_header(cx))
+            .child(self.render_columns_header(window, cx))
             .child(if count == 0 && self.session.is_done() {
                 div()
                     .flex_1()
@@ -1522,6 +1673,109 @@ impl Render for TreeView {
 mod ui_tests {
     use super::*;
     use gpui::TestAppContext;
+
+    /// A folder comparison of `files` (path, left text, right text) in a window of its own.
+    fn tree_window<'a>(cx: &'a mut TestAppContext, name: &str, files: &[(&str, &str, &str)]) -> (Entity<TreeView>, &'a mut gpui::VisualTestContext, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("fastdiff-tree-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, a, b) in files {
+            for (side, text) in [("a", a), ("b", b)] {
+                let p = dir.join(side).join(path);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, text).unwrap();
+            }
+        }
+        crate::ui::test_app(cx, |_| {});
+        let spec = TreeSpec {
+            sources: vec![Arc::new(fastdiff_tree::FsSource::new(dir.join("a"))), Arc::new(fastdiff_tree::FsSource::new(dir.join("b")))],
+            repo: None,
+            title: "test".into(),
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| TreeView::new(spec, None, false, DiffOptions::default(), window, cx));
+        cx.update(|_, cx| view.update(cx, |v, _| v.session.wait()));
+        cx.run_until_parked();
+        (view, cx, dir)
+    }
+
+    fn bounds(cx: &mut gpui::VisualTestContext, sel: String) -> Option<gpui::Bounds<gpui::Pixels>> {
+        cx.run_until_parked();
+        cx.debug_bounds(Box::leak(sel.into_boxed_str()))
+    }
+
+    #[gpui::test]
+    fn empty_columns_take_no_width(cx: &mut TestAppContext) {
+        let long = "00 Plot 81 Spielleitung mit einem sehr langen Namen.md";
+        let files = [(long, "a\nb\n", "a\nc\n"), ("d/f.txt", "1\n", "2\n")];
+        let (view, cx, dir) = tree_window(cx, "cols-empty", &files);
+        let rem = cx.update(|window, _| window.rem_size());
+        // Notes: none in this comparison, so no notes column in the rows or the header.
+        assert!(bounds(cx, format!("tree-col-notes:{long}")).is_none());
+        assert!(bounds(cx, "tree-head-notes".into()).is_none());
+        // Changed files: only folders have them; the column is there for the folder.
+        assert!(bounds(cx, "tree-col-changed:d".into()).is_some());
+        assert!(bounds(cx, format!("tree-col-changed:{long}")).is_some(), "a column is in every row");
+        // A flat list has no folders: the changed files column goes away, and the name
+        // reaches the +/− cells (only the row's gap between them).
+        cx.update(|_, cx| view.update(cx, |v, cx| {
+            v.flat = true;
+            v.rebuild_rows();
+            cx.notify();
+        }));
+        assert!(bounds(cx, format!("tree-col-changed:{long}")).is_none());
+        let name_box = bounds(cx, format!("tree-namebox:{long}")).unwrap();
+        let lines = bounds(cx, format!("tree-col-lines:{long}")).unwrap();
+        assert_eq!(name_box.right() + rem * 0.375, lines.left(), "nothing between the name and the +/− cells");
+        // The header's title of the +/− cells sits right above them.
+        let head = bounds(cx, "tree-head-lines".into()).unwrap();
+        assert!((head.left() - lines.left()).abs() <= px(1.0) && head.right() == lines.right(), "{head:?} above {lines:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn columns_are_chosen_and_saved(cx: &mut TestAppContext) {
+        let long = "a rather long file name for the list.md";
+        let files = [(long, "a\nb\n", "a\nc\n"), ("d/f.txt", "1\n", "2\n")];
+        let (view, cx, dir) = tree_window(cx, "cols-choice", &files);
+        assert!(bounds(cx, format!("tree-col-lines:{long}")).is_some());
+        assert!(bounds(cx, format!("tree-col-size0:{long}")).is_some());
+        assert!(bounds(cx, "tree-head-size1".into()).is_some());
+        // Hide the line counts, the bar, the sizes and the changed files.
+        cx.update(|_, cx| {
+            state::update_settings(cx, |s| {
+                s.file_columns.lines = false;
+                s.file_columns.bar = false;
+                s.file_columns.sizes = false;
+                s.file_columns.changed = false;
+            });
+            view.update(cx, |_, cx| cx.notify());
+        });
+        for sel in [format!("tree-col-lines:{long}"), format!("tree-col-size0:{long}"), "tree-col-changed:d".into(), "tree-head-lines".into(), "tree-head-size0".into(), "tree-head-size1".into(), "tree-head-changed".into()] {
+            assert!(bounds(cx, sel.clone()).is_none(), "{sel} is hidden");
+        }
+        // The name gets the whole row (up to the row's padding).
+        let row = bounds(cx, format!("tree-row:{long}")).unwrap();
+        let name_box = bounds(cx, format!("tree-namebox:{long}")).unwrap();
+        let rem = cx.update(|window, _| window.rem_size());
+        assert_eq!(name_box.right(), row.right() - rem * 0.5);
+        // Saved for all comparisons: on disk, and a new comparison shows the same columns.
+        let saved = crate::config::Settings::load().file_columns;
+        assert_eq!((saved.lines, saved.bar, saved.sizes, saved.changed, saved.notes), (false, false, false, false, true));
+        let other = cx.update(|window, cx| {
+            let spec = view.read(cx).spec.clone();
+            let other = cx.new(|cx| TreeView::new(spec, None, false, DiffOptions::default(), window, cx));
+            other.update(cx, |v, _| {
+                v.session.wait();
+                v.rebuild_rows();
+            });
+            other
+        });
+        let layout = cx.update(|window, cx| other.read(cx).column_layout(window.rem_size(), cx));
+        assert!(layout.added.is_none() && layout.removed.is_none() && !layout.bar && !layout.sizes && layout.changed.is_none(), "{layout:?}");
+        // Back to the defaults (the settings file is shared by the tests).
+        cx.update(|_, cx| state::update_settings(cx, |s| s.file_columns = crate::config::FileColumns::default()));
+        assert!(bounds(cx, format!("tree-col-lines:{long}")).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[gpui::test]
     fn expand_and_collapse_all(cx: &mut TestAppContext) {
