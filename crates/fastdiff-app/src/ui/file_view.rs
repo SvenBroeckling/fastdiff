@@ -39,6 +39,7 @@ use super::actions::*;
 use super::colors::DiffColors;
 use super::gutter::{self, GutterAction, GutterItem, GutterKind};
 use super::syntax;
+use super::text_select::{self, Object, Pos, Span as CharSpan, char_class};
 use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use super::state;
 use crate::config::{Bookmark, Origin};
@@ -148,17 +149,35 @@ fn unify(base: &Alignment) -> (Alignment, Vec<u32>, Vec<Option<u32>>) {
     (a, src, partners)
 }
 
-/// The selected rows of one pane; `head` is also the (vim) cursor row, `col` the cursor's
-/// char index in that row's line.
+/// What a selection takes in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SelKind {
+    /// Whole lines: rows `anchor..=head`.
+    Lines,
+    /// Characters from (`anchor`, `anchor_col`) to (`head`, `col`). `inclusive` (vim visual
+    /// mode) takes in the char under the cursor; else the cursor sits before it, as in an editor.
+    Chars { inclusive: bool },
+}
+
+/// The selection of one pane; `head` is also the (vim) cursor row, `col` the cursor's char
+/// index in that row's line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Selection {
     pane: usize,
     anchor: u32,
     head: u32,
     col: u32,
+    /// The char index at `anchor` where a char-wise selection starts.
+    anchor_col: u32,
+    kind: SelKind,
 }
 
 impl Selection {
+    /// Just the cursor, nothing selected.
+    fn caret(pane: usize, row: u32, col: u32) -> Self {
+        Selection { pane, anchor: row, head: row, col, anchor_col: col, kind: SelKind::Lines }
+    }
+
     fn rows(&self) -> Range<u32> {
         self.anchor.min(self.head)..self.anchor.max(self.head) + 1
     }
@@ -263,17 +282,6 @@ fn col_to_char(line: &str, col: usize, tab: usize) -> usize {
     n.saturating_sub(1)
 }
 
-/// Vim character classes for word motions: 0 blank, 1 punctuation, 2 word characters.
-fn char_class(c: char) -> u8 {
-    if c.is_whitespace() {
-        0
-    } else if c.is_alphanumeric() || c == '_' {
-        2
-    } else {
-        1
-    }
-}
-
 /// Start of the word before char `col` (vim `b`), None at the line start.
 fn word_start_before(chars: &[char], col: usize) -> Option<usize> {
     let mut i = col;
@@ -321,6 +329,23 @@ fn word_end_after(chars: &[char], col: usize) -> Option<usize> {
     Some(i)
 }
 
+/// The place after the end of the word at or after char `col` (Ctrl+Shift+→), None at the
+/// line end.
+fn word_end_before(chars: &[char], col: usize) -> Option<usize> {
+    let mut i = col;
+    while i < chars.len() && char_class(chars[i]) == 0 {
+        i += 1;
+    }
+    if i >= chars.len() {
+        return None;
+    }
+    let class = char_class(chars[i]);
+    while i < chars.len() && char_class(chars[i]) == class {
+        i += 1;
+    }
+    Some(i)
+}
+
 pub enum FileViewEvent {
     /// Statistics changed (for tab titles / tree rows).
     Loaded,
@@ -344,6 +369,8 @@ pub struct FileDiffView {
     current: Option<usize>,
     selection: Option<Selection>,
     selecting: bool,
+    /// The drag started in the text (not the line numbers): it selects characters.
+    drag_chars: bool,
     overview_drag: bool,
     metrics: Rc<Cell<Metrics>>,
     focus: FocusHandle,
@@ -454,6 +481,7 @@ impl FileDiffView {
             current: None,
             selection: None,
             selecting: false,
+            drag_chars: false,
             overview_drag: false,
             metrics: Rc::new(Cell::new(Metrics::default())),
             focus: cx.focus_handle(),
@@ -1826,13 +1854,17 @@ impl FileDiffView {
         let cursor = self.cursor_location().map(|(pane, line, _)| {
             serde_json::json!({ "pane": pane, "line": line + 1, "text": self.line_text(pane, line).unwrap_or("") })
         });
-        let selection = self.selection.filter(|s| s.anchor != s.head).and_then(|sel| {
+        let selection = self.selection.filter(|_| self.has_selection()).and_then(|sel| {
             let rows = sel.rows();
             let lines: Vec<u32> = (rows.start..rows.end).filter_map(|r| self.line_at(r, sel.pane)).map(|(_, l)| l).collect();
             let (a, b) = (*lines.iter().min()?, *lines.iter().max()?);
             let pane = self.line_at(sel.head, sel.pane).map_or(sel.pane, |(p, _)| p);
-            let text: Vec<&str> = (a..=b).filter_map(|l| self.line_text(pane, l)).collect();
-            Some(serde_json::json!({ "pane": pane, "from_line": a + 1, "to_line": b + 1, "text": text.join("\n") }))
+            // A char-wise selection: exactly the selected text.
+            let text = match self.char_span() {
+                Some(span) => self.span_text(span),
+                None => (a..=b).filter_map(|l| self.line_text(pane, l)).collect::<Vec<_>>().join("\n"),
+            };
+            Some(serde_json::json!({ "pane": pane, "from_line": a + 1, "to_line": b + 1, "text": text }))
         });
         let notes: Vec<_> = self.cursor_notes().into_iter().map(|a| a.id).collect();
         serde_json::json!({ "panes": panes, "cursor": cursor, "selection": selection, "annotations_on_cursor_line": notes })
@@ -1901,7 +1933,7 @@ impl FileDiffView {
         let vis = self.metrics.get().visible_rows();
         self.current = None;
         self.visual = false;
-        self.selection = Some(Selection { pane: if self.is_unified() { 0 } else { pane }, anchor: row, head: row, col: 0 });
+        self.selection = Some(Selection::caret(if self.is_unified() { 0 } else { pane }, row, 0));
         self.set_scroll(self.row_top(row as usize) - vis / 3.0);
     }
 
@@ -1926,7 +1958,7 @@ impl FileDiffView {
         // The cursor follows: the arrow keys (or j/k) go on from the change.
         let pane = self.cursor_pane();
         self.visual = false;
-        self.selection = Some(Selection { pane, anchor: span.start, head: span.start, col: 0 });
+        self.selection = Some(Selection::caret(pane, span.start, 0));
     }
 
     fn current_from_scroll(&self) -> usize {
@@ -2068,11 +2100,10 @@ impl FileDiffView {
         if !self.vim && !self.extend {
             self.visual = false;
         }
-        let anchor = match self.selection {
-            Some(s) if self.visual => s.anchor,
-            _ => row,
-        };
-        self.selection = Some(Selection { pane, anchor, head: row, col });
+        self.selection = Some(match self.selection {
+            Some(s) if self.visual => Selection { pane, head: row, col, ..s },
+            _ => Selection::caret(pane, row, col),
+        });
         self.current = None;
         self.ensure_visible(row as usize);
         cx.notify();
@@ -2125,15 +2156,22 @@ impl FileDiffView {
         cx.notify();
     }
 
+    /// The last column the cursor can stand on in a line of `len` chars: on the last char in
+    /// vim, after it without vim (as in an editor, so Shift+End selects the whole rest).
+    fn last_col(&self, len: usize) -> usize {
+        if self.vim { len.saturating_sub(1) } else { len }
+    }
+
     /// Move the cursor column with `f(chars, col) -> col`; `None` moves to another row
-    /// (w past the end, b before the start).
-    fn move_col(&mut self, f: impl FnOnce(&[char], usize) -> Option<usize>, forward: bool, cx: &mut Context<Self>) {
+    /// (w past the end, b before the start): to its first or last word, or with `edge` to its
+    /// start or end (← and → without vim, like an editor).
+    fn move_col(&mut self, f: impl FnOnce(&[char], usize) -> Option<usize>, forward: bool, edge: bool, cx: &mut Context<Self>) {
         if self.selection.is_none() {
             self.move_cursor(0, cx);
         }
         let Some(sel) = self.selection else { return };
         let chars: Vec<char> = self.cursor_text().unwrap_or("").chars().collect();
-        match f(&chars, (sel.col as usize).min(chars.len().saturating_sub(1))) {
+        match f(&chars, (sel.col as usize).min(self.last_col(chars.len()))) {
             Some(c) => self.set_cursor(sel.head as i64, Some(c as u32), cx),
             None => {
                 // Next/previous row that has a line in this pane: first word / last word.
@@ -2146,7 +2184,9 @@ impl FileDiffView {
                     }
                     if let Some((p, l)) = self.line_at(r as u32, sel.pane) {
                         let chars: Vec<char> = self.line_text(p, l).unwrap_or("").chars().collect();
-                        let col = if forward {
+                        let col = if edge {
+                            if forward { 0 } else { self.last_col(chars.len()) }
+                        } else if forward {
                             chars.iter().position(|c| !c.is_whitespace()).unwrap_or(0)
                         } else {
                             word_start_before(&chars, chars.len()).unwrap_or(0)
@@ -2159,8 +2199,12 @@ impl FileDiffView {
         }
     }
 
-    /// Shift+↑/↓ and friends: move the cursor and extend the line selection.
+    /// Shift+↑/↓ and friends: move the cursor and extend the selection, line-wise in vim
+    /// (char-wise in its `v` mode), char-wise from the cursor column without vim.
     fn extend_selection(&mut self, f: impl FnOnce(&mut Self, &mut Context<Self>), cx: &mut Context<Self>) {
+        if !self.vim {
+            return self.extend_chars(f, cx);
+        }
         if self.selection.is_none() {
             self.move_cursor(0, cx);
         }
@@ -2170,29 +2214,195 @@ impl FileDiffView {
         self.extend = false;
     }
 
-    fn toggle_visual(&mut self, cx: &mut Context<Self>) {
+    /// Shift+←/→ and friends: move the cursor and extend a char-wise selection, starting one
+    /// at the cursor if nothing is selected (a line-wise selection stays line-wise).
+    fn extend_chars(&mut self, f: impl FnOnce(&mut Self, &mut Context<Self>), cx: &mut Context<Self>) {
         if self.selection.is_none() {
             self.move_cursor(0, cx);
         }
-        self.visual = !self.visual;
-        if let Some(sel) = &mut self.selection
-            && !self.visual {
+        let fresh = !self.visual && !self.has_selection();
+        if let Some(sel) = self.selection
+            && (fresh || sel.kind == SelKind::Lines && sel.anchor == sel.head)
+        {
+            let inclusive = self.vim;
+            let col = self.clamp_col(sel.head, sel.col, inclusive);
+            self.selection = Some(Selection { anchor: sel.head, anchor_col: col, col, kind: SelKind::Chars { inclusive }, ..sel });
+        }
+        self.visual = true;
+        self.extend = true;
+        f(self, cx);
+        self.extend = false;
+    }
+
+    /// `col` clamped to the line in `row` of the selection's pane: to its last char, or with
+    /// `inclusive` false to the place after it.
+    fn clamp_col(&self, row: u32, col: u32, inclusive: bool) -> u32 {
+        let pane = self.selection.map_or(0, |s| s.pane);
+        let len = self.line_at(row, pane).and_then(|(p, l)| self.line_text(p, l)).map_or(0, |t| t.chars().count());
+        col.min(if inclusive { len.saturating_sub(1) } else { len } as u32)
+    }
+
+    /// The char-wise selection, its ends clamped to their lines; None if the selection is
+    /// line-wise or empty.
+    fn char_span(&self) -> Option<CharSpan> {
+        let sel = self.selection?;
+        let SelKind::Chars { inclusive } = sel.kind else { return None };
+        let a = (sel.anchor, self.clamp_col(sel.anchor, sel.anchor_col, inclusive));
+        let b = (sel.head, self.clamp_col(sel.head, sel.col, inclusive));
+        Some(CharSpan::between(a, b, inclusive)).filter(|s| !s.is_empty())
+    }
+
+    /// Whether more than the cursor is selected.
+    fn has_selection(&self) -> bool {
+        self.char_span().is_some() || self.selection.is_some_and(|s| s.kind == SelKind::Lines && s.anchor != s.head)
+    }
+
+    /// Vim `V` and `v`: start visual mode of `kind`, switch to it from the other one, or leave
+    /// it when it is the current one.
+    fn toggle_visual(&mut self, kind: SelKind, cx: &mut Context<Self>) {
+        if self.selection.is_none() {
+            self.move_cursor(0, cx);
+        }
+        let keep = self.visual || self.has_selection();
+        let leave = self.visual && self.selection.is_some_and(|s| s.kind == kind);
+        let Some(sel) = &mut self.selection else { return };
+        if leave {
+            *sel = Selection::caret(sel.pane, sel.head, sel.col);
+        } else {
+            if !keep {
                 sel.anchor = sel.head;
+                sel.anchor_col = sel.col;
             }
+            sel.kind = kind;
+        }
+        self.visual = !leave;
         cx.notify();
     }
 
     fn exit_visual(&mut self, cx: &mut Context<Self>) {
         // Nothing selected: Esc goes on to the workspace (it closes a running tour).
-        if !self.visual && self.selection.is_none_or(|s| s.anchor == s.head) {
+        if !self.visual && !self.has_selection() {
             cx.propagate();
             return;
         }
         self.visual = false;
         if let Some(sel) = &mut self.selection {
-            sel.anchor = sel.head;
+            *sel = Selection::caret(sel.pane, sel.head, sel.col);
         }
         cx.notify();
+    }
+
+    /// Vim `o` in visual mode: the cursor goes to the other end of the selection.
+    fn swap_ends(&mut self, cx: &mut Context<Self>) {
+        let Some(sel) = self.selection.as_mut().filter(|_| self.visual) else { return };
+        (sel.anchor, sel.head) = (sel.head, sel.anchor);
+        (sel.anchor_col, sel.col) = (sel.col, sel.anchor_col);
+        let row = sel.head as usize;
+        self.ensure_visible(row);
+        cx.notify();
+    }
+
+    /// Vim `y`: copy the selection (the cursor line without one), leave visual mode and put
+    /// the cursor at the start of what was copied.
+    fn yank(&mut self, cx: &mut Context<Self>) {
+        self.copy_selection(cx);
+        if let (Some(span), Some(sel)) = (self.char_span(), self.selection.as_mut()) {
+            (sel.head, sel.col) = span.start;
+        } else if let Some(sel) = self.selection.as_mut() {
+            sel.head = sel.head.min(sel.anchor);
+        }
+        self.exit_visual(cx);
+    }
+
+    /// Ctrl+A: select all of the cursor's pane.
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        let Some(last) = self.align.rows.len().checked_sub(1) else { return };
+        if self.selection.is_none() {
+            self.move_cursor(0, cx);
+        }
+        let Some(sel) = self.selection else { return };
+        let inclusive = self.vim;
+        let col = self.clamp_col(last as u32, u32::MAX, inclusive);
+        self.selection = Some(Selection { anchor: 0, anchor_col: 0, head: last as u32, col, kind: SelKind::Chars { inclusive }, ..sel });
+        self.visual = true;
+        cx.notify();
+    }
+
+    /// Lines around the cursor a bracket text object looks at, each way.
+    const OBJECT_LINES: u32 = 2000;
+
+    /// Text object `key` (`w`, `(`, `"`, …; `around`: vim's `a`, else `i`) at the cursor: its
+    /// file pane and its first and last char (line, char index), both inclusive.
+    fn text_object(&self, key: char, around: bool) -> Option<(usize, Pos, Pos)> {
+        let obj = Object::from_key(key)?;
+        let sel = self.selection?;
+        let (p, line) = self.line_at(sel.head, sel.pane)?;
+        let count = self.model.as_ref()?.files.get(p)?.line_count();
+        let (first, end) = if obj.multi_line() {
+            (line.saturating_sub(Self::OBJECT_LINES), line.saturating_add(Self::OBJECT_LINES + 1).min(count))
+        } else {
+            (line, line + 1)
+        };
+        let lines: Vec<Vec<char>> = (first..end).map(|l| self.line_text(p, l).unwrap_or("").chars().collect()).collect();
+        let rel = |row: u32, col: u32| {
+            let (q, l) = self.line_at(row, sel.pane)?;
+            (q == p && (first..end).contains(&l)).then(|| Pos::new((l - first) as usize, col as usize))
+        };
+        // The current visual selection, so that `i)` again takes the enclosing pair.
+        let current = self
+            .char_span()
+            .filter(|_| self.visual && sel.kind == SelKind::Chars { inclusive: true })
+            .and_then(|sp| Some((rel(sp.start.0, sp.start.1)?, rel(sp.end.0, sp.end.1.saturating_sub(1))?)));
+        let cursor = Pos::new((line - first) as usize, sel.col as usize);
+        let (s, e) = text_select::find(&lines, cursor, obj, around, current)?;
+        let abs = |q: Pos| Pos::new(q.line + first as usize, q.col);
+        Some((p, abs(s), abs(e)))
+    }
+
+    /// Display row of `line` of file pane `pane`, opening a fold that hides it.
+    fn unfolded_row(&mut self, pane: usize, line: u32) -> u32 {
+        let row = self.display_row_for_line(pane, line);
+        if matches!(self.align.rows.get(row).map(|r| r.kind), Some(RowKind::Fold(_))) {
+            self.expand_fold_row(row);
+        }
+        self.display_row_for_line(pane, line) as u32
+    }
+
+    /// Vim visual mode `iw`, `a(` and the other text objects: select the object at the cursor.
+    fn select_object(&mut self, key: char, around: bool, cx: &mut Context<Self>) {
+        if self.selection.is_none() {
+            self.move_cursor(0, cx);
+        }
+        let Some((p, s, e)) = self.text_object(key, around) else { return };
+        let Some(sel) = self.selection else { return };
+        self.unfolded_row(p, s.line as u32);
+        let end = self.unfolded_row(p, e.line as u32);
+        let start = self.unfolded_row(p, s.line as u32);
+        self.selection = Some(Selection {
+            anchor: start,
+            anchor_col: s.col as u32,
+            head: end,
+            col: e.col as u32,
+            kind: SelKind::Chars { inclusive: true },
+            ..sel
+        });
+        self.visual = true;
+        self.current = None;
+        self.ensure_visible(end as usize);
+        cx.notify();
+    }
+
+    /// Vim `yiw`, `ya(` …: copy the text object at the cursor, which goes to its start.
+    fn yank_object(&mut self, key: char, around: bool, cx: &mut Context<Self>) {
+        if self.selection.is_none() {
+            self.move_cursor(0, cx);
+        }
+        let Some((p, s, e)) = self.text_object(key, around) else { return };
+        let lines: Vec<Option<&str>> = (s.line..=e.line).map(|l| self.line_text(p, l as u32)).collect();
+        let text = text_select::chars_text(&lines, s.col, e.col + 1);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let row = self.display_row_for_line(p, s.line as u32);
+        self.set_cursor(row as i64, Some(s.col as u32), cx);
     }
 
     /// Vim Ctrl+W h/l/w: move the cursor to another pane. `to(pane, panes)` gives the new
@@ -2444,7 +2654,7 @@ impl FileDiffView {
         let pane = if self.is_unified() { 0 } else { m.pane };
         self.visual = false;
         self.current = None;
-        self.selection = Some(Selection { pane, anchor: row as u32, head: row as u32, col: col as u32 });
+        self.selection = Some(Selection::caret(pane, row as u32, col as u32));
         let vis = self.metrics.get().visible_rows();
         let top = self.row_top(row);
         if top < self.scroll_y || top + 1.0 > self.scroll_y + vis {
@@ -2619,8 +2829,12 @@ impl FileDiffView {
         }
     }
 
-    /// The text of the selected lines (the cursor line without a selection).
+    /// The selected text: exactly the selected characters, or the selected lines (the cursor
+    /// line without a selection).
     pub fn selection_text(&self) -> Option<String> {
+        if let Some(span) = self.char_span() {
+            return Some(self.span_text(span));
+        }
         let (Some(sel), Some(model)) = (self.selection, &self.model) else { return None };
         let mut out = String::new();
         for r in sel.rows() {
@@ -2651,6 +2865,49 @@ impl FileDiffView {
             }
         }
         Some(out)
+    }
+
+    /// The text of a char-wise selection in the selection's pane: filler rows add nothing, a
+    /// fold adds the lines it hides.
+    fn span_text(&self, span: CharSpan) -> String {
+        let pane = self.selection.map_or(0, |s| s.pane);
+        let mut lines: Vec<Option<&str>> = Vec::new();
+        for r in span.start.0..=span.end.0 {
+            let Some(row) = self.align.rows.get(r as usize) else { break };
+            if let RowKind::Fold(n) = row.kind {
+                let side = if self.is_unified() { usize::from(row.lines[1].is_some()) } else { pane };
+                match row.lines.get(side).copied().flatten() {
+                    Some(l) => lines.extend((l..l + n).map(|i| self.line_text(side, i))),
+                    None => lines.push(None),
+                }
+                continue;
+            }
+            lines.push(self.line_at(r, pane).and_then(|(p, l)| self.line_text(p, l)));
+        }
+        text_select::chars_text(&lines, span.start.1 as usize, span.end.1 as usize)
+    }
+
+    /// Display row and char column under visual line `v` and `x` (from the text start of the
+    /// selection pane `pane`). `after`: a column right of a char's middle or past the line's
+    /// end counts as the place after it (for an editor's drag selection).
+    fn pos_at(&self, pane: usize, v: f32, x: f32, after: bool) -> (u32, u32) {
+        let m = self.metrics.get();
+        let ri = self.row_at(v).min(self.align.rows.len().saturating_sub(1));
+        let seg = (v - self.row_top(ri)).floor().max(0.0) as usize;
+        let cw = m.char_w.max(1.0);
+        let fcol = match self.wrap() {
+            Some(w) => seg as f32 * w.cols as f32 + (x / cw).max(0.0),
+            None => ((x + self.scroll_x) / cw).max(0.0),
+        };
+        let dcol = if after { fcol.round() } else { fcol } as usize;
+        let col = self.line_at(ri as u32, pane).and_then(|(fp, l)| self.line_text(fp, l)).map_or(0, |t| {
+            if after && dcol >= line_width(t, self.tab_width) as usize {
+                t.chars().count()
+            } else {
+                col_to_char(t, dcol, self.tab_width)
+            }
+        });
+        (ri as u32, col as u32)
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2702,21 +2959,42 @@ impl FileDiffView {
                     self.expand_fold(ri, cx);
                     return;
                 }
-            // Cursor column from the click: wrapped segment and x position.
-            let seg = (v - self.row_top(ri)).floor().max(0.0) as usize;
-            let dcol = match self.wrap() {
-                Some(w) => seg * w.cols + (x / m.char_w.max(1.0)).max(0.0) as usize,
-                None => ((x + self.scroll_x) / m.char_w.max(1.0)).max(0.0) as usize,
-            };
-            let col = self.line_at(row, pane).map_or(0, |(fp, l)| self.line_text(fp, l).map_or(0, |t| col_to_char(t, dcol, self.tab_width) as u32));
+            // Cursor column from the click: wrapped segment and x position. A press in the text
+            // selects characters, one in the line numbers whole lines.
+            let (_, col) = self.pos_at(pane, v, x, false);
+            let in_text = x >= 0.0;
+            self.drag_chars = in_text;
+            let inclusive = self.vim;
             if ev.modifiers.shift {
-                if let Some(sel) = &mut self.selection {
+                if let Some(mut sel) = self.selection {
+                    if in_text && sel.kind == SelKind::Lines && sel.anchor == sel.head {
+                        sel.anchor_col = self.clamp_col(sel.head, sel.col, inclusive);
+                        sel.kind = SelKind::Chars { inclusive };
+                    }
                     sel.head = row;
-                    sel.col = col;
+                    sel.col = if in_text && !inclusive { self.pos_at(pane, v, x, true).1 } else { col };
+                    self.selection = Some(sel);
+                    self.visual = true;
+                    self.selecting = true;
                 }
+            } else if in_text && ev.click_count >= 2 {
+                // Double click: the word; triple click: the line.
+                self.visual = true;
+                let chars: Vec<char> = self.line_at(row, pane).and_then(|(p, l)| self.line_text(p, l)).unwrap_or("").chars().collect();
+                let word = text_select::find(&[chars], Pos::new(0, col as usize), Object::Word, false, None);
+                self.selection = Some(match word {
+                    Some((s, e)) if ev.click_count == 2 => Selection {
+                        anchor_col: s.col as u32,
+                        col: (e.col + usize::from(!inclusive)) as u32,
+                        kind: SelKind::Chars { inclusive },
+                        ..Selection::caret(pane, row, 0)
+                    },
+                    _ => Selection::caret(pane, row, col),
+                });
+                self.selecting = false;
             } else {
                 self.visual = false;
-                self.selection = Some(Selection { pane, anchor: row, head: row, col });
+                self.selection = Some(Selection::caret(pane, row, col));
                 // Ctrl+click (Cmd+click on macOS): go to the definition of the clicked name.
                 let goto = ev.modifiers.secondary(cx);
                 self.selecting = !goto;
@@ -2749,15 +3027,30 @@ impl FileDiffView {
         }
         if self.overview_drag {
             self.scroll_to_overview(ev.position.y, cx);
-        } else if self.selecting {
+        } else if self.selecting
+            && let Some(mut sel) = self.selection
+        {
             let m = self.metrics.get();
             let y = f32::from(ev.position.y) - f32::from(m.bounds.origin.y);
-            let row = self.row_at(self.scroll_y + y / m.row_h.max(1.0)) as u32;
-            if let Some(sel) = &mut self.selection
-                && sel.head != row {
-                    sel.head = row;
-                    cx.notify();
+            let v = self.scroll_y + y / m.row_h.max(1.0);
+            let x = f32::from(ev.position.x) - m.pane_x(if self.is_unified() { 0 } else { sel.pane }) - m.gutter_w;
+            if self.drag_chars {
+                let inclusive = self.vim;
+                let (row, col) = self.pos_at(sel.pane, v, x, !inclusive);
+                if sel.kind == SelKind::Lines && (row, col) != (sel.head, sel.col) {
+                    sel.anchor_col = self.clamp_col(sel.anchor, sel.col, inclusive);
+                    sel.kind = SelKind::Chars { inclusive };
+                    // In vim a drag starts visual mode, as there.
+                    self.visual |= inclusive;
                 }
+                (sel.head, sel.col) = (row, col);
+            } else {
+                sel.head = self.row_at(v).min(self.align.rows.len().saturating_sub(1)) as u32;
+            }
+            if self.selection != Some(sel) {
+                self.selection = Some(sel);
+                cx.notify();
+            }
         }
     }
 
@@ -3126,6 +3419,8 @@ impl Render for FileDiffView {
             scroll_x: self.scroll_x,
             current: self.current.and_then(|c| self.spans.get(c).copied()),
             selection: self.selection,
+            char_sel: self.char_span(),
+            caret_past_end: !self.vim,
             colors,
             font: font(font_family),
             font_size,
@@ -3187,6 +3482,9 @@ impl Render for FileDiffView {
                 }
                 if super::review::focus_mode(cx) {
                     k.add("focusmode");
+                }
+                if self.visual {
+                    k.add("visual");
                 }
                 k
             })
@@ -3259,7 +3557,34 @@ impl Render for FileDiffView {
             .on_action(cx.listener(|this, _: &CursorTop, _, cx| this.set_cursor(0, None, cx)))
             .on_action(cx.listener(|this, _: &CursorBottom, _, cx| this.set_cursor(i64::MAX / 2, None, cx)))
             .on_action(cx.listener(|this, _: &CenterCursor, _, cx| this.center_cursor(cx)))
-            .on_action(cx.listener(|this, _: &ToggleVisual, _, cx| this.toggle_visual(cx)))
+            .on_action(cx.listener(|this, _: &ToggleVisual, _, cx| this.toggle_visual(SelKind::Lines, cx)))
+            .on_action(cx.listener(|this, _: &ToggleVisualChars, _, cx| this.toggle_visual(SelKind::Chars { inclusive: true }, cx)))
+            .on_action(cx.listener(|this, _: &SwapSelectionEnds, _, cx| this.swap_ends(cx)))
+            .on_action(cx.listener(|this, a: &SelectObject, _, cx| this.select_object(a.key, a.around, cx)))
+            .on_action(cx.listener(|this, a: &YankObject, _, cx| this.yank_object(a.key, a.around, cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &SelectLeft, _, cx| {
+                this.extend_chars(|t, cx| t.move_col(|_, i| i.checked_sub(1), false, true, cx), cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectRight, _, cx| {
+                this.extend_chars(|t, cx| t.move_col(|c, i| (i < c.len()).then_some(i + 1), true, true, cx), cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectWordLeft, _, cx| this.extend_chars(|t, cx| t.move_col(word_start_before, false, true, cx), cx)))
+            .on_action(cx.listener(|this, _: &SelectWordRight, _, cx| this.extend_chars(|t, cx| t.move_col(word_end_before, true, true, cx), cx)))
+            .on_action(cx.listener(|this, _: &SelectLineStart, _, cx| {
+                this.extend_chars(|t, cx| t.move_col(|c, _| Some(c.iter().position(|ch| !ch.is_whitespace()).unwrap_or(0)), false, false, cx), cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectLineEnd, _, cx| this.extend_chars(|t, cx| t.move_col(|c, _| Some(c.len()), true, false, cx), cx)))
+            .on_action(cx.listener(|this, _: &SelectTop, _, cx| this.extend_chars(|t, cx| t.set_cursor(0, Some(0), cx), cx)))
+            .on_action(cx.listener(|this, _: &SelectBottom, _, cx| {
+                this.extend_chars(
+                    |t, cx| {
+                        t.set_cursor(i64::MAX / 2, Some(0), cx);
+                        t.move_col(|c, _| Some(c.len()), true, false, cx);
+                    },
+                    cx,
+                )
+            }))
             .on_action(cx.listener(|this, _: &ExtendDown, _, cx| this.extend_selection(|t, cx| t.move_cursor(1, cx), cx)))
             .on_action(cx.listener(|this, _: &ExtendUp, _, cx| this.extend_selection(|t, cx| t.move_cursor(-1, cx), cx)))
             .on_action(cx.listener(|this, _: &ExtendPageDown, _, cx| {
@@ -3271,22 +3596,33 @@ impl Render for FileDiffView {
                 this.extend_selection(|t, cx| t.scroll_cursor(-v, cx), cx)
             }))
             .on_action(cx.listener(|this, _: &ExitVisual, _, cx| this.exit_visual(cx)))
-            .on_action(cx.listener(|this, _: &Yank, _, cx| {
-                this.copy_selection(cx);
-                this.exit_visual(cx);
+            .on_action(cx.listener(|this, _: &Yank, _, cx| this.yank(cx)))
+            // Without vim the cursor can stand after a line's last char, and ← / → go on to the
+            // previous line's end and the next line's start, as in an editor.
+            .on_action(cx.listener(|this, _: &CursorLeft, _, cx| {
+                let vim = this.vim;
+                this.move_col(move |_, i| if vim { Some(i.saturating_sub(1)) } else { i.checked_sub(1) }, false, !vim, cx)
             }))
-            .on_action(cx.listener(|this, _: &CursorLeft, _, cx| this.move_col(|_, i| Some(i.saturating_sub(1)), false, cx)))
             .on_action(cx.listener(|this, _: &CursorRight, _, cx| {
-                this.move_col(|c, i| Some((i + 1).min(c.len().saturating_sub(1))), true, cx)
+                let vim = this.vim;
+                this.move_col(
+                    move |c, i| if vim { Some((i + 1).min(c.len().saturating_sub(1))) } else { (i < c.len()).then_some(i + 1) },
+                    true,
+                    !vim,
+                    cx,
+                )
             }))
-            .on_action(cx.listener(|this, _: &LineStart, _, cx| this.move_col(|_, _| Some(0), false, cx)))
+            .on_action(cx.listener(|this, _: &LineStart, _, cx| this.move_col(|_, _| Some(0), false, false, cx)))
             .on_action(cx.listener(|this, _: &LineFirstChar, _, cx| {
-                this.move_col(|c, _| Some(c.iter().position(|ch| !ch.is_whitespace()).unwrap_or(0)), false, cx)
+                this.move_col(|c, _| Some(c.iter().position(|ch| !ch.is_whitespace()).unwrap_or(0)), false, false, cx)
             }))
-            .on_action(cx.listener(|this, _: &LineEnd, _, cx| this.move_col(|c, _| Some(c.len().saturating_sub(1)), true, cx)))
-            .on_action(cx.listener(|this, _: &WordNext, _, cx| this.move_col(word_start_after, true, cx)))
-            .on_action(cx.listener(|this, _: &WordPrev, _, cx| this.move_col(word_start_before, false, cx)))
-            .on_action(cx.listener(|this, _: &WordEnd, _, cx| this.move_col(word_end_after, true, cx)))
+            .on_action(cx.listener(|this, _: &LineEnd, _, cx| {
+                let vim = this.vim;
+                this.move_col(move |c, _| Some(if vim { c.len().saturating_sub(1) } else { c.len() }), true, false, cx)
+            }))
+            .on_action(cx.listener(|this, _: &WordNext, _, cx| this.move_col(word_start_after, true, false, cx)))
+            .on_action(cx.listener(|this, _: &WordPrev, _, cx| this.move_col(word_start_before, false, false, cx)))
+            .on_action(cx.listener(|this, _: &WordEnd, _, cx| this.move_col(word_end_after, true, false, cx)))
             .on_action(cx.listener(|this, _: &PaneLeft, window, cx| this.switch_pane(|p, _| p.checked_sub(1), window, cx)))
             .on_action(cx.listener(|this, _: &PaneRight, window, cx| this.switch_pane(|p, n| Some((p + 1).min(n - 1)), window, cx)))
             .on_action(cx.listener(|this, _: &PaneNext, window, cx| this.switch_pane(|p, n| (p + 1 < n).then_some(p + 1), window, cx)))
@@ -3381,6 +3717,10 @@ struct PaintState {
     scroll_x: f32,
     current: Option<Span>,
     selection: Option<Selection>,
+    /// A char-wise selection (in the pane of `selection`); its rows get no row highlight.
+    char_sel: Option<CharSpan>,
+    /// The cursor may stand after a line's last char (without vim).
+    caret_past_end: bool,
     colors: DiffColors,
     font: Font,
     font_size: Pixels,
@@ -3600,7 +3940,7 @@ impl PaintState {
             if let RowKind::Fold(n) = row.kind {
                 let b = row_bounds(f32::from(bounds.origin.x), width - OVERVIEW_W);
                 window.paint_quad(fill(b, c.fold_bg));
-                if cursor_here.is_some() {
+                if cursor_here.is_some() || self.char_sel.is_some_and(|sp| sp.on_row(ri as u32).is_some()) {
                     window.paint_quad(fill(b, c.selection));
                 }
                 let label = format!("⋯  {n} unchanged lines  ⋯");
@@ -3639,7 +3979,7 @@ impl PaintState {
                 if let Some(bg) = c.cell_bg(row.kind, true, side, 2) {
                     window.paint_quad(fill(row_bounds(x0, pane_w), bg));
                 }
-                if self.selection.is_some_and(|sel| sel.rows().contains(&(ri as u32))) {
+                if self.char_sel.is_none() && self.selection.is_some_and(|sel| sel.rows().contains(&(ri as u32))) {
                     window.paint_quad(fill(row_bounds(x0, pane_w), c.selection));
                 }
                 if lane_w == 0.0 && row.lines.iter().enumerate().any(|(p, l)| l.is_some_and(|l| marked(p, l))) {
@@ -3679,7 +4019,8 @@ impl PaintState {
                     _ => Vec::new(),
                 };
                 let cursor_col = cursor_here.map(|c| c.2);
-                self.paint_text(&model, side, line, &ranges, x0 + gutter_w, y, &text, cursor_col, c.strong_for(row.kind, side, 2), window, cx);
+                let selected = self.char_sel.and_then(|sp| sp.on_row(ri as u32));
+                self.paint_text(&model, side, line, &ranges, x0 + gutter_w, y, &text, cursor_col, selected, c.strong_for(row.kind, side, 2), window, cx);
                 self.paint_dim(side, line, x0 + gutter_w, pane_w - gutter_w, y, h, window);
                 ri += 1;
                 continue;
@@ -3695,7 +4036,7 @@ impl PaintState {
                     window.paint_quad(fill(row_bounds(px0, pane_w), bg));
                 }
                 if let Some(sel) = self.selection
-                    && sel.pane == pane && sel.rows().contains(&(ri as u32)) {
+                    && self.char_sel.is_none() && sel.pane == pane && sel.rows().contains(&(ri as u32)) {
                         window.paint_quad(fill(row_bounds(px0, pane_w), c.selection));
                     }
                 let cursor_col = cursor_here.filter(|c| c.1 == pane).map(|c| c.2);
@@ -3721,7 +4062,8 @@ impl PaintState {
                 paint_num(window, cx, self.real_num(pane, line), px0 + lane_w + num_w - char_w, y, if is_marked { c.accent } else { c.muted_fg });
                 self.paint_state_lane(pane, line, px0 + gutter_w, y, h, char_w, window);
                 let ranges: &[Range<usize>] = inline.as_ref().map(|r| r[pane].as_slice()).unwrap_or(&[]);
-                self.paint_text(&model, pane, line, ranges, px0 + gutter_w, y, &text, cursor_col, c.strong_for(row.kind, pane, panes), window, cx);
+                let selected = self.char_sel.filter(|_| self.selection.is_some_and(|s| s.pane == pane)).and_then(|sp| sp.on_row(ri as u32));
+                self.paint_text(&model, pane, line, ranges, px0 + gutter_w, y, &text, cursor_col, selected, c.strong_for(row.kind, pane, panes), window, cx);
                 self.paint_dim(pane, line, px0 + gutter_w, pane_w - gutter_w, y, h, window);
             }
 
@@ -4030,8 +4372,10 @@ impl PaintState {
         window.paint_quad(fill(Bounds::new(point(px(x), px(y)), size(px(g.char_w.max(2.0)), px(g.row_h))), color));
     }
 
-    /// Paint one line of `pane` with syntax colors, intra-line and search highlights and the
-    /// cursor, clipped to the text column; wrapped over several visual lines when wrapping.
+    /// Paint one line of `pane` with syntax colors, intra-line and search highlights, the
+    /// selected chars (`selected`: start, end and whether the line break is selected too, see
+    /// [`CharSpan::on_row`]) and the cursor, clipped to the text column; wrapped over several
+    /// visual lines when wrapping.
     #[allow(clippy::too_many_arguments)]
     fn paint_text(
         &self,
@@ -4043,6 +4387,7 @@ impl PaintState {
         y: f32,
         g: &TextGeom,
         cursor_col: Option<u32>,
+        selected: Option<(usize, usize, bool)>,
         strong: Hsla,
         window: &mut Window,
         cx: &mut App,
@@ -4077,6 +4422,15 @@ impl PaintState {
                 };
                 for h in &dl.highlights {
                     quad(window, h, strong);
+                }
+                if let Some((s, e, eol)) = selected {
+                    let n = text.chars().count();
+                    let ds = char_to_col(text, s.min(n), self.tab_width);
+                    let de = char_to_col(text, e.min(n), self.tab_width) + usize::from(eol);
+                    let (a, b) = (ds.max(col_start), de.min(col_start + cols));
+                    if a < b {
+                        quad(window, &((a - col_start)..(b - col_start)), self.colors.selection);
+                    }
                 }
                 if let Some((marks, colors)) = &self.ident_marks {
                     let b = text.as_bytes();
@@ -4136,7 +4490,8 @@ impl PaintState {
             });
         }
         if let Some(col) = cursor_col {
-            let col = (col as usize).min(text.chars().count().saturating_sub(1));
+            let n = text.chars().count();
+            let col = (col as usize).min(if self.caret_past_end { n } else { n.saturating_sub(1) });
             self.paint_cursor(tx, y, g, char_to_col(text, col, self.tab_width), window);
         }
     }
@@ -4234,11 +4589,16 @@ mod ui_tests {
     }
 
     fn setup_with(cx: &mut TestAppContext, vim: bool) -> (Entity<FileDiffView>, &mut gpui::VisualTestContext) {
-        let dir = std::env::temp_dir().join(format!("fastdiff-ui-test-{}-{vim}", std::process::id()));
+        setup_files(cx, vim, "", LEFT, RIGHT)
+    }
+
+    /// A view of two files with these texts; `name` keeps the files of tests apart.
+    fn setup_files<'a>(cx: &'a mut TestAppContext, vim: bool, name: &str, left: &str, right: &str) -> (Entity<FileDiffView>, &'a mut gpui::VisualTestContext) {
+        let dir = std::env::temp_dir().join(format!("fastdiff-ui-test-{}-{vim}{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (dir.join("left.txt"), dir.join("right.txt"));
-        std::fs::write(&a, LEFT).unwrap();
-        std::fs::write(&b, RIGHT).unwrap();
+        std::fs::write(&a, left).unwrap();
+        std::fs::write(&b, right).unwrap();
         crate::ui::test_app(cx, move |s| {
             s.vim_mode = vim;
             s.fold_unchanged = false;
@@ -4334,16 +4694,109 @@ mod ui_tests {
         cx.simulate_keystrokes("down ctrl-right");
         assert_eq!(cursor(&view, cx), (1, 2, 4));
         cx.simulate_keystrokes("end");
-        assert_eq!(cursor(&view, cx), (1, 2, 6));
+        assert_eq!(cursor(&view, cx), (1, 2, 7), "after the last char, as in an editor");
         // Letters are not vim keys here.
         cx.simulate_keystrokes("j");
-        assert_eq!(cursor(&view, cx), (1, 2, 6));
+        assert_eq!(cursor(&view, cx), (1, 2, 7));
         cx.simulate_keystrokes("shift-up shift-up");
         let sel = cx.update(|_, cx| view.read(cx).selection.unwrap());
         assert_eq!((sel.anchor, sel.head), (2, 0), "Shift+↑ selects lines");
         cx.simulate_keystrokes("down");
         let sel = cx.update(|_, cx| view.read(cx).selection.unwrap());
         assert_eq!((sel.anchor, sel.head), (1, 1), "a plain move drops the selection");
+    }
+
+    /// What the last copy put on the clipboard.
+    fn clipboard(cx: &mut gpui::VisualTestContext) -> String {
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default().to_string())
+    }
+
+    fn selected(view: &Entity<FileDiffView>, cx: &mut gpui::VisualTestContext) -> Option<String> {
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            v.has_selection().then(|| v.selection_text()).flatten()
+        })
+    }
+
+    #[gpui::test]
+    fn select_chars_without_vim(cx: &mut TestAppContext) {
+        let (view, cx) = setup_with(cx, false);
+        assert_eq!(cursor(&view, cx), (1, 1, 0), "on 'foo BAR'");
+        cx.simulate_keystrokes("shift-right shift-right shift-right ctrl-c");
+        assert_eq!(clipboard(cx), "foo", "three chars");
+        cx.simulate_keystrokes("right");
+        assert_eq!(selected(&view, cx), None, "a plain move clears the selection");
+        assert_eq!(cursor(&view, cx), (1, 1, 4));
+
+        cx.simulate_keystrokes("home ctrl-shift-right");
+        assert_eq!(selected(&view, cx).as_deref(), Some("foo"), "Ctrl+Shift+→ selects a word");
+        cx.simulate_keystrokes("ctrl-shift-right");
+        assert_eq!(selected(&view, cx).as_deref(), Some("foo BAR"));
+        cx.simulate_keystrokes("shift-left");
+        assert_eq!(selected(&view, cx).as_deref(), Some("foo BA"));
+        cx.simulate_keystrokes("shift-down");
+        assert_eq!(selected(&view, cx).as_deref(), Some("foo BAR\nbaz fo"), "↓ keeps the column");
+        cx.simulate_keystrokes("shift-end ctrl-c");
+        assert_eq!(clipboard(cx), "foo BAR\nbaz foo");
+        // Going back past the start turns the selection around.
+        cx.simulate_keystrokes("escape");
+        assert_eq!(selected(&view, cx), None, "Escape clears it");
+        cx.simulate_keystrokes("home shift-left shift-left");
+        assert_eq!(selected(&view, cx).as_deref(), Some("R\n"), "← goes on at the previous line's end");
+
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        assert_eq!(clipboard(cx).trim_end(), "alpha beta\nfoo BAR\nbaz foo\nqux foo", "all of the cursor's pane");
+
+        // Without a selection Ctrl+C copies the cursor line, as before.
+        cx.simulate_keystrokes("up ctrl-c");
+        assert_eq!(clipboard(cx), "baz foo\n");
+    }
+
+    #[gpui::test]
+    fn vim_visual_chars_and_text_objects(cx: &mut TestAppContext) {
+        let (view, cx) = setup(cx);
+        assert_eq!(cursor(&view, cx), (1, 1, 0), "on 'foo BAR'");
+        cx.simulate_keystrokes("w v i w");
+        assert_eq!(selected(&view, cx).as_deref(), Some("BAR"));
+        cx.simulate_keystrokes("y");
+        assert_eq!(clipboard(cx), "BAR", "viw y copies the word");
+        assert_eq!(selected(&view, cx), None, "y ends visual mode");
+        assert_eq!(cursor(&view, cx), (1, 1, 4), "at the start of what was copied");
+
+        // v takes in the char under the cursor; o goes to the other end.
+        cx.simulate_keystrokes("0 v l l");
+        assert_eq!(selected(&view, cx).as_deref(), Some("foo"));
+        cx.simulate_keystrokes("o h");
+        assert_eq!(cursor(&view, cx), (1, 1, 0), "o: the cursor at the start");
+        cx.simulate_keystrokes("j");
+        assert_eq!(selected(&view, cx).as_deref(), Some("o BAR\nb"), "anchor stays at 'o', head on row 2");
+        // V and v switch between line-wise and char-wise.
+        cx.simulate_keystrokes("shift-v y");
+        assert_eq!(clipboard(cx), "foo BAR\nbaz foo\n", "V copies whole lines, as before");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(selected(&view, cx), None);
+    }
+
+    #[gpui::test]
+    fn vim_bracket_objects(cx: &mut TestAppContext) {
+        let left = "call(a, g(b, c), x)\nnext\n";
+        let right = "call(a, g(b, c), d)\nnext\n";
+        let (view, cx) = setup_files(cx, true, "-brackets", left, right);
+        assert_eq!(cursor(&view, cx), (1, 0, 0));
+        cx.simulate_keystrokes("w w w w w w");
+        assert_eq!(cursor(&view, cx), (1, 0, 10), "on 'b'");
+        cx.simulate_keystrokes("v i )");
+        assert_eq!(selected(&view, cx).as_deref(), Some("b, c"), "vi) inside nested parens");
+        cx.simulate_keystrokes("i )");
+        assert_eq!(selected(&view, cx).as_deref(), Some("a, g(b, c), d"), "again: the enclosing pair");
+        cx.simulate_keystrokes("a b y");
+        assert_eq!(clipboard(cx), "(a, g(b, c), d)");
+        cx.simulate_keystrokes("w w w w w");
+        assert_eq!(cursor(&view, cx), (1, 0, 10));
+        cx.simulate_keystrokes("y i (");
+        assert_eq!(clipboard(cx), "b, c", "yi( outside visual mode");
+        cx.simulate_keystrokes("j v i (");
+        assert_eq!(selected(&view, cx).as_deref(), Some("t"), "no pair: the selection stays as it was (the last char, under the cursor)");
     }
 
     #[gpui::test]
