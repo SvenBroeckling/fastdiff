@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use fastdiff_annotations::{Annotation, Change, Filter, Kind, NewAnnotation, Side, Store};
 use gpui::{
-    App, AppContext as _, BorrowAppContext as _, Context, Global, Hsla, ParentElement as _, Styled as _, Task,
+    App, AppContext as _, BorrowAppContext as _, Context, Global, Hsla, InteractiveElement as _, KeyDownEvent, ParentElement as _, Styled as _, Task,
     WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
@@ -335,11 +335,13 @@ pub fn open_add(target: Target, kind: Kind, window: &mut Window, cx: &mut App) {
         let save = save.clone();
         let theme = cx.theme().clone();
         let current = kind.get();
-        // The kind: one button each, Tab reaches them, Space picks.
-        let kinds = h_flex().gap_1().children(ADD_KINDS.into_iter().map(|k| {
+        // The kind: one button each; Alt+1…5 pick it from the keyboard (the text field keeps
+        // the focus: Tab indents there).
+        let kinds = h_flex().gap_1().children(ADD_KINDS.into_iter().enumerate().map(|(i, k)| {
             let kind = kind.clone();
             Button::new(("kind", k as usize))
                 .label(kind_label(k))
+                .tooltip(format!("Alt+{}", i + 1))
                 .small()
                 .ghost()
                 .selected(k == current)
@@ -387,10 +389,25 @@ pub fn open_add(target: Target, kind: Kind, window: &mut Window, cx: &mut App) {
             .child(
                 v_flex()
                     .gap_3()
+                    .capture_key_down({
+                        let kind = kind.clone();
+                        move |ev: &KeyDownEvent, window, cx| {
+                            let m = &ev.keystroke.modifiers;
+                            if !m.alt || m.control || m.shift || m.platform {
+                                return;
+                            }
+                            let pick = ev.keystroke.key.parse::<usize>().ok().and_then(|n| ADD_KINDS.get(n.wrapping_sub(1)));
+                            if let Some(&k) = pick {
+                                kind.set(k);
+                                window.refresh();
+                                cx.stop_propagation();
+                            }
+                        }
+                    })
                     .children(existing)
                     .child(kinds)
                     .child(Textarea::new(&input))
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(where_.clone())),
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(format!("{where_}  ·  Alt+1…5 picks the kind"))),
             )
             .footer(
                 h_flex()

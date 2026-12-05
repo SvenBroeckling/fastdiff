@@ -5044,6 +5044,25 @@ mod ui_tests {
     }
 
     #[gpui::test]
+    fn dialog_kind_by_keyboard(cx: &mut TestAppContext) {
+        let (view, cx) = setup_in(cx, false, "-kindkeys", LEFT, RIGHT, true);
+        // Ctrl+Shift+M on the cursor line (row 1), then Alt+3 while the text field has the focus.
+        cx.simulate_keystrokes("ctrl-shift-m");
+        assert!(dialog_open(cx));
+        cx.simulate_keystrokes("alt-3");
+        type_note(cx, "how it works");
+        // Alt+5, then Alt+2: the last one counts; text typed between stays in the field.
+        cx.simulate_keystrokes("ctrl-shift-m alt-5");
+        cx.simulate_input("maybe ");
+        cx.simulate_keystrokes("alt-2");
+        type_note(cx, "this?");
+        assert_eq!(
+            saved_notes(&view, cx, 1),
+            vec![(2, 2, Kind::Explanation, "how it works".to_string()), (2, 2, Kind::Question, "maybe this?".to_string())]
+        );
+    }
+
+    #[gpui::test]
     fn right_click_adds_a_note_of_a_kind(cx: &mut TestAppContext) {
         let (view, cx) = setup_in(cx, false, "-rclick", LEFT, RIGHT, true);
         let none = gpui::Modifiers::default();
