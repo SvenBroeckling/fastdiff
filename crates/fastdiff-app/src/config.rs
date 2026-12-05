@@ -86,6 +86,31 @@ pub enum CompareBy {
     Size,
 }
 
+/// Which optional columns the file list of a folder or git comparison shows (the name is
+/// always shown). A column also stays away while it is empty for every listed file.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct FileColumns {
+    /// ◆ with the number of notes on the file.
+    pub notes: bool,
+    /// Number of changed files in a folder.
+    pub changed: bool,
+    /// How much of the change was read (review mode).
+    pub coverage: bool,
+    /// Added and removed lines (+/−).
+    pub lines: bool,
+    /// The bar showing the size of the change.
+    pub bar: bool,
+    /// File sizes, one column per side (folder comparisons).
+    pub sizes: bool,
+}
+
+impl Default for FileColumns {
+    fn default() -> Self {
+        Self { notes: true, changed: true, coverage: true, lines: true, bar: true, sizes: true }
+    }
+}
+
 pub const DEFAULT_UI_FONT_SIZE: f32 = 15.0;
 pub const DEFAULT_DIFF_FONT_SIZE: f32 = 13.0;
 
@@ -134,6 +159,8 @@ pub struct Settings {
     pub folder_ignore_eol_ws: bool,
     pub show_identical: bool,
     pub flat_list: bool,
+    /// The optional columns of the file list (all comparisons).
+    pub file_columns: FileColumns,
     /// Glob patterns of names to skip, separated by spaces or commas.
     pub exclude: String,
 
@@ -195,6 +222,7 @@ impl Default for Settings {
             folder_ignore_eol_ws: false,
             show_identical: false,
             flat_list: false,
+            file_columns: FileColumns::default(),
             exclude: fastdiff_tree::NameFilter::default_patterns().join(" "),
             mcp_enabled: false,
             mcp_stdio: true,

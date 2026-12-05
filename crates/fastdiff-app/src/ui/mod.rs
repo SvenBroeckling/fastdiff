@@ -54,7 +54,7 @@ use start::{StartEvent, StartView};
 use tree_view::{TreeEvent, TreeView};
 
 // Icons beyond gpui-kit's default set (the full Lucide catalog would add 7 MB).
-gpui_kit_assets::icon_assets!(ExtraIcons, [BetweenHorizontalStart, Columns2, FoldVertical, Pilcrow, Rows2, Space, TextWrap, ListTree, List, Eye, EyeOff, ChevronsUpDown, ChevronsDownUp, Scale, RefreshCw, CaseSensitive, Search, MessageSquare, MessageSquareText, CircleQuestionMark, TriangleAlert, Lightbulb, Bookmark, Circle, CircleDot, CircleCheck, Flag, ArrowRightLeft, Copy, RadioTower, Pin]);
+gpui_kit_assets::icon_assets!(ExtraIcons, [BetweenHorizontalStart, Columns2, FoldVertical, Pilcrow, Rows2, Space, TextWrap, ListTree, List, Eye, EyeOff, ChevronsUpDown, ChevronsDownUp, Scale, RefreshCw, CaseSensitive, Search, MessageSquare, MessageSquareText, CircleQuestionMark, TriangleAlert, Lightbulb, Bookmark, Circle, CircleDot, CircleCheck, Flag, ArrowRightLeft, Copy, RadioTower, Pin, Columns3Cog]);
 
 struct AppAssets;
 
