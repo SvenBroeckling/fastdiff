@@ -2,7 +2,9 @@
 //! database shared by all fastdiff processes; this module holds it for the app, lists the
 //! notes (Ctrl+Shift+A) and adds them (Ctrl+Shift+M).
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use fastdiff_annotations::{Annotation, Change, Filter, Kind, NewAnnotation, Side, Store};
@@ -11,7 +13,7 @@ use gpui::{
     WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, IndexPath, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Icon, IndexPath, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{InputEvent, Textarea, TextareaState},
@@ -266,14 +268,30 @@ pub struct Target {
     pub existing: Vec<Annotation>,
 }
 
-pub fn open_add(target: Target, window: &mut Window, cx: &mut App) {
+/// The kinds the user picks from when adding a note, in menu order.
+pub const ADD_KINDS: [Kind; 5] = [Kind::Note, Kind::Question, Kind::Explanation, Kind::Issue, Kind::Suggestion];
+
+/// A kind's name for menus and buttons: "Question".
+pub fn kind_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Note => "Note",
+        Kind::Question => "Question",
+        Kind::Explanation => "Explanation",
+        Kind::Issue => "Issue",
+        Kind::Suggestion => "Suggestion",
+    }
+}
+
+/// The add dialog for `target`, with `kind` chosen (the user can pick another one).
+pub fn open_add(target: Target, kind: Kind, window: &mut Window, cx: &mut App) {
     let Some(store) = store(cx) else {
         window.push_notification("The annotation database is not available.", cx);
         return;
     };
-    let input = cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder("Note…  (Ctrl+Enter saves)"));
+    let kind = Rc::new(Cell::new(kind));
+    let input = cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder("Text…  (Ctrl+Enter saves)"));
     let save = {
-        let (input, target, store) = (input.clone(), target.clone(), store.clone());
+        let (input, target, store, kind) = (input.clone(), target.clone(), store.clone(), kind.clone());
         move |cx: &mut App| {
             let body = input.read(cx).value().trim().to_string();
             if body.is_empty() {
@@ -286,7 +304,7 @@ pub fn open_add(target: Target, window: &mut Window, cx: &mut App) {
                 end_line: Some(target.end_line),
                 anchor: target.anchor.clone(),
                 body,
-                kind: Kind::Note,
+                kind: kind.get(),
                 author: "you".into(),
                 topic: None,
                 step: None,
@@ -316,6 +334,21 @@ pub fn open_add(target: Target, window: &mut Window, cx: &mut App) {
     window.open_dialog(cx, move |dialog, _, cx| {
         let save = save.clone();
         let theme = cx.theme().clone();
+        let current = kind.get();
+        // The kind: one button each, Tab reaches them, Space picks.
+        let kinds = h_flex().gap_1().children(ADD_KINDS.into_iter().map(|k| {
+            let kind = kind.clone();
+            Button::new(("kind", k as usize))
+                .label(kind_label(k))
+                .small()
+                .ghost()
+                .selected(k == current)
+                .icon(Icon::empty().path(super::gutter::GutterKind::Note(k).icon()).text_color(kind_color(k, cx)))
+                .on_click(move |_, window, _| {
+                    kind.set(k);
+                    window.refresh();
+                })
+        }));
         let existing = target.existing.iter().map(|a| {
             let (id, store, resolved) = (a.id, store.clone(), a.resolved);
             let store2 = store.clone();
@@ -355,6 +388,7 @@ pub fn open_add(target: Target, window: &mut Window, cx: &mut App) {
                 v_flex()
                     .gap_3()
                     .children(existing)
+                    .child(kinds)
                     .child(Textarea::new(&input))
                     .child(div().text_xs().text_color(theme.muted_foreground).child(where_.clone())),
             )
@@ -364,7 +398,7 @@ pub fn open_add(target: Target, window: &mut Window, cx: &mut App) {
                     .justify_end()
                     .gap_2()
                     .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(Button::new("save").label("Add Note").primary().on_click(move |_, window, cx| {
+                    .child(Button::new("save").label(format!("Add {}", kind_label(current))).primary().on_click(move |_, window, cx| {
                         save(cx);
                         window.close_dialog(cx);
                     })),

@@ -552,6 +552,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Shift+P", "All commands (type to filter)"),
     ("Ctrl+Shift+A", "Annotations of the open comparisons"),
     ("Ctrl+Shift+M", "Annotate the cursor line"),
+    ("Click on an empty icon-lane cell, right click", "Add a note; the right-click menu picks the kind"),
     ("Alt+N / Alt+Shift+N", "Next / previous annotation"),
     ("F2 / Shift+F2", "Next / previous problem in the gutter (else any gutter item)"),
     ("Alt+Enter (vim: g.)", "Gutter items of the cursor line: notes, bookmarks"),
