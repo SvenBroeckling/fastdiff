@@ -2828,6 +2828,22 @@ mod ui_tests {
         assert_eq!(saved(cx), None);
         assert_eq!(cx.update(|_, cx| ws.read(cx).tour_card_pos(cx)), cards::TOUR_DEFAULT);
         assert_eq!(step(cx), Some(0));
+
+        // The buttons still work with the mouse, also with a hand that shakes a little, and
+        // never move the card.
+        let click = |cx: &mut VisualTestContext, selector: &'static str| {
+            let at = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_mouse_down(at, MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_mouse_move(at + gpui::point(px(4.0), px(3.0)), MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_mouse_up(at + gpui::point(px(4.0), px(3.0)), MouseButton::Left, gpui::Modifiers::default());
+            settle(cx);
+        };
+        let place = card(cx).origin;
+        click(cx, "tour-next");
+        assert_eq!((step(cx), card(cx).origin), (Some(1), place));
+        click(cx, "tour-close");
+        assert_eq!(step(cx), None, "× closes the tour");
+        assert_eq!(saved(cx), None);
         call(cx, "delete_annotations", serde_json::json!({ "topic": "card-test" }));
     }
 
