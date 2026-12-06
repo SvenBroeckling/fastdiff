@@ -29,9 +29,21 @@ hidden\" and can show all again. `file` and `line` (and `side`) put the cursor o
 - `show_file` shows one file (in a git repository: its changes against HEAD) at a line.
 - `get_view` tells you what the user is looking at: tab, file, cursor line, selected lines. Call \
 it before you explain \"this\" or \"here\".
-- Showing a comparison that is already open switches to its tab instead of opening another.
+- Showing a comparison that is already open in one of your tabs switches to that tab instead of \
+opening another.
 - `goto` moves the view to a line of a file, to an annotation (by id) or to a bookmark (by \
 name); use it to point at something while you talk about it. `get_view` lists the bookmarks.
+
+Sessions
+- Several agent sessions can share one fastdiff window. The tabs you open are yours: other \
+sessions don't see what they show, and you don't see theirs. `get_view` lists them only as \
+\"another session\". You can use your own tabs and the tabs the user opened. If another \
+session's tab is in front, `goto` and `show_tour` switch to your most recently used tab first.
+- Your tabs show a label for your session: the name of the folder you were started in, or the \
+`label` you pass to `show_diff` or `set_status`. Without a `cwd` argument, relative paths are \
+taken from that folder too.
+- If your connection ends and you connect again from the same folder, your old tabs and your \
+tour are yours again.
 
 Explaining with annotations
 - `add_annotations` puts notes on lines: `file` (absolute, or relative to `cwd`), `line` \
@@ -89,7 +101,8 @@ pub const SET_STATUS: &str = "Tell the user in the fastdiff window what you are 
 before you research for a while (\"Preparing a review of the uncommitted changes\"). fastdiff \
 shows \"<you> is working: <message>\" with the elapsed time until you show your result \
 (`show_diff`, `show_file`, `goto`, `show_tour`, `set_review_guide`), call it with `done: true`, \
-or disconnect. A new message replaces your old one.";
+or disconnect. A new message replaces your old one. `label` names your session, on your tabs \
+and with your status.";
 
 pub const DIFF: &str = "Compute a diff as text. `paths` like the fastdiff command line: two files or \
 folders, git revisions (`HEAD~3`, `main feature`, `main...feature`), or none for the uncommitted \
@@ -100,24 +113,30 @@ you; default: your client and session).";
 pub const SHOW_DIFF: &str = "Open a comparison in the fastdiff window and bring it forward (same \
 `paths` as `diff`). `files` shows only these files or folders of a folder or git comparison \
 (the user can show all again). `file` + `line` (+ `side`) put the cursor on that line. \
-`review: true` turns review mode on for the comparison.";
+`review: true` turns review mode on for the comparison. The tab is yours: a comparison another \
+session has open gets a tab of its own. `label` names your session on your tabs (default: the \
+name of your working directory).";
 
 pub const SHOW_FILE: &str = "Show one file in fastdiff at a line: in a git repository its changes \
 against HEAD, else the file on its own.";
 
 pub const GOTO: &str = "Move the fastdiff window to a place: a `file` and `line` (and `side`), an \
-`annotation` id, or a `bookmark` (name or id). Uses an open comparison that has the file, else \
-shows the file on its own. `new_tab` opens it in a tab of its own.";
+`annotation` id, or a `bookmark` (name or id, from the ones `get_view` lists). Uses one of your \
+tabs or the user's that has the file, else shows the file on its own. `new_tab` opens it in a \
+tab of its own.";
 
 pub const SHOW_TOUR: &str = "Start the tour of a topic in fastdiff: a card on the right shows one \
 note at a time with Back and Next and moves the view to each step's line. Pass `cwd`: tours \
 belong to a project. The notes need steps \
 (`add_annotations` with `tour: true`). Open the comparison with `show_diff` first so the steps \
-show in their diff.";
+show in their diff. The tour runs in your tab (or a tab the user opened) and pauses while \
+another tab is in front. A new tour of yours replaces your previous one.";
 
-pub const GET_VIEW: &str = "What the user is looking at in fastdiff: the tabs, the active \
-comparison, the file and cursor line, the selected lines, a running tour, the bookmarks, and \
-whether review mode is on with the coverage of the active comparison.";
+pub const GET_VIEW: &str = "What the user is looking at in fastdiff: the tabs (yours with your \
+session's `label`, those of other sessions only as \"another session\"), and for the active tab \
+(or, if another session's tab is in front, your most recently used tab) the comparison, the \
+file and cursor line, the selected lines, its tour and whether review mode is on with the \
+coverage. Bookmarks are listed for the folders of the tabs you can see.";
 
 pub const ADD_ANNOTATIONS: &str = "Attach notes to lines of files; fastdiff shows them next to \
 the lines and in its annotation list. Each note: `file`, `line` (1-based), optional `end_line`, \

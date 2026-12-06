@@ -259,7 +259,8 @@ fn server_info() -> ServerInfo {
             json!({"type": "object", "properties": {
                 "message": {"type": "string", "description": "What you are doing, in a few words (\"Preparing a tour of main..feature\")."},
                 "done": {"type": "boolean", "description": "Take your status away (also: an empty message)."},
-                "author": {"type": "string", "description": "Your name, shown with the status (default: your client's name)."}
+                "author": {"type": "string", "description": "Your name, shown with the status (default: your client's name)."},
+                "label": {"type": "string", "description": "A short name for your session, shown with your status and on your tabs (default: the name of your working directory)."}
             }}),
         ),
         tool(
@@ -290,7 +291,8 @@ fn server_info() -> ServerInfo {
                     "file": {"type": "string", "description": "A file of the comparison to show (path inside it, or absolute)."},
                     "line": {"type": "integer", "minimum": 1},
                     "side": {"type": "string", "enum": ["old", "new"]},
-                    "review": {"type": "boolean", "description": "Turn review mode on for this comparison."}
+                    "review": {"type": "boolean", "description": "Turn review mode on for this comparison."},
+                    "label": {"type": "string", "description": "A short name for your session, shown on your tabs (default: the name of your working directory)."}
                 }),
                 &[],
             ),
@@ -549,8 +551,13 @@ fn strings(args: &Value, k: &str) -> Option<Vec<String>> {
     args.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
 }
 
-fn cwd(args: &Value) -> PathBuf {
-    s(args, "cwd").map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+/// The `cwd` argument, else the caller's own working directory (`client`, see
+/// [`Caller::default_cwd`]), else the window's.
+fn cwd(args: &Value, client: Option<&Path>) -> PathBuf {
+    s(args, "cwd")
+        .map(PathBuf::from)
+        .or_else(|| client.map(Path::to_path_buf))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
 }
 
 /// `p` made absolute against `cwd`.
@@ -579,7 +586,8 @@ fn comparison_args(args: &Value) -> Args {
     }
 }
 
-/// A `fastdiff --mcp` connection ended: its agent works no more. Its tabs stay its own.
+/// A `fastdiff --mcp` connection ended: its agent works no more. Its tabs stay its own until a
+/// new connection from the same working directory takes them over.
 fn connection_ended(id: &str, cx: &mut App) {
     agent_status::clear(id, cx);
     in_window(cx, |ws, _, cx| {
@@ -588,10 +596,14 @@ fn connection_ended(id: &str, cx: &mut App) {
     });
 }
 
-/// Who makes a call: the agent's connection or session, and its client's name.
+/// Who makes a call: the agent's connection or session, its client's name and the working
+/// directory its `fastdiff --mcp` bridge sent.
+#[derive(Default)]
 struct Caller {
     client: Option<String>,
     session: Option<String>,
+    /// Only a hint: any process of the user can send one on the socket.
+    cwd: Option<PathBuf>,
 }
 
 impl Caller {
@@ -604,6 +616,25 @@ impl Caller {
     /// name. None for a call without a client (in-process): it sees and uses every tab.
     fn owner(&self) -> Option<String> {
         self.session.clone().or_else(|| self.client.clone())
+    }
+
+    /// The client's working directory as the default `cwd`: only an absolute path to a folder
+    /// that exists, like a `cwd` argument has to be to be of use.
+    fn default_cwd(&self) -> Option<PathBuf> {
+        self.cwd.clone().filter(|d| d.is_absolute() && d.is_dir())
+    }
+
+    /// Tell the window who calls: its label (the `label` argument of `show_diff` and
+    /// `set_status`, else its folder's name) and its folder, where a new connection takes over
+    /// the tabs of an ended one.
+    fn register(&self, args: &Value, name: &str, cx: &mut App) {
+        let Some(owner) = self.owner() else { return };
+        let label = matches!(name, "show_diff" | "set_status").then(|| s(args, "label")).flatten();
+        let (cwd, client) = (self.default_cwd(), self.client.clone());
+        in_window(cx, |ws, _, cx| {
+            ws.update(cx, |w, cx| w.register_client(&owner, client, cwd, label, cx));
+            Ok(())
+        });
     }
 }
 
@@ -621,19 +652,21 @@ fn after_call(name: &str, result: &Result<ToolResult, String>, key: &str, cx: &m
 
 fn handle(call: ToolCall, cx: &mut App) {
     let args = call.arguments.clone();
-    let caller = Caller { client: call.client.clone(), session: call.session.clone() };
+    let caller = Caller { client: call.client.clone(), session: call.session.clone(), cwd: call.client_cwd.clone() };
     let key = caller.key();
     agent_status::touch(&key, cx);
+    caller.register(&args, &call.name, cx);
     match call.name.as_str() {
         name @ ("diff" | "get_review" | "get_review_report" | "set_review_guide") => {
             let name = name.to_string();
             let who = Who::of(&args, call.client.as_deref(), call.session.as_deref());
             let store = annotations::store(cx);
+            let client_cwd = caller.default_cwd();
             flush_reviews(cx);
             // Off the UI thread: a large comparison takes a while.
             let task = cx.background_executor().spawn({
                 let name = name.clone();
-                async move { review_tool(&name, &args, store.as_deref(), &who) }
+                async move { review_tool(&name, &args, store.as_deref(), &who, client_cwd.as_deref()) }
             });
             cx.spawn(async move |cx| {
                 let result = task.await;
@@ -653,13 +686,16 @@ fn handle(call: ToolCall, cx: &mut App) {
 /// the background), as an agent without a connection.
 #[cfg(test)]
 pub(crate) fn call_tool(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult, String> {
-    call_tool_as(name, args, &Caller { client: None, session: None }, cx)
+    call_tool_as(name, args, &Caller::default(), cx)
 }
 
-/// Call a tool as the agent of connection `session` (in tests).
+/// Call a tool as the agent of connection `session`, whose bridge runs in `client_cwd` (in tests).
 #[cfg(test)]
-pub(crate) fn call_tool_for(name: &str, args: &Value, session: &str, cx: &mut App) -> Result<ToolResult, String> {
-    call_tool_as(name, args, &Caller { client: Some("test-agent".into()), session: Some(session.into()) }, cx)
+pub(crate) fn call_tool_for(name: &str, args: &Value, session: &str, client_cwd: Option<&Path>, cx: &mut App) -> Result<ToolResult, String> {
+    let caller = Caller { client: Some("test-agent".into()), session: Some(session.into()), cwd: client_cwd.map(Path::to_path_buf) };
+    // As in `handle`: the window learns who calls first.
+    caller.register(args, name, cx);
+    call_tool_as(name, args, &caller, cx)
 }
 
 /// A connection ended (in tests).
@@ -686,7 +722,8 @@ fn set_status(args: &Value, caller: &Caller, cx: &mut App) -> ToolResult {
         return ToolResult::Ok("Status cleared.".into());
     }
     let agent = Who::of(args, caller.client.as_deref(), caller.session.as_deref()).author;
-    agent_status::set(&key, &agent, &message, cx);
+    let label = in_window(cx, |ws, _, cx| Ok(ws.read(cx).client_label(&key))).and_then(Result::ok).flatten();
+    agent_status::set(&key, &agent, label.as_deref(), &message, cx);
     ToolResult::Ok(format!(
         "fastdiff shows \"{agent} is working: {message}\". It goes away when you show your result \
          (show_diff, show_file, goto, show_tour, set_review_guide) or call set_status with done: true."
@@ -695,32 +732,40 @@ fn set_status(args: &Value, caller: &Caller, cx: &mut App) -> ToolResult {
 
 fn call_tool_inner(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> Result<ToolResult, String> {
     let args = args.clone();
+    let client_cwd = caller.default_cwd();
     if matches!(name, "diff" | "get_review" | "get_review_report" | "set_review_guide") {
         flush_reviews(cx);
-        return review_tool(name, &args, annotations::store(cx).as_deref(), &Who::of(&args, None, None));
+        return review_tool(name, &args, annotations::store(cx).as_deref(), &Who::of(&args, None, None), client_cwd.as_deref());
     }
     // The tools that show something work on the caller's own tabs and the user's.
     let result = in_window(cx, |ws, window, cx| {
         ws.update(cx, |w, _| w.begin_call(caller.owner()));
-        let result = ui_tool(name, &args, ws, window, cx);
+        let result = ui_tool(name, &args, client_cwd.as_deref(), ws, window, cx);
         ws.update(cx, |w, _| w.end_call());
         result
     });
     match result {
-        Some(Err(e)) if e.is_empty() => annotation_call(name, &args, cx),
+        Some(Err(e)) if e.is_empty() => annotation_call(name, &args, client_cwd.as_deref(), cx),
         Some(r) => r,
         None if matches!(name, "show_diff" | "show_file" | "get_view" | "show_tour" | "goto") => Err("No fastdiff window is open.".into()),
-        None => annotation_call(name, &args, cx),
+        None => annotation_call(name, &args, client_cwd.as_deref(), cx),
     }
 }
 
 /// The tools that need the window; an empty error for the others.
-fn ui_tool(name: &str, args: &Value, ws: &gpui::Entity<Workspace>, window: &mut gpui::Window, cx: &mut App) -> Result<ToolResult, String> {
+fn ui_tool(
+    name: &str,
+    args: &Value,
+    client_cwd: Option<&Path>,
+    ws: &gpui::Entity<Workspace>,
+    window: &mut gpui::Window,
+    cx: &mut App,
+) -> Result<ToolResult, String> {
     match name {
-        "show_diff" => show_diff(args, ws, window, cx),
+        "show_diff" => show_diff(args, client_cwd, ws, window, cx),
         "show_file" => {
             let file = s(args, "file").ok_or("file is required")?;
-            let path = abs(&file, &cwd(args));
+            let path = abs(&file, &cwd(args, client_cwd));
             if !path.is_file() {
                 return Err(format!("no such file: {}", path.display()));
             }
@@ -733,17 +778,20 @@ fn ui_tool(name: &str, args: &Value, ws: &gpui::Entity<Workspace>, window: &mut 
             v["review"] = review_view(ws, cx);
             Ok(ToolResult::Json(v))
         }
-        "goto" => goto(args, ws, window, cx),
+        "goto" => goto(args, client_cwd, ws, window, cx),
         "show_tour" => {
             let topic = s(args, "topic").ok_or("topic is required")?;
-            let root = args.get("cwd").map(|_| annotations::project_root(&cwd(args)));
+            let root = args.get("cwd").map(|_| annotations::project_root(&cwd(args, None)));
             let shown = ws.update(cx, |w, cx| {
                 w.focus_target(window, cx);
                 w.start_tour(&topic, root, u(args, "step"), window, cx)
             });
             window.activate_window();
             match shown {
-                Some((i, n)) => Ok(ToolResult::Ok(format!("Showing step {i} of {n} of the tour {topic}."))),
+                Some((i, n, false)) => Ok(ToolResult::Ok(format!("Showing step {i} of {n} of the tour {topic}."))),
+                Some((i, n, true)) => Ok(ToolResult::Ok(format!(
+                    "Showing step {i} of {n} of the tour {topic}. Its tab had a tour of another session, which this one replaced."
+                ))),
                 None => Err(format!("the topic {topic} has no notes with steps; add them with tour: true")),
             }
         }
@@ -761,8 +809,8 @@ fn in_window<R>(
     handle.update(cx, |_, window, cx| f(&ws, window, cx)).ok()
 }
 
-fn show_diff(args: &Value, ws: &gpui::Entity<Workspace>, window: &mut gpui::Window, cx: &mut App) -> Result<ToolResult, String> {
-    let cwd = cwd(args);
+fn show_diff(args: &Value, client_cwd: Option<&Path>, ws: &gpui::Entity<Workspace>, window: &mut gpui::Window, cx: &mut App) -> Result<ToolResult, String> {
+    let cwd = cwd(args, client_cwd);
     let cargs = comparison_args(args);
     let req = cli::resolve_in(&cargs, &cwd).map_err(|e| format!("{e:#}"))?;
     if matches!(req, Request::Start) {
@@ -859,9 +907,9 @@ impl Who {
 }
 
 /// `diff` and the review tools: no window needed.
-fn review_tool(name: &str, args: &Value, store: Option<&Store>, who: &Who) -> Result<ToolResult, String> {
+fn review_tool(name: &str, args: &Value, store: Option<&Store>, who: &Who, client_cwd: Option<&Path>) -> Result<ToolResult, String> {
     let err = |e: anyhow::Error| format!("{e:#}");
-    let cwd = cwd(args);
+    let cwd = cwd(args, client_cwd);
     if name == "diff" {
         let q = DiffQuery {
             paths: strings(args, "paths").unwrap_or_default(),
@@ -928,7 +976,7 @@ fn guide_arg(args: &Value, cmp: &Comparison, cwd: &Path) -> Result<fastdiff_revi
 }
 
 /// `goto`: exactly one of file (+ line, side), annotation or bookmark.
-fn goto(args: &Value, ws: &gpui::Entity<Workspace>, window: &mut gpui::Window, cx: &mut App) -> Result<ToolResult, String> {
+fn goto(args: &Value, client_cwd: Option<&Path>, ws: &gpui::Entity<Workspace>, window: &mut gpui::Window, cx: &mut App) -> Result<ToolResult, String> {
     let new_tab = b(args, "new_tab");
     let given = [args.get("file").is_some(), args.get("annotation").is_some(), args.get("bookmark").is_some()];
     if given.iter().filter(|&&g| g).count() != 1 {
@@ -937,7 +985,7 @@ fn goto(args: &Value, ws: &gpui::Entity<Workspace>, window: &mut gpui::Window, c
     // Its own tab (or the user's) first, never one of another client.
     ws.update(cx, |w, cx| w.focus_target(window, cx));
     let shown = if let Some(file) = s(args, "file") {
-        let path = abs(&file, &cwd(args));
+        let path = abs(&file, &cwd(args, client_cwd));
         if !path.is_file() {
             return Err(format!("no such file: {}", path.display()));
         }
@@ -955,7 +1003,8 @@ fn goto(args: &Value, ws: &gpui::Entity<Workspace>, window: &mut gpui::Window, c
         format!("Showing annotation {id} ({}:{}) in {title}", a.path.display(), a.line)
     } else {
         let want = args.get("bookmark").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default();
-        let all = state::bookmarks(cx).to_vec();
+        // Only the bookmarks get_view shows this caller.
+        let all: Vec<_> = state::bookmarks(cx).iter().filter(|b| ws.read(cx).bookmark_visible(b, cx)).cloned().collect();
         let lower = want.to_lowercase();
         let found = all
             .iter()
@@ -987,9 +1036,9 @@ fn kind(args: &Value) -> Result<Option<Kind>, String> {
     s(args, "kind").map(|k| k.parse::<Kind>().map_err(|e| e.to_string())).transpose()
 }
 
-fn annotation_call(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult, String> {
+fn annotation_call(name: &str, args: &Value, client_cwd: Option<&Path>, cx: &mut App) -> Result<ToolResult, String> {
     let store = annotations::store(cx).ok_or("the annotation database is not available")?;
-    let cwd = cwd(args);
+    let cwd = cwd(args, client_cwd);
     let err = |e: fastdiff_annotations::Error| e.to_string();
     let result = match name {
         "add_annotations" => {
@@ -1189,7 +1238,7 @@ mod tests {
             std::fs::create_dir_all(dir.join(side)).unwrap();
             std::fs::write(dir.join(side).join("x.rs"), format!("{side}\n")).unwrap();
         }
-        let agent = |session: &str| Caller { client: Some("claude-code".into()), session: Some(session.into()) };
+        let agent = |session: &str| Caller { client: Some("claude-code".into()), session: Some(session.into()), cwd: None };
         let call = |cx: &mut gpui::VisualTestContext, name: &str, args: Value, caller: &Caller| {
             let r = std::ops::DerefMut::deref_mut(cx).update(|cx| call_tool_as(name, &args, caller, cx));
             cx.run_until_parked();

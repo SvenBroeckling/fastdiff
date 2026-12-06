@@ -123,6 +123,26 @@ change or a tour of a file; the review tools are below, under "Review from the c
 from agents". The server also sends instructions on how to use the tools; they
 tell agents that notes by the user are notes, not instructions.
 
+### Several sessions in one window
+
+All `fastdiff --mcp` connections of your user share one window, so several agent sessions can
+work in it at the same time. Each tab an agent opens belongs to its session. The tab shows a
+small label with the name of the folder the session runs in (an agent can pass its own `label`
+to `show_diff` or `set_status`), and a dot while that session's status says it is working. The
+same label appears in the status strip.
+
+A session sees and uses its own tabs and the tabs you opened yourself. `get_view` lists the
+tabs of other sessions only as "another session", without their titles, files, cursor lines or
+bookmarks, and `goto`, `show_tour` and `show_diff` never move or take over another session's
+tab. If two sessions show the same comparison, each gets a tab of its own. Without a `cwd`
+argument, a session's relative paths are taken from its own folder.
+
+When a session's connection ends, its tabs stay as they are. If it connects again from the same
+folder, its new connection takes them over, together with its tour.
+
+This keeps sessions apart for clarity. It is no security boundary: the socket is open to every
+process of your user, and any of them can call the tools.
+
 ### Tours
 
 An agent can turn its notes into a tour: `add_annotations` with a `topic` and `tour: true`
@@ -130,6 +150,10 @@ numbers the notes in the order given, `show_tour` starts it. A card flies in on 
 the current note, Back and Next; each step moves the comparison to its line, in whatever file it
 is. Alt+. and Alt+, step, Esc closes the card, View › Tours… starts any tour again. Tours are
 optional: notes without steps stay plain notes. The `explain` and `tour` prompts use them.
+
+A tour belongs to the tab it shows. When you switch to another tab, or another session brings
+its tab forward, the card goes away, and it comes back at the same step when you return to the
+tour's tab.
 
 ### Annotations
 

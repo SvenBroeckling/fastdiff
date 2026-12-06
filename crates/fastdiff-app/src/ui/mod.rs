@@ -203,6 +203,27 @@ impl Render for DraggedTab {
     }
 }
 
+/// An MCP client, as far as the window knows it.
+#[derive(Default)]
+struct Client {
+    /// Its `clientInfo.name`.
+    name: Option<String>,
+    /// The working directory of its `fastdiff --mcp` bridge (checked: an existing folder).
+    cwd: Option<PathBuf>,
+    /// The label it gave itself (`label` of `show_diff` or `set_status`).
+    label: Option<String>,
+}
+
+impl Client {
+    /// Shown on its tabs: its own label, else its folder's name, else its name.
+    fn label(&self) -> Option<String> {
+        self.label
+            .clone()
+            .or_else(|| self.cwd.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()))
+            .or_else(|| self.name.clone())
+    }
+}
+
 /// Whether client `who` (None: the user, or a call without a client) may see and use `tab`:
 /// its own tabs and the user's.
 fn sees(who: Option<&str>, tab: &Tab) -> bool {
@@ -235,8 +256,11 @@ pub struct Workspace {
     acting: Option<String>,
     /// Ticks for tab ids and for when a tab was last used.
     clock: u64,
-    /// The clients whose connection ended; their tabs stay theirs.
+    /// The clients whose connection ended; their tabs stay theirs until a new connection from
+    /// the same folder takes them over.
     ended: std::collections::HashSet<String>,
+    /// What the window knows of the MCP clients that called it, by key.
+    clients: std::collections::HashMap<String, Client>,
     /// The once-a-second repaint of the agent status runs.
     status_clock: bool,
     _subs: Vec<gpui::Subscription>,
@@ -276,6 +300,7 @@ impl Workspace {
             acting: None,
             clock: 0,
             ended: Default::default(),
+            clients: Default::default(),
             status_clock: false,
             _subs: vec![appearance_sub, activation_sub, state_sub],
         };
@@ -444,7 +469,9 @@ impl Workspace {
         let tab = self.stamp(tab, self.tree_owner(tree));
         let ix = match self.tabs.iter().position(|t| t.tree.as_ref() == Some(tree) && t.path.as_ref() == Some(&key)) {
             Some(ix) => {
-                self.tabs[ix] = tab;
+                // The buffer is built again; a tour running in it stays.
+                let tour = self.tabs[ix].tour.take();
+                self.tabs[ix] = Tab { tour, ..tab };
                 ix
             }
             None => {
@@ -589,13 +616,73 @@ impl Workspace {
     pub(crate) fn connection_ended(&mut self, key: &str) {
         if self.tabs.iter().any(|t| t.owner.as_deref() == Some(key)) {
             self.ended.insert(key.to_string());
+        } else {
+            self.clients.remove(key);
         }
     }
 
     /// Whether tabs of client `key` are left from a connection that ended.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn owner_ended(&self, key: &str) -> bool {
         self.ended.contains(key)
+    }
+
+    /// Client `key` makes a call: remember its name, folder and label. A new connection from
+    /// the folder of an ended one takes over that one's tabs and tours (a session that
+    /// reconnected).
+    pub(crate) fn register_client(&mut self, key: &str, name: Option<String>, cwd: Option<PathBuf>, label: Option<String>, cx: &mut Context<Self>) {
+        let new = !self.clients.contains_key(key);
+        let c = self.clients.entry(key.to_string()).or_default();
+        let before = c.label();
+        if name.is_some() {
+            c.name = name;
+        }
+        if cwd.is_some() {
+            c.cwd = cwd;
+        }
+        if label.is_some() {
+            c.label = label;
+        }
+        let mut changed = c.label() != before;
+        if new && let Some(dir) = self.clients.get(key).and_then(|c| c.cwd.clone()) {
+            let orphans: Vec<String> =
+                self.ended.iter().filter(|k| self.clients.get(*k).and_then(|c| c.cwd.as_ref()) == Some(&dir)).cloned().collect();
+            for old in &orphans {
+                for t in &mut self.tabs {
+                    if t.owner.as_deref() == Some(old.as_str()) {
+                        t.owner = Some(key.to_string());
+                    }
+                    if let Some(tour) = t.tour.as_mut().filter(|x| x.owner.as_deref() == Some(old.as_str())) {
+                        tour.owner = Some(key.to_string());
+                    }
+                }
+            }
+            changed |= !orphans.is_empty();
+            self.prune_clients();
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Forget ended clients that own no tab any more.
+    fn prune_clients(&mut self) {
+        let owners: std::collections::HashSet<&str> = self.tabs.iter().filter_map(|t| t.owner.as_deref()).collect();
+        let gone: Vec<String> = self.ended.iter().filter(|k| !owners.contains(k.as_str())).cloned().collect();
+        for k in gone {
+            self.ended.remove(&k);
+            self.clients.remove(&k);
+        }
+    }
+
+    /// The label of client `key`, shown on its tabs and with its status.
+    pub(crate) fn client_label(&self, key: &str) -> Option<String> {
+        self.clients.get(key).and_then(Client::label)
+    }
+
+    /// The label of the client that owns tab `ix`; None for the user's tabs.
+    fn tab_label(&self, ix: usize) -> Option<String> {
+        self.tabs.get(ix).and_then(|t| t.owner.as_deref()).and_then(|o| self.client_label(o))
     }
 
     /// The tour of the active tab.
@@ -618,7 +705,7 @@ impl Workspace {
 
     /// Whether the acting client may see bookmark `b`: one of a comparison it may see, or
     /// under its folders or repository.
-    fn bookmark_visible(&self, b: &Bookmark, cx: &App) -> bool {
+    pub(crate) fn bookmark_visible(&self, b: &Bookmark, cx: &App) -> bool {
         if self.acting.is_none() {
             return true;
         }
@@ -648,7 +735,11 @@ impl Workspace {
             .enumerate()
             .map(|(i, t)| {
                 if sees(self.acting.as_deref(), t) {
-                    serde_json::json!({ "title": t.title.to_string(), "active": i == self.active, "file": t.path })
+                    let mut v = serde_json::json!({ "title": t.title.to_string(), "active": i == self.active, "file": t.path });
+                    if let Some(label) = self.tab_label(i) {
+                        v["label"] = label.into();
+                    }
+                    v
                 } else {
                     serde_json::json!({ "title": "another session", "active": i == self.active, "foreign": true })
                 }
@@ -807,7 +898,8 @@ impl Workspace {
     /// Start the tour of `topic` in project `root` at `step` (1-based; default the first).
     /// Without a root: the project of the target tab's comparison if the tour is there, else
     /// the project of the newest step. The tour belongs to the tab that shows its step; one
-    /// tour per client (the user is one too). Returns (step, steps).
+    /// tour per client (the user is one too). Returns (step, steps, whether it replaced the
+    /// tour of another client in its tab).
     pub fn start_tour(
         &mut self,
         topic: &str,
@@ -815,7 +907,7 @@ impl Workspace {
         step: Option<u32>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(usize, usize, bool)> {
         let root = root.or_else(|| {
             let tree = self.target().and_then(|ix| self.tabs[ix].tree.clone());
             let dirs = tree.map(|t| t.read(cx).note_dirs()).unwrap_or_default();
@@ -843,8 +935,8 @@ impl Workspace {
         let n = steps.len();
         let home = self.target().map(|ix| self.tabs[ix].id);
         let tour = tour::Tour { topic: topic.to_string(), root, steps, index, run: self.tour_runs, owner };
-        self.show_tour_step(tour, home, window, cx);
-        Some((index + 1, n))
+        let replaced = self.show_tour_step(tour, home, window, cx);
+        Some((index + 1, n, replaced))
     }
 
     /// Next / Back in the tour of the active tab.
@@ -872,7 +964,8 @@ impl Workspace {
 
     /// Show the step `tour` is at, and keep the tour in the tab that shows it. The step goes
     /// only to tabs the tour's client may use; if none shows it, the tour stays in tab `home`.
-    fn show_tour_step(&mut self, tour: tour::Tour, home: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+    /// A tab holds one tour: true if this one replaced the tour of another client there.
+    fn show_tour_step(&mut self, tour: tour::Tour, home: Option<u64>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(a) = tour.current().cloned() {
             let acting = std::mem::replace(&mut self.acting, tour.owner.clone());
             self.goto_annotation(&a, false, window, cx);
@@ -882,11 +975,14 @@ impl Workspace {
             Some(t) if sees(tour.owner.as_deref(), t) => Some(self.active),
             _ => home.and_then(|id| self.tabs.iter().position(|t| t.id == id)),
         };
+        let mut replaced = false;
         if let Some(ix) = ix {
+            replaced = self.tabs[ix].tour.as_ref().is_some_and(|t| t.owner != tour.owner);
             self.tabs[ix].tour = Some(tour);
         }
         self.sync_tour_note(cx);
         cx.notify();
+        replaced
     }
 
     /// The note of the active tab's tour is the one marked in the file view.
@@ -1052,6 +1148,7 @@ impl Workspace {
         let new_active = if ix < self.active { self.active - 1 } else { self.active };
         let pos = ix;
         self.tabs.remove(ix);
+        self.prune_clients();
         if self.tabs.is_empty() {
             // The last tab: a new comparison instead of closing the window (Ctrl+Q quits).
             self.open(Request::Start, None, window, cx);
@@ -1378,6 +1475,23 @@ impl Workspace {
                     .on_drag(DraggedTab { ix: i, title: tab.title.clone() }, |d, _, _, cx| cx.new(|_| d.clone()))
                     .drag_over::<DraggedTab>(move |s, _, _, _| s.border_l_2().border_color(drop_color))
                     .on_drop(cx.listener(move |this, d: &DraggedTab, _, cx| this.move_tab(d.ix, i, cx)))
+                    // An agent's tab: its session's label, with a dot while it works.
+                    .children(self.tab_label(i).map(|label| {
+                        let working = tab.owner.as_deref().is_some_and(|o| agent_status::has(o, cx));
+                        h_flex()
+                            .debug_selector(|| format!("tab-label:{i}"))
+                            .flex_none()
+                            .max_w(px(140.0))
+                            .gap_1()
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .not_italic()
+                            .bg(theme.muted)
+                            .text_color(theme.muted_foreground)
+                            .when(working, |el| el.child(div().flex_none().size(px(6.0)).rounded_full().bg(theme.primary)))
+                            .child(div().truncate().child(label))
+                    }))
                     .child(div().truncate().child(tab.title.clone()))
                     .child(
                         Button::new(("close", i))
@@ -2386,7 +2500,7 @@ mod ui_tests {
         }
         let call = |cx: &mut VisualTestContext, who: Option<&str>, name: &str, args: serde_json::Value| {
             let r = std::ops::DerefMut::deref_mut(cx).update(|cx| match who {
-                Some(who) => crate::mcp::call_tool_for(name, &args, who, cx),
+                Some(who) => crate::mcp::call_tool_for(name, &args, who, None, cx),
                 None => crate::mcp::call_tool(name, &args, cx),
             });
             cx.run_until_parked();
@@ -2463,6 +2577,10 @@ mod ui_tests {
         assert_eq!((who, tabs, tour), (None, 3, Some(("clients-test".into(), 0))));
         let a_tour = cx.update(|_, cx| ws.read(cx).tabs[1].tour.as_ref().map(|t| (t.owner.clone(), t.index)));
         assert_eq!(a_tour, Some((owner("conn-a"), 1)), "A's tour is untouched");
+        // A's tour now lands in the same tab of the user's: it replaces B's there and says so.
+        let r = call(cx, a, "show_tour", serde_json::json!({ "topic": "clients-test", "cwd": dir.join("b") }));
+        assert!(r.as_str().unwrap().contains("replaced"), "{r}");
+        assert_eq!(here(cx).0, None);
 
         // The same comparison from B: a tab of its own, A's is not taken over.
         call(cx, b, "show_diff", mine.clone());
@@ -2477,6 +2595,12 @@ mod ui_tests {
         let listed = |v: &serde_json::Value| v["bookmarks"].as_array().unwrap().iter().any(|b| b["id"] == 4343);
         assert!(listed(&call(cx, b, "get_view", serde_json::json!({}))));
         assert!(!listed(&call(cx, a, "get_view", serde_json::json!({}))));
+        // goto knows only the bookmarks get_view shows.
+        call(cx, b, "goto", serde_json::json!({ "bookmark": "Clients test mark" }));
+        let err = std::ops::DerefMut::deref_mut(cx)
+            .update(|cx| crate::mcp::call_tool_for("goto", &serde_json::json!({ "bookmark": "Clients test mark" }), "conn-a", None, cx))
+            .unwrap_err();
+        assert!(!err.contains("Clients test mark"), "{err}");
 
         // A call without a client sees every tab and bookmark, as before.
         let view = call(cx, None, "get_view", serde_json::json!({}));
@@ -2490,6 +2614,61 @@ mod ui_tests {
         let view = call(cx, b, "get_view", serde_json::json!({}));
         assert_eq!(view["tabs"][1]["foreign"], true, "{view}");
         call(cx, None, "delete_annotations", serde_json::json!({ "topic": "clients-test" }));
+    }
+
+    /// A session's tabs carry its label, its folder is the default cwd, and after a reconnect
+    /// from the same folder the new connection takes its tabs back.
+    #[gpui::test]
+    fn sessions_have_labels_and_come_back(cx: &mut TestAppContext) {
+        let files = [("x.rs", "a\n", "b\n")];
+        let (ws, cx, dir) = tree_workspace(cx, "sessions", &files, false);
+        let other = TestDir::new("fastdiff-sessions-other-");
+        let call = |cx: &mut VisualTestContext, who: &str, cwd: Option<&std::path::Path>, name: &str, args: serde_json::Value| {
+            let r = std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool_for(name, &args, who, cwd, cx));
+            cx.run_until_parked();
+            match r {
+                Ok(fastdiff_mcp::ToolResult::Ok(t)) => Ok(serde_json::Value::String(t)),
+                Ok(fastdiff_mcp::ToolResult::Json(v)) => Ok(v),
+                Ok(fastdiff_mcp::ToolResult::Err(e)) | Err(e) => Err(e),
+            }
+        };
+        let owners = |cx: &mut VisualTestContext| cx.update(|_, cx| ws.read(cx).tabs.iter().map(|t| t.owner.clone()).collect::<Vec<_>>());
+        let label = |cx: &mut VisualTestContext, ix: usize| cx.update(|_, cx| ws.read(cx).tab_label(ix));
+        let folder = dir.file_name().unwrap().to_string_lossy().into_owned();
+
+        // No cwd argument: relative paths are taken from the client's folder, and its tab
+        // shows the folder's name.
+        call(cx, "s1", Some(&dir), "show_diff", serde_json::json!({ "paths": ["a", "b"] })).unwrap();
+        assert_eq!(owners(cx), [None, Some("s1".to_string())]);
+        assert_eq!(label(cx, 1), Some(folder.clone()));
+        assert_eq!(label(cx, 0), None, "the user's tab has no label");
+        assert!(cx.debug_bounds("tab-label:1").is_some() && cx.debug_bounds("tab-label:0").is_none());
+        let view = call(cx, "s1", Some(&dir), "get_view", serde_json::json!({})).unwrap();
+        assert_eq!(view["tabs"][1]["label"], folder.as_str(), "{view}");
+        // A client folder that doesn't exist is no default: the window's own folder is.
+        let missing = dir.join("no-such-folder");
+        assert!(call(cx, "s9", Some(&missing), "show_diff", serde_json::json!({ "paths": ["a", "b"] })).is_err());
+
+        // The label argument overrides the folder's name, on the tabs and in the status.
+        call(cx, "s1", Some(&dir), "set_status", serde_json::json!({ "message": "Reading", "label": "release" })).unwrap();
+        assert_eq!(label(cx, 1).as_deref(), Some("release"));
+        let status = cx.update(|_, cx| cx.global::<agent_status::Statuses>().list().iter().find(|s| s.key == "s1").and_then(|s| s.label.clone()));
+        assert_eq!(status.as_deref(), Some("release"));
+        call(cx, "s1", Some(&dir), "set_status", serde_json::json!({ "done": true })).unwrap();
+
+        // s1's connection ends. A new connection from another folder doesn't get its tab, one
+        // from the same folder does, and with it s1's label is gone.
+        std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::end_connection("s1", cx));
+        call(cx, "s2", Some(&other), "get_view", serde_json::json!({})).unwrap();
+        assert_eq!(owners(cx), [None, Some("s1".to_string())]);
+        let view = call(cx, "s3", Some(&dir), "get_view", serde_json::json!({})).unwrap();
+        assert_eq!(owners(cx), [None, Some("s3".to_string())]);
+        assert!(view["tabs"].as_array().unwrap().iter().all(|t| t["foreign"].is_null()), "{view}");
+        assert_eq!(label(cx, 1), Some(folder.clone()));
+        assert!(!cx.update(|_, cx| ws.read(cx).owner_ended("s1")), "s1 is forgotten once its tabs are taken over");
+        // The same comparison again: s3 uses the tab it took over.
+        call(cx, "s3", Some(&dir), "show_diff", serde_json::json!({ "paths": ["a", "b"] })).unwrap();
+        assert_eq!(owners(cx).len(), 2);
     }
 
     #[gpui::test]
