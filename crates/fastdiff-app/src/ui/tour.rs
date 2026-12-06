@@ -21,6 +21,8 @@ use gpui_component::{
 
 use super::Workspace;
 use super::annotations;
+use super::cards::{self, CardDrag};
+use crate::config::CardPos;
 
 pub struct Tour {
     pub topic: String,
@@ -94,8 +96,9 @@ pub fn all(cx: &App) -> Vec<TourInfo> {
     out
 }
 
-/// The card on the right: where we are, the note, back and next.
-pub fn render(tour: &Tour, loading: bool, ws: WeakEntity<Workspace>, cx: &mut Context<Workspace>) -> impl IntoElement + use<> {
+/// The card on the right (or where the user dragged it by its header to): where we are, the
+/// note, back and next.
+pub fn render(tour: &Tour, loading: bool, pos: CardPos, ws: WeakEntity<Workspace>, cx: &mut Context<Workspace>) -> impl IntoElement + use<> {
     let theme = cx.theme().clone();
     let n = tour.steps.len();
     let i = tour.index;
@@ -127,10 +130,11 @@ pub fn render(tour: &Tour, loading: bool, ws: WeakEntity<Workspace>, cx: &mut Co
     });
     v_flex()
         .id("tour-card")
+        .debug_selector(|| "tour-card".into())
         .absolute()
-        .top(px(96.0))
-        .right(px(24.0))
-        .w(px(400.0))
+        .top(px(pos.top))
+        .right(px(pos.right))
+        .w(px(cards::TOUR_WIDTH))
         .p_3()
         .gap_3()
         .bg(theme.popover)
@@ -141,8 +145,14 @@ pub fn render(tour: &Tour, loading: bool, ws: WeakEntity<Workspace>, cx: &mut Co
         .shadow_lg()
         .occlude()
         .child(
+            // The header is the handle: drag it to move the card, double click to put it back.
             h_flex()
+                .id("tour-header")
+                .debug_selector(|| "tour-header".into())
                 .gap_2()
+                .cursor_grab()
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| this.grab_card(ev, cx)))
+                .on_drag(CardDrag, |_, _, _, cx| cx.new(|_| CardDrag))
                 .child(
                     v_flex()
                         .flex_1()
@@ -203,7 +213,7 @@ pub fn render(tour: &Tour, loading: bool, ws: WeakEntity<Workspace>, cx: &mut Co
         .with_animation(
             ("tour-fly-in", tour.run as usize),
             Animation::new(Duration::from_millis(260)).with_easing(ease_out_quint()),
-            |el, delta| el.right(px(24.0 - 424.0 * (1.0 - delta))).opacity(delta),
+            move |el, delta| el.right(px(pos.right - (pos.right + cards::TOUR_WIDTH) * (1.0 - delta))).opacity(delta),
         )
 }
 
