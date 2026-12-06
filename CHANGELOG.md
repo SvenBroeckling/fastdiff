@@ -2,7 +2,7 @@
 
 All notable changes to fastdiff. The downloads are on the release pages of [Forgejo](https://lorebase.eu/sven/fastdiff/releases) and GitHub.
 
-## Unreleased
+## 0.3.2 (2026-12-06)
 
 ### Tours
 - Drag the tour card by its header when it covers the code. It stays inside the comparison area, also when the window gets smaller, and keeps its place for the next tours and after a restart. A double click on the header puts it back.
