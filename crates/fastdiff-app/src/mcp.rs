@@ -579,9 +579,13 @@ fn comparison_args(args: &Value) -> Args {
     }
 }
 
-/// A `fastdiff --mcp` connection ended: its agent works no more.
+/// A `fastdiff --mcp` connection ended: its agent works no more. Its tabs stay its own.
 fn connection_ended(id: &str, cx: &mut App) {
     agent_status::clear(id, cx);
+    in_window(cx, |ws, _, cx| {
+        ws.update(cx, |w, _| w.connection_ended(id));
+        Ok(())
+    });
 }
 
 /// Who makes a call: the agent's connection or session, and its client's name.
@@ -593,7 +597,13 @@ struct Caller {
 impl Caller {
     /// The key of the agent's status: its connection or session, else its client's name.
     fn key(&self) -> String {
-        self.session.clone().or_else(|| self.client.clone()).unwrap_or_else(|| "agent".into())
+        self.owner().unwrap_or_else(|| "agent".into())
+    }
+
+    /// The owner of the tabs the agent opens: its connection or session, else its client's
+    /// name. None for a call without a client (in-process): it sees and uses every tab.
+    fn owner(&self) -> Option<String> {
+        self.session.clone().or_else(|| self.client.clone())
     }
 }
 
@@ -646,11 +656,23 @@ pub(crate) fn call_tool(name: &str, args: &Value, cx: &mut App) -> Result<ToolRe
     call_tool_as(name, args, &Caller { client: None, session: None }, cx)
 }
 
+/// Call a tool as the agent of connection `session` (in tests).
+#[cfg(test)]
+pub(crate) fn call_tool_for(name: &str, args: &Value, session: &str, cx: &mut App) -> Result<ToolResult, String> {
+    call_tool_as(name, args, &Caller { client: Some("test-agent".into()), session: Some(session.into()) }, cx)
+}
+
+/// A connection ended (in tests).
+#[cfg(test)]
+pub(crate) fn end_connection(session: &str, cx: &mut App) {
+    connection_ended(session, cx);
+}
+
 fn call_tool_as(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> Result<ToolResult, String> {
     if name == "set_status" {
         return Ok(set_status(args, caller, cx));
     }
-    let result = call_tool_inner(name, args, cx);
+    let result = call_tool_inner(name, args, caller, cx);
     after_call(name, &result, &caller.key(), cx);
     result
 }
@@ -671,51 +693,61 @@ fn set_status(args: &Value, caller: &Caller, cx: &mut App) -> ToolResult {
     ))
 }
 
-fn call_tool_inner(name: &str, args: &Value, cx: &mut App) -> Result<ToolResult, String> {
+fn call_tool_inner(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> Result<ToolResult, String> {
     let args = args.clone();
     if matches!(name, "diff" | "get_review" | "get_review_report" | "set_review_guide") {
         flush_reviews(cx);
         return review_tool(name, &args, annotations::store(cx).as_deref(), &Who::of(&args, None, None));
     }
-    {
-        {
-            let result = in_window(cx, |ws, window, cx| match name {
-                "show_diff" => show_diff(&args, ws, window, cx),
-                "show_file" => {
-                    let file = s(&args, "file").ok_or("file is required")?;
-                    let path = abs(&file, &cwd(&args));
-                    if !path.is_file() {
-                        return Err(format!("no such file: {}", path.display()));
-                    }
-                    ws.update(cx, |w, cx| w.show_file(&path, u(&args, "line").map(|l| l.saturating_sub(1)), window, cx));
-                    window.activate_window();
-                    Ok(ToolResult::Ok(format!("Showing {}", path.display())))
-                }
-                "get_view" => {
-                    let mut v = ws.read(cx).view_info(cx);
-                    v["review"] = review_view(ws, cx);
-                    Ok(ToolResult::Json(v))
-                }
-                "goto" => goto(&args, ws, window, cx),
-                "show_tour" => {
-                    let topic = s(&args, "topic").ok_or("topic is required")?;
-                    let root = args.get("cwd").map(|_| annotations::project_root(&cwd(&args)));
-                    let shown = ws.update(cx, |w, cx| w.start_tour(&topic, root, u(&args, "step"), window, cx));
-                    window.activate_window();
-                    match shown {
-                        Some((i, n)) => Ok(ToolResult::Ok(format!("Showing step {i} of {n} of the tour {topic}."))),
-                        None => Err(format!("the topic {topic} has no notes with steps; add them with tour: true")),
-                    }
-                }
-                _ => Err(String::new()),
+    // The tools that show something work on the caller's own tabs and the user's.
+    let result = in_window(cx, |ws, window, cx| {
+        ws.update(cx, |w, _| w.begin_call(caller.owner()));
+        let result = ui_tool(name, &args, ws, window, cx);
+        ws.update(cx, |w, _| w.end_call());
+        result
+    });
+    match result {
+        Some(Err(e)) if e.is_empty() => annotation_call(name, &args, cx),
+        Some(r) => r,
+        None if matches!(name, "show_diff" | "show_file" | "get_view" | "show_tour" | "goto") => Err("No fastdiff window is open.".into()),
+        None => annotation_call(name, &args, cx),
+    }
+}
+
+/// The tools that need the window; an empty error for the others.
+fn ui_tool(name: &str, args: &Value, ws: &gpui::Entity<Workspace>, window: &mut gpui::Window, cx: &mut App) -> Result<ToolResult, String> {
+    match name {
+        "show_diff" => show_diff(args, ws, window, cx),
+        "show_file" => {
+            let file = s(args, "file").ok_or("file is required")?;
+            let path = abs(&file, &cwd(args));
+            if !path.is_file() {
+                return Err(format!("no such file: {}", path.display()));
+            }
+            ws.update(cx, |w, cx| w.show_file(&path, u(args, "line").map(|l| l.saturating_sub(1)), window, cx));
+            window.activate_window();
+            Ok(ToolResult::Ok(format!("Showing {}", path.display())))
+        }
+        "get_view" => {
+            let mut v = ws.read(cx).view_info(cx);
+            v["review"] = review_view(ws, cx);
+            Ok(ToolResult::Json(v))
+        }
+        "goto" => goto(args, ws, window, cx),
+        "show_tour" => {
+            let topic = s(args, "topic").ok_or("topic is required")?;
+            let root = args.get("cwd").map(|_| annotations::project_root(&cwd(args)));
+            let shown = ws.update(cx, |w, cx| {
+                w.focus_target(window, cx);
+                w.start_tour(&topic, root, u(args, "step"), window, cx)
             });
-            match result {
-                Some(Err(e)) if e.is_empty() => annotation_call(name, &args, cx),
-                Some(r) => r,
-                None if matches!(name, "show_diff" | "show_file" | "get_view" | "show_tour" | "goto") => Err("No fastdiff window is open.".into()),
-                None => annotation_call(name, &args, cx),
+            window.activate_window();
+            match shown {
+                Some((i, n)) => Ok(ToolResult::Ok(format!("Showing step {i} of {n} of the tour {topic}."))),
+                None => Err(format!("the topic {topic} has no notes with steps; add them with tour: true")),
             }
         }
+        _ => Err(String::new()),
     }
 }
 
@@ -780,9 +812,9 @@ fn show_diff(args: &Value, ws: &gpui::Entity<Workspace>, window: &mut gpui::Wind
     Ok(ToolResult::Ok(format!("Showing {title}{note}")))
 }
 
-/// Review mode and coverage of the active comparison, for `get_view`.
+/// Review mode and coverage of the caller's target comparison, for `get_view`.
 fn review_view(ws: &gpui::Entity<Workspace>, cx: &mut App) -> Value {
-    let Some(r) = ws.read(cx).active_review(cx) else { return Value::Null };
+    let Some(r) = ws.read(cx).target_review(cx) else { return Value::Null };
     let (mode, analyzed) = (r.read(cx).mode(), r.read(cx).analysis.is_some());
     let mut v = json!({ "mode": mode, "comparison": r.read(cx).label });
     if mode && !analyzed {
@@ -902,6 +934,8 @@ fn goto(args: &Value, ws: &gpui::Entity<Workspace>, window: &mut gpui::Window, c
     if given.iter().filter(|&&g| g).count() != 1 {
         return Err("give exactly one of file, annotation, bookmark".into());
     }
+    // Its own tab (or the user's) first, never one of another client.
+    ws.update(cx, |w, cx| w.focus_target(window, cx));
     let shown = if let Some(file) = s(args, "file") {
         let path = abs(&file, &cwd(args));
         if !path.is_file() {
