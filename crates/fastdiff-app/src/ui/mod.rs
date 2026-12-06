@@ -164,6 +164,20 @@ struct Tab {
     tree: Option<Entity<TreeView>>,
     /// The file a tab kept open from `tree` shows.
     path: Option<String>,
+    /// Unique in the window, for finding a tab again after others came or went.
+    id: u64,
+    /// The MCP client (its connection key) that opened the tab; None: the user's own.
+    owner: Option<String>,
+    /// When its owner last used it (a tick of `Workspace::clock`).
+    used: u64,
+    /// The tour running in this tab; its card shows while the tab is active.
+    tour: Option<tour::Tour>,
+}
+
+impl Tab {
+    fn new(title: SharedString, view: TabView, origin: Option<Origin>, tree: Option<Entity<TreeView>>, path: Option<String>) -> Self {
+        Tab { title, view, origin, tree, path, id: 0, owner: None, used: 0, tour: None }
+    }
 }
 
 /// A tab being dragged to another place in the tab bar.
@@ -189,6 +203,15 @@ impl Render for DraggedTab {
     }
 }
 
+/// Whether client `who` (None: the user, or a call without a client) may see and use `tab`:
+/// its own tabs and the user's.
+fn sees(who: Option<&str>, tab: &Tab) -> bool {
+    match (who, tab.owner.as_deref()) {
+        (Some(who), Some(owner)) => who == owner,
+        _ => true,
+    }
+}
+
 pub struct Workspace {
     tabs: Vec<Tab>,
     active: usize,
@@ -205,9 +228,15 @@ pub struct Workspace {
     menu_key: (u64, config::ThemeMode, bool, bool, bool),
     /// Fractional Ctrl+wheel distance not yet turned into a zoom step.
     zoom_acc: f32,
-    /// The tour being shown, if any (the card on the right).
-    pub(crate) tour: Option<tour::Tour>,
     tour_runs: u64,
+    /// The MCP client a tool call runs for (its key), while it runs: the tabs it opens are its
+    /// own, and it sees and moves only its own tabs and the user's. None: the user, or a call
+    /// without a client (in-process), which sees every tab.
+    acting: Option<String>,
+    /// Ticks for tab ids and for when a tab was last used.
+    clock: u64,
+    /// The clients whose connection ended; their tabs stay theirs.
+    ended: std::collections::HashSet<String>,
     /// The once-a-second repaint of the agent status runs.
     status_clock: bool,
     _subs: Vec<gpui::Subscription>,
@@ -243,8 +272,10 @@ impl Workspace {
             history_pos: 0,
             menu_key,
             zoom_acc: 0.0,
-            tour: None,
             tour_runs: 0,
+            acting: None,
+            clock: 0,
+            ended: Default::default(),
             status_clock: false,
             _subs: vec![appearance_sub, activation_sub, state_sub],
         };
@@ -317,7 +348,7 @@ impl Workspace {
                     this.open_origin(origin.clone(), window, cx);
                 });
                 self._subs.push(sub);
-                Tab { title: "New comparison".into(), view: TabView::Start(view), origin: None, tree: None, path: None }
+                Tab::new("New comparison".into(), TabView::Start(view), None, None, None)
             }
             Request::Files { files, labels } => {
                 let title = files
@@ -334,7 +365,7 @@ impl Workspace {
                     v.set_bookmark_key(key, None);
                     v
                 });
-                Tab { title: title.into(), view: TabView::File(view), origin: origin.clone(), tree: None, path: None }
+                Tab::new(title.into(), TabView::File(view), origin.clone(), None, None)
             }
             Request::Trees(spec) => {
                 let quick = self.args.quick;
@@ -348,9 +379,11 @@ impl Workspace {
                 });
                 self._subs.push(sub);
                 let title = view.read(cx).title();
-                Tab { title: title.into(), view: TabView::Tree(view.clone()), origin: origin.clone(), tree: Some(view), path: None }
+                Tab::new(title.into(), TabView::Tree(view.clone()), origin.clone(), Some(view), None)
             }
         };
+        let owner = self.acting.clone();
+        let tab = self.stamp(tab, owner);
         if let Some(o) = &origin {
             state::push_recent(cx, o.clone());
         }
@@ -365,6 +398,7 @@ impl Workspace {
         self.active = self.tabs.len() - 1;
         self.tabs[self.active].view.focus(window, cx);
         window.set_window_title(&format!("{} — fastdiff", self.tabs[self.active].title));
+        self.sync_tour_note(cx);
         cx.notify();
     }
 
@@ -397,17 +431,17 @@ impl Workspace {
         });
         // No origin: the tab is not a stored comparison of its own (recent list, dedup).
         let ix = (self.active + 1).min(self.tabs.len());
-        self.tabs.insert(
-            ix,
-            Tab { title: title.into(), view: TabView::File(view), origin: None, tree: Some(tree.clone()), path: Some(path) },
-        );
+        let tab = Tab::new(title.into(), TabView::File(view), None, Some(tree.clone()), Some(path));
+        let tab = self.stamp(tab, self.tree_owner(tree));
+        self.tabs.insert(ix, tab);
         self.select_tab(ix, window, cx);
     }
 
     /// A view of `tree` in a tab of its own (buffers); the same `key` again replaces that tab.
     fn add_tab_for_tree(&mut self, tree: &Entity<TreeView>, view: Entity<FileDiffView>, title: String, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let focus = view.focus_handle(cx);
-        let tab = Tab { title: title.into(), view: TabView::File(view), origin: None, tree: Some(tree.clone()), path: Some(key.clone()) };
+        let tab = Tab::new(title.into(), TabView::File(view), None, Some(tree.clone()), Some(key.clone()));
+        let tab = self.stamp(tab, self.tree_owner(tree));
         let ix = match self.tabs.iter().position(|t| t.tree.as_ref() == Some(tree) && t.path.as_ref() == Some(&key)) {
             Some(ix) => {
                 self.tabs[ix] = tab;
@@ -476,7 +510,8 @@ impl Workspace {
         }
         let ix = self.tabs.iter().position(|t| t.tree.as_ref() == Some(tree)).unwrap_or(self.tabs.len());
         let t = tree.read(cx);
-        let tab = Tab { title: t.title().into(), view: TabView::Tree(tree.clone()), origin: t.origin().cloned(), tree: Some(tree.clone()), path: None };
+        let tab = Tab::new(t.title().into(), TabView::Tree(tree.clone()), t.origin().cloned(), Some(tree.clone()), None);
+        let tab = self.stamp(tab, self.tree_owner(tree));
         self.tabs.insert(ix, tab);
         if ix <= self.active {
             self.active += 1;
@@ -493,26 +528,146 @@ impl Workspace {
         self.tabs.get(self.active).map(|t| t.title.to_string()).unwrap_or_default()
     }
 
-    /// For agents (MCP `get_view`): the tabs and what the active one shows.
+    // --- Tabs of MCP clients ----------------------------------------------------------------
+
+    /// `tab` with an id, owned by `owner`, used now.
+    fn stamp(&mut self, mut tab: Tab, owner: Option<String>) -> Tab {
+        self.clock += 1;
+        tab.id = self.clock;
+        tab.used = self.clock;
+        tab.owner = owner;
+        tab
+    }
+
+    /// Who owns a new tab of comparison `tree`: whoever owns the comparison.
+    fn tree_owner(&self, tree: &Entity<TreeView>) -> Option<String> {
+        match self.tabs.iter().find(|t| t.tree.as_ref() == Some(tree)) {
+            Some(t) => t.owner.clone(),
+            None => self.acting.clone(),
+        }
+    }
+
+    /// Whether the client acting now may see and use tab `ix`.
+    fn visible(&self, ix: usize) -> bool {
+        self.tabs.get(ix).is_some_and(|t| sees(self.acting.as_deref(), t))
+    }
+
+    /// The tab the acting client's tools work on: the active one if it may use it, else its
+    /// most recently used own tab.
+    fn target(&self) -> Option<usize> {
+        if self.visible(self.active) {
+            return Some(self.active);
+        }
+        let key = self.acting.as_deref()?;
+        (0..self.tabs.len()).filter(|&i| self.tabs[i].owner.as_deref() == Some(key)).max_by_key(|&i| self.tabs[i].used)
+    }
+
+    /// Before a tool works on the current tab: bring the acting client's target tab forward.
+    pub(crate) fn focus_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.target().filter(|&ix| ix != self.active) {
+            self.activate(ix, window, cx);
+        }
+    }
+
+    /// A tool call of the MCP client `owner` (its key; None: a call without a client) starts.
+    pub(crate) fn begin_call(&mut self, owner: Option<String>) {
+        self.acting = owner;
+    }
+
+    /// The call ended: the active tab, if the client's own, counts as used by it.
+    pub(crate) fn end_call(&mut self) {
+        if let Some(key) = self.acting.take()
+            && let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.owner.as_deref() == Some(key.as_str())
+        {
+            self.clock += 1;
+            tab.used = self.clock;
+        }
+    }
+
+    /// The connection of client `key` ended. Its tabs stay its own (and foreign to others).
+    pub(crate) fn connection_ended(&mut self, key: &str) {
+        if self.tabs.iter().any(|t| t.owner.as_deref() == Some(key)) {
+            self.ended.insert(key.to_string());
+        }
+    }
+
+    /// Whether tabs of client `key` are left from a connection that ended.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn owner_ended(&self, key: &str) -> bool {
+        self.ended.contains(key)
+    }
+
+    /// The tour of the active tab.
+    pub(crate) fn active_tour(&self) -> Option<&tour::Tour> {
+        self.tabs.get(self.active)?.tour.as_ref()
+    }
+
+    /// The review of tab `ix` (its comparison's, or a file tab's).
+    fn tab_review(&self, ix: usize, cx: &App) -> Option<Entity<review::Review>> {
+        if let Some(t) = self.tabs.get(ix).and_then(|t| t.tree.as_ref()) {
+            return Some(t.read(cx).review.clone());
+        }
+        self.tab_file_view(ix, cx).and_then(|f| f.read(cx).review().cloned())
+    }
+
+    /// For `get_view`: the review of the acting client's target tab.
+    pub(crate) fn target_review(&self, cx: &App) -> Option<Entity<review::Review>> {
+        self.target().and_then(|ix| self.tab_review(ix, cx))
+    }
+
+    /// Whether the acting client may see bookmark `b`: one of a comparison it may see, or
+    /// under its folders or repository.
+    fn bookmark_visible(&self, b: &Bookmark, cx: &App) -> bool {
+        if self.acting.is_none() {
+            return true;
+        }
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for t in self.tabs.iter().filter(|t| sees(self.acting.as_deref(), t)) {
+            if t.origin.as_ref() == Some(&b.origin) {
+                return true;
+            }
+            if let Some(tree) = &t.tree {
+                roots.extend(tree.read(cx).note_dirs());
+            }
+            if let Some(o) = &t.origin {
+                roots.extend(o.paths.iter().map(PathBuf::from).filter(|p| p.is_absolute()));
+                roots.extend(o.repo.clone());
+            }
+        }
+        let mut places = b.origin.paths.iter().map(PathBuf::from).chain(b.origin.repo.clone());
+        places.any(|p| p.is_absolute() && roots.iter().any(|r| p.starts_with(r)))
+    }
+
+    /// For agents (MCP `get_view`): the tabs and what the acting client's target tab shows.
+    /// Tabs of other clients appear without anything about them.
     pub fn view_info(&self, cx: &App) -> serde_json::Value {
         let tabs: Vec<_> = self
             .tabs
             .iter()
             .enumerate()
-            .map(|(i, t)| serde_json::json!({ "title": t.title.to_string(), "active": i == self.active, "file": t.path }))
+            .map(|(i, t)| {
+                if sees(self.acting.as_deref(), t) {
+                    serde_json::json!({ "title": t.title.to_string(), "active": i == self.active, "file": t.path })
+                } else {
+                    serde_json::json!({ "title": "another session", "active": i == self.active, "foreign": true })
+                }
+            })
             .collect();
-        let tree = self.active_tree().map(|t| {
+        let target = self.target();
+        let tree = target.and_then(|ix| self.tabs[ix].tree.clone()).map(|t| {
             let t = t.read(cx);
             serde_json::json!({
                 "folders": t.note_dirs(),
                 "selected_file": t.here(cx).map(|(p, _)| p),
             })
         });
-        let tour = self.tour.as_ref().map(|t| {
+        let tour = target.and_then(|ix| self.tabs[ix].tour.as_ref()).map(|t| {
             serde_json::json!({ "topic": t.topic, "step": t.index + 1, "steps": t.steps.len(), "annotation": t.current().map(|a| a.id) })
         });
         let bookmarks: Vec<_> = state::bookmarks(cx)
             .iter()
+            .filter(|b| self.bookmark_visible(b, cx))
             .map(|b| serde_json::json!({ "id": b.id, "name": b.name, "file": b.file, "line": b.line + 1 }))
             .collect();
         serde_json::json!({
@@ -520,7 +675,7 @@ impl Workspace {
             "tour": tour,
             "bookmarks": bookmarks,
             "comparison": tree,
-            "file": self.active_file_view(cx).map(|f| f.read(cx).view_info()),
+            "file": target.and_then(|ix| self.tab_file_view(ix, cx)).map(|f| f.read(cx).view_info()),
         })
     }
 
@@ -572,8 +727,8 @@ impl Workspace {
         };
         let a = &a;
         let line = a.line.saturating_sub(1);
-        // The active comparison first, then the other tabs.
-        let mut order: Vec<usize> = (0..self.tabs.len()).collect();
+        // The active comparison first, then the other tabs (those the acting client may use).
+        let mut order: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.visible(i)).collect();
         order.sort_by_key(|&i| i != self.active);
         for i in order {
             let Some(tree) = self.tabs[i].tree.clone() else { continue };
@@ -633,9 +788,15 @@ impl Workspace {
         }
     }
 
-    /// Open `req` for `origin`, or switch to the tab that already shows it.
+    /// The tab showing `origin` that the acting client may use.
+    fn origin_tab(&self, origin: &Origin) -> Option<usize> {
+        (0..self.tabs.len()).find(|&i| self.tabs[i].origin.as_ref() == Some(origin) && self.visible(i))
+    }
+
+    /// Open `req` for `origin`, or switch to the tab that already shows it (never to one of
+    /// another client: that one gets a tab of its own).
     pub fn open_origin_request(&mut self, req: Request, origin: Origin, window: &mut Window, cx: &mut Context<Self>) {
-        match self.tabs.iter().position(|t| t.origin.as_ref() == Some(&origin)) {
+        match self.origin_tab(&origin) {
             Some(ix) => self.activate(ix, window, cx),
             None => self.open(req, Some(origin), window, cx),
         }
@@ -644,8 +805,9 @@ impl Workspace {
     // --- Tours ------------------------------------------------------------------------------
 
     /// Start the tour of `topic` in project `root` at `step` (1-based; default the first).
-    /// Without a root: the project of the active comparison if the tour is there, else the
-    /// project of the newest step. Returns (step, steps).
+    /// Without a root: the project of the target tab's comparison if the tour is there, else
+    /// the project of the newest step. The tour belongs to the tab that shows its step; one
+    /// tour per client (the user is one too). Returns (step, steps).
     pub fn start_tour(
         &mut self,
         topic: &str,
@@ -655,7 +817,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<(usize, usize)> {
         let root = root.or_else(|| {
-            let dirs = self.active_tree().map(|t| t.read(cx).note_dirs()).unwrap_or_default();
+            let tree = self.target().and_then(|ix| self.tabs[ix].tree.clone());
+            let dirs = tree.map(|t| t.read(cx).note_dirs()).unwrap_or_default();
             dirs.iter()
                 .map(|d| annotations::project_root(d))
                 .find(|r| !tour::steps(topic, Some(r), cx).is_empty())
@@ -670,50 +833,87 @@ impl Workspace {
             return None;
         }
         let index = step.and_then(|s| steps.iter().position(|a| a.step >= Some(s))).unwrap_or(0);
+        let owner = self.acting.clone();
+        for t in &mut self.tabs {
+            if t.tour.as_ref().is_some_and(|x| x.owner == owner) {
+                t.tour = None;
+            }
+        }
         self.tour_runs += 1;
         let n = steps.len();
-        self.tour = Some(tour::Tour { topic: topic.to_string(), root, steps, index, run: self.tour_runs });
-        self.show_tour_step(window, cx);
+        let home = self.target().map(|ix| self.tabs[ix].id);
+        let tour = tour::Tour { topic: topic.to_string(), root, steps, index, run: self.tour_runs, owner };
+        self.show_tour_step(tour, home, window, cx);
         Some((index + 1, n))
     }
 
+    /// Next / Back in the tour of the active tab.
     pub fn tour_step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = &mut self.tour else { return };
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let home = tab.id;
+        let Some(t) = &mut tab.tour else { return };
         let next = (t.index as isize + delta).clamp(0, t.steps.len() as isize - 1) as usize;
         if next != t.index {
             t.index = next;
-            self.show_tour_step(window, cx);
+            if let Some(tour) = tab.tour.take() {
+                self.show_tour_step(tour, Some(home), window, cx);
+            }
         }
     }
 
+    /// Close the tour of the active tab.
     pub fn close_tour(&mut self, cx: &mut Context<Self>) {
-        self.tour = None;
-        annotations::set_tour_note(None, cx);
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.tour = None;
+        }
+        self.sync_tour_note(cx);
         cx.notify();
     }
 
-    fn show_tour_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.tour.as_ref().and_then(|t| t.current()).cloned();
-        annotations::set_tour_note(current.as_ref().map(|a| a.id), cx);
-        if let Some(a) = current {
+    /// Show the step `tour` is at, and keep the tour in the tab that shows it. The step goes
+    /// only to tabs the tour's client may use; if none shows it, the tour stays in tab `home`.
+    fn show_tour_step(&mut self, tour: tour::Tour, home: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(a) = tour.current().cloned() {
+            let acting = std::mem::replace(&mut self.acting, tour.owner.clone());
             self.goto_annotation(&a, false, window, cx);
+            self.acting = acting;
         }
+        let ix = match self.tabs.get(self.active) {
+            Some(t) if sees(tour.owner.as_deref(), t) => Some(self.active),
+            _ => home.and_then(|id| self.tabs.iter().position(|t| t.id == id)),
+        };
+        if let Some(ix) = ix {
+            self.tabs[ix].tour = Some(tour);
+        }
+        self.sync_tour_note(cx);
         cx.notify();
     }
 
+    /// The note of the active tab's tour is the one marked in the file view.
+    fn sync_tour_note(&self, cx: &mut App) {
+        annotations::set_tour_note(self.active_tour().and_then(|t| t.current()).map(|a| a.id), cx);
+    }
+
+    /// The notes changed: read the steps of every tab's tour again.
     fn reload_tour(&mut self, cx: &mut Context<Self>) {
-        let Some(t) = &mut self.tour else { return };
-        let current = t.current().map(|a| a.id);
-        t.steps = tour::steps(&t.topic, t.root.as_deref(), cx);
-        if t.steps.is_empty() {
-            self.tour = None;
-            annotations::set_tour_note(None, cx);
-        } else if let Some(i) = current.and_then(|id| t.steps.iter().position(|a| a.id == id)) {
-            t.index = i;
-        } else {
-            t.index = t.index.min(t.steps.len() - 1);
+        let mut any = false;
+        for tab in &mut self.tabs {
+            let Some(t) = &mut tab.tour else { continue };
+            any = true;
+            let current = t.current().map(|a| a.id);
+            t.steps = tour::steps(&t.topic, t.root.as_deref(), cx);
+            if t.steps.is_empty() {
+                tab.tour = None;
+            } else if let Some(i) = current.and_then(|id| t.steps.iter().position(|a| a.id == id)) {
+                t.index = i;
+            } else {
+                t.index = t.index.min(t.steps.len() - 1);
+            }
         }
-        cx.notify();
+        if any {
+            self.sync_tour_note(cx);
+            cx.notify();
+        }
     }
 
     /// The folders on disk of the open comparisons.
@@ -756,7 +956,7 @@ impl Workspace {
 
     /// Open a stored comparison, or switch to its tab if it is already open.
     fn open_origin(&mut self, origin: Origin, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Some(ix) = self.tabs.iter().position(|t| t.origin.as_ref() == Some(&origin)) {
+        if let Some(ix) = self.origin_tab(&origin) {
             self.activate(ix, window, cx);
             return true;
         }
@@ -836,6 +1036,8 @@ impl Workspace {
                 }
             }
             window.set_window_title(&format!("{} — fastdiff", self.tabs[ix].title));
+            // A tour pauses while another tab is active and goes on when its tab comes back.
+            self.sync_tour_note(cx);
             cx.notify();
         }
     }
@@ -1007,7 +1209,12 @@ impl Workspace {
 
     /// The file view of the active tab (directly or inside a tree comparison).
     pub fn active_file_view(&self, cx: &App) -> Option<Entity<FileDiffView>> {
-        match self.tabs.get(self.active).map(|t| &t.view) {
+        self.tab_file_view(self.active, cx)
+    }
+
+    /// The file view of tab `ix`.
+    fn tab_file_view(&self, ix: usize, cx: &App) -> Option<Entity<FileDiffView>> {
+        match self.tabs.get(ix).map(|t| &t.view) {
             Some(TabView::File(f)) => Some(f.clone()),
             Some(TabView::Tree(t)) => t.read(cx).file_view().cloned(),
             _ => None,
@@ -1262,7 +1469,7 @@ impl Render for Workspace {
         let content = self.tabs.get(self.active).map(|t| t.view.element(cx));
         let focus = review::focus_mode(cx);
         // A tour an agent just started may wait for its comparison to load: say so on the card.
-        let tour_loading = self.tour.is_some()
+        let tour_loading = self.active_tour().is_some()
             && (self.active_tree().is_some_and(|t| t.read(cx).is_scanning())
                 || self.active_file_view(cx).is_none_or(|f| f.read(cx).is_loading()));
         if tour_loading {
@@ -1273,7 +1480,7 @@ impl Render for Workspace {
             })
             .detach();
         }
-        let tour_card = self.tour.as_ref().map(|t| tour::render(t, tour_loading, cx.entity().downgrade(), cx));
+        let tour_card = self.active_tour().map(|t| tour::render(t, tour_loading, cx.entity().downgrade(), cx));
         let main = v_flex()
             .size_full()
             .relative()
@@ -1433,7 +1640,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PrevTourStep, window, cx| this.tour_step(-1, window, cx)))
             .on_action(cx.listener(|this, _: &CloseTour, _, cx| {
                 // Esc closes the tour only while one runs; otherwise it goes on as before.
-                if this.tour.is_some() {
+                if this.active_tour().is_some() {
                     this.close_tour(cx);
                 } else {
                     cx.propagate();
@@ -2145,7 +2352,7 @@ mod ui_tests {
             cx.run_until_parked();
             cx.update(|_, cx| {
                 let w = ws.read(cx);
-                let t = w.tour.as_ref().map(|t| (t.index, t.steps.len()));
+                let t = w.active_tour().map(|t| (t.index, t.steps.len()));
                 let f = w.active_file_view(cx).and_then(|f| f.read(cx).cursor_location().map(|c| c.1));
                 let file = w.active_tree().and_then(|t| t.read(cx).here(cx)).map(|h| h.0);
                 (t, file, f)
@@ -2164,6 +2371,125 @@ mod ui_tests {
         cx.simulate_keystrokes("escape");
         assert_eq!(here(cx).0, None, "Esc closes the tour");
         call(cx, "delete_annotations", serde_json::json!({ "topic": "tour-test" })).unwrap();
+    }
+
+    /// Two MCP clients share the window: each has its own tabs, its tour stays in its tab, and
+    /// neither sees nor moves the other's.
+    #[gpui::test]
+    fn clients_keep_to_their_tabs(cx: &mut TestAppContext) {
+        let files = [("x.rs", "a\nalpha_secret\nc\n", "a\nalpha_secret_2\nc\n"), ("y.rs", "1\n2\n", "1\nbeta_secret\n")];
+        let (ws, cx, dir) = tree_workspace(cx, "clients", &files, false);
+        let other = TestDir::new("fastdiff-clients-other-");
+        for (side, t) in [("c", "o\n"), ("d", "p\n")] {
+            std::fs::create_dir_all(other.join(side)).unwrap();
+            std::fs::write(other.join(side).join("z.rs"), t).unwrap();
+        }
+        let call = |cx: &mut VisualTestContext, who: Option<&str>, name: &str, args: serde_json::Value| {
+            let r = std::ops::DerefMut::deref_mut(cx).update(|cx| match who {
+                Some(who) => crate::mcp::call_tool_for(name, &args, who, cx),
+                None => crate::mcp::call_tool(name, &args, cx),
+            });
+            cx.run_until_parked();
+            match r {
+                Ok(fastdiff_mcp::ToolResult::Ok(t)) => serde_json::Value::String(t),
+                Ok(fastdiff_mcp::ToolResult::Json(v)) => v,
+                Ok(fastdiff_mcp::ToolResult::Err(e)) | Err(e) => panic!("{name}: {e}"),
+            }
+        };
+        // (owner of the active tab, number of tabs, the tour of the active tab, its file)
+        let here = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(std::time::Duration::from_millis(100));
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let w = ws.read(cx);
+                let tour = w.active_tour().map(|t| (t.topic.clone(), t.index));
+                let file = w.active_tree().and_then(|t| t.read(cx).here(cx)).map(|h| h.0);
+                (w.tabs[w.active].owner.clone(), w.tabs.len(), tour, file)
+            })
+        };
+        let card = |cx: &mut VisualTestContext| cx.debug_bounds("tour-next").is_some();
+        let (a, b) = (Some("conn-a"), Some("conn-b"));
+        let owner = |s: &str| Some(s.to_string());
+        let mine = serde_json::json!({ "cwd": &*dir, "paths": ["a", "b"] });
+        let _ = call(cx, None, "delete_annotations", serde_json::json!({ "topic": "clients-test" }));
+
+        // A opens its comparison and starts a tour in it.
+        call(cx, a, "show_diff", mine.clone());
+        assert_eq!(here(cx).0, owner("conn-a"));
+        call(cx, a, "add_annotations", serde_json::json!({ "cwd": dir.join("b"), "topic": "clients-test", "tour": true, "notes": [
+            { "file": "x.rs", "line": 2, "body": "First." }, { "file": "y.rs", "line": 2, "body": "Second." }] }));
+        call(cx, a, "show_tour", serde_json::json!({ "topic": "clients-test" }));
+        assert_eq!(here(cx), (owner("conn-a"), 2, Some(("clients-test".into(), 0)), Some("x.rs".into())));
+        assert!(card(cx));
+
+        // B shows other folders: its tab comes forward, A's tour pauses in A's tab.
+        call(cx, b, "show_diff", serde_json::json!({ "cwd": &*other, "paths": ["c", "d"] }));
+        assert_eq!(here(cx), (owner("conn-b"), 3, None, Some("z.rs".into())));
+        assert!(!card(cx), "the card of A's tour stays off B's tab");
+
+        // B sees A's tab only as another session: no title, path, tour or text of it.
+        let view = call(cx, b, "get_view", serde_json::json!({}));
+        let text = view.to_string();
+        let a_root = dir.display().to_string();
+        assert!(!text.contains(&a_root) && !text.contains("secret") && !text.contains("clients-test"), "{text}");
+        let foreign: Vec<_> = view["tabs"].as_array().unwrap().iter().filter(|t| t["foreign"] == true).collect();
+        assert_eq!(foreign.len(), 1, "{view}");
+        assert_eq!(foreign[0], &serde_json::json!({ "title": "another session", "active": false, "foreign": true }));
+        assert_eq!(view["comparison"]["selected_file"], "z.rs", "{view}");
+        assert!(view["tour"].is_null(), "{view}");
+
+        // A's view describes A's tab, though B's is active; B's tab is foreign to A.
+        let view = call(cx, a, "get_view", serde_json::json!({}));
+        assert_eq!(view["tour"]["step"], 1, "{view}");
+        assert_eq!(view["comparison"]["selected_file"], "x.rs", "{view}");
+        assert!(!view.to_string().contains(&other.display().to_string()), "{view}");
+        assert_eq!(view["tabs"][2]["foreign"], true, "{view}");
+
+        // The user goes back to A's tab: the card comes back at the same step.
+        cx.update(|window, cx| ws.update(cx, |w, cx| w.activate(1, window, cx)));
+        assert_eq!(here(cx).2, Some(("clients-test".into(), 0)));
+        assert!(card(cx));
+        cx.simulate_keystrokes("alt-.");
+        assert_eq!(here(cx), (owner("conn-a"), 3, Some(("clients-test".into(), 1)), Some("y.rs".into())));
+
+        // A's goto while B's tab is active goes to A's tab, not into B's.
+        cx.update(|window, cx| ws.update(cx, |w, cx| w.activate(2, window, cx)));
+        assert_eq!(here(cx).0, owner("conn-b"));
+        call(cx, a, "goto", serde_json::json!({ "cwd": dir.join("b"), "file": "x.rs", "line": 3 }));
+        assert_eq!(here(cx), (owner("conn-a"), 3, Some(("clients-test".into(), 1)), Some("x.rs".into())));
+        // B's tour can't go into A's tab either: the user's own tab of the folders shows it.
+        call(cx, b, "show_tour", serde_json::json!({ "topic": "clients-test", "cwd": dir.join("b") }));
+        let (who, tabs, tour, _) = here(cx);
+        assert_eq!((who, tabs, tour), (None, 3, Some(("clients-test".into(), 0))));
+        let a_tour = cx.update(|_, cx| ws.read(cx).tabs[1].tour.as_ref().map(|t| (t.owner.clone(), t.index)));
+        assert_eq!(a_tour, Some((owner("conn-a"), 1)), "A's tour is untouched");
+
+        // The same comparison from B: a tab of its own, A's is not taken over.
+        call(cx, b, "show_diff", mine.clone());
+        let owners = cx.update(|_, cx| ws.read(cx).tabs.iter().map(|t| t.owner.clone()).collect::<Vec<_>>());
+        assert_eq!(here(cx).0, owner("conn-b"));
+        assert_eq!(owners.iter().filter(|o| o.as_deref() == Some("conn-a")).count(), 1, "{owners:?}");
+
+        // A bookmark in B's folders: B lists it, A doesn't.
+        let origin = Origin { paths: vec![other.join("c").display().to_string(), other.join("d").display().to_string()], repo: None, cached: false };
+        let mark = Bookmark { id: 4343, name: "Clients test mark".into(), origin, file: Some("z.rs".into()), pane: 1, line: 0, mark: None };
+        cx.update(|_, cx| state::update_bookmarks(cx, |v| v.push(mark)));
+        let listed = |v: &serde_json::Value| v["bookmarks"].as_array().unwrap().iter().any(|b| b["id"] == 4343);
+        assert!(listed(&call(cx, b, "get_view", serde_json::json!({}))));
+        assert!(!listed(&call(cx, a, "get_view", serde_json::json!({}))));
+
+        // A call without a client sees every tab and bookmark, as before.
+        let view = call(cx, None, "get_view", serde_json::json!({}));
+        assert!(view["tabs"].as_array().unwrap().iter().all(|t| t["foreign"].is_null()), "{view}");
+        assert!(view.to_string().contains(&a_root) && listed(&view));
+        cx.update(|_, cx| state::update_bookmarks(cx, |v| v.retain(|b| b.id != 4343)));
+
+        // A's connection ends: its tabs stay its own, still foreign to B.
+        std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::end_connection("conn-a", cx));
+        assert!(cx.update(|_, cx| ws.read(cx).owner_ended("conn-a")));
+        let view = call(cx, b, "get_view", serde_json::json!({}));
+        assert_eq!(view["tabs"][1]["foreign"], true, "{view}");
+        call(cx, None, "delete_annotations", serde_json::json!({ "topic": "clients-test" }));
     }
 
     #[gpui::test]
@@ -2256,7 +2582,7 @@ mod ui_tests {
         // Steps are numbered per project, and the tour of the open comparison is its own.
         let r = call(cx, "show_tour", serde_json::json!({ "topic": "same-topic" })).unwrap();
         assert!(matches!(&r, fastdiff_mcp::ToolResult::Ok(t) if t.contains("step 1 of 2")), "{r:?}");
-        let root = cx.update(|_, cx| ws.read(cx).tour.as_ref().and_then(|t| t.root.clone()));
+        let root = cx.update(|_, cx| ws.read(cx).active_tour().and_then(|t| t.root.clone()));
         assert_eq!(root, Some(annotations::project_root(&b)));
         // Deleting the topic with a cwd leaves the other project alone.
         call(cx, "delete_annotations", serde_json::json!({ "cwd": b, "topic": "same-topic" })).unwrap();

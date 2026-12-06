@@ -30,6 +30,9 @@ pub struct Tour {
     pub index: usize,
     /// Bumped when a tour starts, so the card flies in again.
     pub run: u64,
+    /// The MCP client that started it (None: the user): its steps go only to tabs that client
+    /// may use.
+    pub owner: Option<String>,
 }
 
 impl Tour {
@@ -188,7 +191,7 @@ pub fn render(tour: &Tour, loading: bool, ws: WeakEntity<Workspace>, cx: &mut Co
                         .tooltip("Next step (Alt+.)")
                         .on_click(move |_, window, cx| {
                             let _ = w3.update(cx, |w, cx| {
-                                if w.tour.as_ref().is_some_and(|t| t.index + 1 >= t.steps.len()) {
+                                if w.active_tour().is_some_and(|t| t.index + 1 >= t.steps.len()) {
                                     w.close_tour(cx);
                                 } else {
                                     w.tour_step(1, window, cx);
