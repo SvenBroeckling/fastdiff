@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::session::Session;
+use crate::session::{CLIENT_HELLO, Session};
 
 #[cfg(unix)]
 pub(crate) type Stream = std::os::unix::net::UnixStream;
@@ -409,6 +409,12 @@ fn serve_lines(
                 continue;
             }
         };
+        if message["method"] == CLIENT_HELLO && message.get("id").is_none() {
+            // Taken here, not by the session: only the stdio bridge sends it,
+            // so HTTP clients cannot. A notification: nothing is written back.
+            session.client_hello(id, message.get("params"));
+            continue;
+        }
         let slow = message.is_array() || message["method"] == "tools/call";
         if slow {
             let session = session.clone();
@@ -586,6 +592,68 @@ mod tests {
         assert_eq!(ended.recv_timeout(MUST), Ok(id));
         // The answer could not be written any more; the connection still ends cleanly.
         let _ = serving.join().unwrap();
+    }
+
+    /// A bridge's connection: the hello first, then a tool call without
+    /// `initialize`. The call carries the hello's cwd and pid, nothing is
+    /// written back for the hello, and the unnamed connection's end is
+    /// reported.
+    #[cfg(unix)]
+    #[test]
+    fn hello_reaches_tool_calls_and_gets_no_reply() {
+        let (session, calls, ended) = session();
+        let (agent, server) = Stream::pair().unwrap();
+        let serving = {
+            let session = session.clone();
+            thread::spawn(move || serve_connection(server, &session, PATIENT))
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let hello = json!({"jsonrpc": "2.0", "method": CLIENT_HELLO,
+                           "params": {"cwd": cwd.to_str().unwrap(), "pid": 4242}});
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "set_status", "arguments": {}}});
+        (&agent)
+            .write_all(format!("{hello}\n{call}\n").as_bytes())
+            .unwrap();
+        let call = calls.recv_timeout(MUST).unwrap();
+        assert_eq!(call.client, None);
+        assert_eq!(call.client_cwd.as_deref(), Some(cwd.as_path()));
+        assert_eq!(call.client_pid, Some(4242));
+        let id = call.session.clone().unwrap();
+        call.reply(ToolResult::Ok("done".into()));
+        agent.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(ended.recv_timeout(MUST), Ok(id));
+        serving.join().unwrap().unwrap();
+
+        // One line only: the call's answer. None for the hello.
+        let replies = replies(agent);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert_eq!(replies[0]["id"], 1);
+    }
+
+    /// A bridge without a hello (older than it): the calls carry no cwd.
+    #[cfg(unix)]
+    #[test]
+    fn no_hello_no_cwd() {
+        let (session, calls, ended) = session();
+        let (agent, in_flight) = serve_until_closed(&session, "c3");
+        let call = calls.recv_timeout(MUST).unwrap();
+        assert_eq!((call.client.as_deref(), call.client_cwd.as_deref(), call.client_pid), (Some("agent"), None, None));
+        call.reply(ToolResult::Ok("done".into()));
+        finish(&session, "c3", &in_flight, PATIENT);
+        assert_eq!(ended.try_recv().as_deref(), Ok("c3"));
+        assert_eq!(replies(agent).len(), 2);
+    }
+
+    /// A probe that connects and leaves without a word is reported too.
+    #[cfg(unix)]
+    #[test]
+    fn silent_connection_reports_its_end() {
+        let (session, _calls, ended) = session();
+        let (agent, server) = Stream::pair().unwrap();
+        drop(agent);
+        serve_connection(server, &session, PATIENT).unwrap();
+        assert!(ended.try_recv().is_ok());
     }
 
     #[test]

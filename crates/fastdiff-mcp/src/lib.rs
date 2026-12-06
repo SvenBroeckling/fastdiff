@@ -23,6 +23,7 @@ mod server;
 pub mod session;
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 use serde_json::{Map, Value};
@@ -120,6 +121,13 @@ pub struct ToolCall {
     pub client: Option<String>,
     /// The connection (stdio) or HTTP session the call came from.
     pub session: Option<String>,
+    /// The working directory of the `fastdiff --mcp` bridge the call came
+    /// through, from the hello it sends on connecting. `None` for HTTP, for
+    /// bridges older than the hello and for calls without a connection. Not
+    /// to be confused with a tool's own `cwd` argument.
+    pub client_cwd: Option<PathBuf>,
+    /// The process id of that bridge, from the same hello.
+    pub client_pid: Option<u32>,
     reply: Sender<ToolResult>,
 }
 
