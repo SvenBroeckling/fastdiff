@@ -2,6 +2,11 @@
 
 All notable changes to fastdiff. The downloads are on the release pages of [Forgejo](https://lorebase.eu/sven/fastdiff/releases) and GitHub.
 
+## Unreleased
+
+### Agents (MCP)
+- Several agent sessions can now share one window without getting in each other's way. A tab belongs to the session that opened it and shows its label (the name of the folder the session runs in, or the `label` it passes to `show_diff` or `set_status`), with a dot while it works. A tour stays in its tab: when another session brings its own tab forward, the card goes away and comes back at the same step when you return. A session sees and uses only its own tabs and yours. `get_view` lists other sessions' tabs only as "another session" and leaves out their files, cursor lines and bookmarks, and showing a comparison another session has open gives a tab of its own. `fastdiff --mcp` now tells the window the folder it runs in: relative paths default to it, and a session that reconnects from the same folder takes its old tabs back when it shows their comparison again or needs a tab for `goto` or `show_tour`. This keeps sessions apart for clarity and is no security boundary, since any process of your user can use the socket.
+
 ## 0.3.0 (2026-12-05)
 
 ### File comparison

@@ -24,6 +24,8 @@ pub struct Status {
     pub key: String,
     /// Shown as "<agent> is working".
     pub agent: String,
+    /// The agent's session label, shown after its name.
+    pub label: Option<String>,
     pub message: String,
     /// When the agent started working (its first status since the last clear).
     pub since: Instant,
@@ -45,15 +47,17 @@ impl Statuses {
     }
 
     /// Set or replace the status of `key`. A new message keeps the time the agent started.
-    pub fn set(&mut self, key: &str, agent: &str, message: &str, now: Instant) {
+    pub fn set(&mut self, key: &str, agent: &str, label: Option<&str>, message: &str, now: Instant) {
         let message = one_line(message);
+        let label = label.map(str::to_string);
         match self.list.iter_mut().find(|s| s.key == key) {
             Some(s) => {
                 s.agent = agent.to_string();
+                s.label = label;
                 s.message = message;
                 s.seen = now;
             }
-            None => self.list.push(Status { key: key.into(), agent: agent.into(), message, since: now, seen: now }),
+            None => self.list.push(Status { key: key.into(), agent: agent.into(), label, message, since: now, seen: now }),
         }
     }
 
@@ -90,13 +94,14 @@ fn one_line(message: &str) -> String {
     cut
 }
 
-fn has(key: &str, cx: &App) -> bool {
+/// Whether the agent `key` has a status (its tabs show a dot then).
+pub fn has(key: &str, cx: &App) -> bool {
     cx.try_global::<Statuses>().is_some_and(|s| s.list().iter().any(|s| s.key == key))
 }
 
-pub fn set(key: &str, agent: &str, message: &str, cx: &mut App) {
+pub fn set(key: &str, agent: &str, label: Option<&str>, message: &str, cx: &mut App) {
     cx.default_global::<Statuses>();
-    cx.update_global::<Statuses, _>(|s, _| s.set(key, agent, message, Instant::now()));
+    cx.update_global::<Statuses, _>(|s, _| s.set(key, agent, label, message, Instant::now()));
 }
 
 pub fn clear(key: &str, cx: &mut App) {
@@ -175,7 +180,10 @@ impl Workspace {
                 .gap_2()
                 .min_w_0()
                 .child(div().flex_none().size(px(8.0)).rounded_full().bg(theme.primary.opacity(if dim { 0.35 } else { 1.0 })))
-                .child(div().flex_none().text_color(theme.foreground).child(format!("{} is working", s.agent)))
+                .child(div().flex_none().text_color(theme.foreground).child(match &s.label {
+                    Some(l) => format!("{} ({l}) is working", s.agent),
+                    None => format!("{} is working", s.agent),
+                }))
                 .when(!s.message.is_empty(), |el| el.child(div().flex_1().min_w_0().truncate().child(s.message.clone())))
                 .when(s.message.is_empty(), |el| el.child(div().flex_1()))
                 .child(div().flex_none().child(elapsed(t)))
@@ -212,18 +220,19 @@ mod tests {
     fn bookkeeping() {
         let t0 = Instant::now();
         let mut s = Statuses::default();
-        s.set("c1", "claude-code", "Reading the diff", t0);
-        s.set("c2", "other", "Tour", t0 + Duration::from_secs(5));
+        s.set("c1", "claude-code", None, "Reading the diff", t0);
+        s.set("c2", "other", Some("repo"), "Tour", t0 + Duration::from_secs(5));
         // A new message replaces the old one and keeps the start time and the order.
-        s.set("c1", "claude-code", "Writing\nthe   notes", t0 + Duration::from_secs(60));
+        s.set("c1", "claude-code", Some("fastdiff"), "Writing\nthe   notes", t0 + Duration::from_secs(60));
         assert_eq!(s.list().len(), 2);
         assert_eq!((s.list()[0].message.as_str(), s.list()[0].since), ("Writing the notes", t0));
+        assert_eq!(s.list()[0].label.as_deref(), Some("fastdiff"));
         // Clearing one leaves the other.
         assert!(s.clear("c1"));
         assert!(!s.clear("c1"));
         assert_eq!(s.list()[0].key, "c2");
         // Stale after STALE without a call; a call keeps it.
-        s.set("c3", "x", "y", t0);
+        s.set("c3", "x", None, "y", t0);
         s.touch("c3", t0 + STALE);
         assert!(s.expire(t0 + STALE + Duration::from_secs(5)));
         assert_eq!(s.list().iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), ["c3"]);
