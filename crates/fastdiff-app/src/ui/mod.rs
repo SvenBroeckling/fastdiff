@@ -10,6 +10,7 @@ pub mod review_git;
 pub mod review_ui;
 mod gutter;
 mod tour;
+mod cards;
 mod bookmarks;
 mod colors;
 mod command;
@@ -272,6 +273,11 @@ pub struct Workspace {
     acting: Option<String>,
     /// Ticks for tab ids and for when a tab was last used.
     clock: u64,
+    /// A card (the tour card) being dragged by its header, and where it is meanwhile.
+    card_grab: Option<cards::Grab>,
+    card_live: Option<config::CardPos>,
+    /// The size of the comparison area, the last time it was drawn (cards stay inside).
+    main_size: std::rc::Rc<std::cell::Cell<gpui::Size<gpui::Pixels>>>,
     /// The clients whose connection ended; their tabs stay theirs until a new connection from
     /// the same folder takes them over.
     ended: std::collections::HashSet<String>,
@@ -315,6 +321,9 @@ impl Workspace {
             tour_runs: 0,
             acting: None,
             clock: 0,
+            card_grab: None,
+            card_live: None,
+            main_size: Default::default(),
             ended: Default::default(),
             clients: Default::default(),
             status_clock: false,
@@ -1645,7 +1654,8 @@ impl Render for Workspace {
             })
             .detach();
         }
-        let tour_card = self.active_tour().map(|t| tour::render(t, tour_loading, cx.entity().downgrade(), cx));
+        let card_pos = self.tour_card_pos(cx);
+        let tour_card = self.active_tour().map(|t| tour::render(t, tour_loading, card_pos, cx.entity().downgrade(), cx));
         let main = v_flex()
             .size_full()
             .relative()
@@ -1667,6 +1677,10 @@ impl Render for Workspace {
             })
             .children(self.render_agent_status(cx))
             .child(div().flex_1().min_h_0().children(content))
+            .child(cards::measure(self.main_size.clone()))
+            .when(self.card_grab.is_some(), |el| el.child(cards::release_watch(cx.entity().downgrade())))
+            // A card dragged by its header follows the mouse, inside this area.
+            .on_drag_move(cx.listener(|this, ev: &gpui::DragMoveEvent<cards::CardDrag>, _, cx| this.drag_card(ev, cx)))
             .children(tour_card);
         // The navigator of a folder or git comparison stays beside all of its tabs.
         let body = match self.active_tree().filter(|_| !focus) {
@@ -2741,6 +2755,80 @@ mod ui_tests {
         call(cx, "s4", Some(&dir), "goto", serde_json::json!({ "file": "b/x.rs" })).unwrap();
         assert_eq!(owners(cx), [None, Some("s4".to_string()), Some("s2".to_string())]);
         assert_eq!(cx.update(|_, cx| ws.read(cx).active), 1);
+    }
+
+    /// The tour card moves by its header, stays inside the comparison area, keeps its place in
+    /// the settings and goes back with a double click; the tour and the focus stay as they are.
+    #[gpui::test]
+    fn the_tour_card_moves(cx: &mut TestAppContext) {
+        let files = [("x.rs", "a\nb\nc\n", "a\nB\nc\n")];
+        let (ws, cx, dir) = tree_workspace(cx, "card", &files, false);
+        cx.simulate_resize(size(px(1400.0), px(900.0)));
+        let call = |cx: &mut VisualTestContext, name: &str, args: serde_json::Value| {
+            let r = std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool(name, &args, cx));
+            cx.run_until_parked();
+            r.unwrap()
+        };
+        let b = dir.join("b");
+        let _ = std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool("delete_annotations", &serde_json::json!({ "topic": "card-test" }), cx));
+        call(cx, "add_annotations", serde_json::json!({ "cwd": b, "topic": "card-test", "tour": true, "notes": [
+            { "file": "x.rs", "line": 2, "body": "One." }, { "file": "x.rs", "line": 3, "body": "Two." }] }));
+        call(cx, "show_tour", serde_json::json!({ "topic": "card-test", "cwd": b }));
+        // Let the card fly in.
+        let settle = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+        };
+        settle(cx);
+        let card = |cx: &mut VisualTestContext| cx.debug_bounds("tour-card").expect("the card is shown");
+        let saved = |cx: &mut VisualTestContext| cx.update(|_, cx| state::settings(cx).tour_card);
+        let focused = |cx: &mut VisualTestContext| cx.update(|window, cx| window.focused(cx));
+        let step = |cx: &mut VisualTestContext| cx.update(|_, cx| ws.read(cx).active_tour().map(|t| t.index));
+        let (before, focus) = (card(cx), focused(cx));
+        assert_eq!(saved(cx), None);
+        let drag = |cx: &mut VisualTestContext, by: gpui::Point<gpui::Pixels>| {
+            let from = cx.debug_bounds("tour-header").unwrap().center();
+            cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::default());
+            for k in 1..=4 {
+                cx.simulate_mouse_move(from + by * (k as f32 / 4.0), MouseButton::Left, gpui::Modifiers::default());
+            }
+            cx.simulate_mouse_up(from + by, MouseButton::Left, gpui::Modifiers::default());
+            settle(cx);
+        };
+
+        // 200 px left and 100 down.
+        drag(cx, gpui::point(px(-200.0), px(100.0)));
+        let moved = card(cx);
+        assert_eq!(moved.origin - before.origin, gpui::point(px(-200.0), px(100.0)));
+        let pos = saved(cx).expect("the place is saved");
+        assert_eq!((pos.right, pos.top), (cards::TOUR_DEFAULT.right + 200.0, cards::TOUR_DEFAULT.top + 100.0));
+        assert_eq!((step(cx), focused(cx)), (Some(0), focus.clone()), "moving changes neither the step nor the focus");
+
+        // Far up and to the right: it stops at the edges of the comparison area.
+        let area = cx.update(|_, cx| ws.read(cx).main_size.get());
+        drag(cx, gpui::point(px(3000.0), px(-3000.0)));
+        let pos = saved(cx).unwrap();
+        assert_eq!((pos.right, pos.top), (0.0, 0.0));
+        // Far to the left: the whole card stays in the area.
+        drag(cx, gpui::point(px(-5000.0), px(0.0)));
+        assert_eq!(saved(cx).unwrap().right, f32::from(area.width) - cards::TOUR_WIDTH);
+        // The window gets narrower: the card moves along and stays inside.
+        cx.simulate_resize(size(px(1000.0), px(900.0)));
+        settle(cx);
+        let area = cx.update(|_, cx| ws.read(cx).main_size.get());
+        let pos = cx.update(|_, cx| ws.read(cx).tour_card_pos(cx));
+        assert_eq!(pos.right, f32::from(area.width) - cards::TOUR_WIDTH);
+        assert!(card(cx).origin.x >= px(0.0));
+
+        // A double click on the header puts it back.
+        let header = cx.debug_bounds("tour-header").unwrap().center();
+        cx.simulate_event(gpui::MouseDownEvent { button: MouseButton::Left, position: header, modifiers: Default::default(), click_count: 2, first_mouse: false });
+        cx.simulate_event(gpui::MouseUpEvent { button: MouseButton::Left, position: header, modifiers: Default::default(), click_count: 2 });
+        settle(cx);
+        assert_eq!(saved(cx), None);
+        assert_eq!(cx.update(|_, cx| ws.read(cx).tour_card_pos(cx)), cards::TOUR_DEFAULT);
+        assert_eq!(step(cx), Some(0));
+        call(cx, "delete_annotations", serde_json::json!({ "topic": "card-test" }));
     }
 
     #[gpui::test]

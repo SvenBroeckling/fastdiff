@@ -158,6 +158,10 @@ A tour belongs to the tab it shows. When you switch to another tab, or another s
 its tab forward, the card goes away, and it comes back at the same step when you return to the
 tour's tab.
 
+If the card covers code you want to read, drag it by its header to another place. It stays
+inside the comparison area, and fastdiff keeps the place for the next tours and the next start.
+A double click on the header puts it back on the right.
+
 ### Annotations
 
 Annotations are notes on lines, from agents and from you: Ctrl+Shift+M on a line or a

@@ -111,6 +111,14 @@ impl Default for FileColumns {
     }
 }
 
+/// Where the user dragged a floating card (the tour card): its distance in pixels from the
+/// right and the top edge of the comparison area.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct CardPos {
+    pub right: f32,
+    pub top: f32,
+}
+
 pub const DEFAULT_UI_FONT_SIZE: f32 = 15.0;
 pub const DEFAULT_DIFF_FONT_SIZE: f32 = 13.0;
 
@@ -161,6 +169,8 @@ pub struct Settings {
     pub flat_list: bool,
     /// The optional columns of the file list (all comparisons).
     pub file_columns: FileColumns,
+    /// Where the tour card was dragged to; None: its default place.
+    pub tour_card: Option<CardPos>,
     /// Glob patterns of names to skip, separated by spaces or commas.
     pub exclude: String,
 
@@ -223,6 +233,7 @@ impl Default for Settings {
             show_identical: false,
             flat_list: false,
             file_columns: FileColumns::default(),
+            tour_card: None,
             exclude: fastdiff_tree::NameFilter::default_patterns().join(" "),
             mcp_enabled: false,
             mcp_stdio: true,
@@ -257,6 +268,10 @@ impl Settings {
         self.opacity = self.opacity.clamp(0.3, 1.0);
         self.context_lines = self.context_lines.min(100);
         self.tab_width = self.tab_width.clamp(1, 16);
+        // A hand-edited or broken position: the default place.
+        if self.tour_card.is_some_and(|p| !(p.right.is_finite() && p.top.is_finite())) {
+            self.tour_card = None;
+        }
     }
 
     pub fn exclude_patterns(&self) -> Vec<String> {
