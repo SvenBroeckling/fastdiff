@@ -1726,6 +1726,9 @@ pub(crate) fn test_app(cx: &mut gpui::TestAppContext, settings: impl FnOnce(&mut
         menus::install(cx);
         annotations::init(cx);
         review::init(cx);
+        // Tests call the tools in process. With the socket on, every test app of the process
+        // would race for the one endpoint, and its server threads would wake other tests' apps.
+        gpui::BorrowAppContext::update_global::<state::AppState, _>(cx, |s, _| s.settings.mcp_stdio = false);
         crate::mcp::init(cx);
         gpui::BorrowAppContext::update_global::<state::AppState, _>(cx, |s, _| settings(&mut s.settings));
     });

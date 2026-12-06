@@ -98,10 +98,12 @@ impl Session {
     }
 
     /// Sends the id of every connection that ends to `ended`: the same id
-    /// as [`ToolCall::session`] of its calls. Every stdio connection counts,
-    /// also one that never named its client or made a call (a probe that
-    /// connects and leaves), so the app must cope with ids it has not seen.
-    /// HTTP sessions have no end the server sees.
+    /// as [`ToolCall::session`] of its calls. Every stdio connection that
+    /// sent at least one line counts, also one that never named its client
+    /// or made a call, so the app must cope with ids it has not seen. A
+    /// connection that ends without a word is not reported: that is a probe,
+    /// such as a second fastdiff checking whether the endpoint is taken. HTTP
+    /// sessions have no end the server sees.
     ///
     /// A connection's id is sent only after the tool calls it started were
     /// answered or gave up (at most a few seconds later), so an app that
