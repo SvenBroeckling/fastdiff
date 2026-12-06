@@ -137,8 +137,11 @@ bookmarks, and `goto`, `show_tour` and `show_diff` never move or take over anoth
 tab. If two sessions show the same comparison, each gets a tab of its own. Without a `cwd`
 argument, a session's relative paths are taken from its own folder.
 
-When a session's connection ends, its tabs stay as they are. If it connects again from the same
-folder, its new connection takes them over, together with its tour.
+When a session's connection ends, its tabs stay as they are. A session that connects later from
+the same folder takes over such a tab, with its tour, when it needs it: when it shows that
+comparison again, or when it has no tab of its own and calls `goto` or `show_tour`. Reading with
+`get_view` takes nothing over, and sessions that were already connected never do, so a
+restarted session gets its tabs back even when other sessions work in the same folder.
 
 This keeps sessions apart for clarity. It is no security boundary: the socket is open to every
 process of your user, and any of them can call the tools.

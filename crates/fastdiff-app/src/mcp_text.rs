@@ -42,8 +42,9 @@ session's tab is in front, `goto` and `show_tour` switch to your most recently u
 - Your tabs show a label for your session: the name of the folder you were started in, or the \
 `label` you pass to `show_diff` or `set_status`. Without a `cwd` argument, relative paths are \
 taken from that folder too.
-- If your connection ends and you connect again from the same folder, your old tabs and your \
-tour are yours again.
+- If your connection ended and you connect again from the same folder, you take over one of \
+your old tabs (with its tour) when you need it: when you show its comparison again, or when you \
+have no tab and call `goto` or `show_tour`. `get_view` takes nothing over.
 
 Explaining with annotations
 - `add_annotations` puts notes on lines: `file` (absolute, or relative to `cwd`), `line` \
