@@ -322,11 +322,19 @@ fn accept_loop(
 /// only after the tool calls it started have been handled, at most
 /// `end_wait` later. The app gets calls and ends on separate channels; this
 /// way it never sees a connection end before one of its calls.
+///
+/// A connection that ends without sending a line is not reported at all.
+/// Those are probes: [`bind`] connects to see whether a server is alive, so
+/// every fastdiff that finds the endpoint taken (another window, or another
+/// test app of the same process) would otherwise send the app an end.
 fn serve_connection(stream: Stream, session: &Arc<Session>, end_wait: Duration) -> io::Result<()> {
     let id = crate::http::new_session_id();
     let in_flight = Arc::new(InFlight::default());
-    let result = serve_lines(stream, session, &id, &in_flight);
-    finish(session, &id, &in_flight, end_wait);
+    let mut spoke = false;
+    let result = serve_lines(stream, session, &id, &in_flight, &mut spoke);
+    if spoke {
+        finish(session, &id, &in_flight, end_wait);
+    }
     result
 }
 
@@ -381,11 +389,14 @@ impl Drop for CallGuard {
     }
 }
 
+/// Serves the connection's lines until it ends. `spoke` is set once a
+/// line that is not blank arrives.
 fn serve_lines(
     stream: Stream,
     session: &Arc<Session>,
     id: &str,
     in_flight: &Arc<InFlight>,
+    spoke: &mut bool,
 ) -> io::Result<()> {
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
     let mut reader = BufReader::new(stream);
@@ -400,6 +411,7 @@ fn serve_lines(
         if text.is_empty() {
             continue;
         }
+        *spoke = true;
         let message = match serde_json::from_str::<Value>(text) {
             Ok(message) => message,
             Err(_) => {
@@ -510,7 +522,9 @@ mod tests {
         (&agent).write_all(text.as_bytes()).unwrap();
         agent.shutdown(Shutdown::Write).unwrap();
         let in_flight = Arc::new(InFlight::default());
-        serve_lines(server, session, id, &in_flight).unwrap();
+        let mut spoke = false;
+        serve_lines(server, session, id, &in_flight, &mut spoke).unwrap();
+        assert!(spoke);
         (agent, in_flight)
     }
 
@@ -645,15 +659,46 @@ mod tests {
         assert_eq!(replies(agent).len(), 2);
     }
 
-    /// A probe that connects and leaves without a word is reported too.
+    /// A connection that sends no line is a probe: its end is not reported.
+    /// One that sends anything, even without `initialize`, is.
     #[cfg(unix)]
     #[test]
-    fn silent_connection_reports_its_end() {
+    fn only_connections_that_spoke_report_their_end() {
         let (session, _calls, ended) = session();
         let (agent, server) = Stream::pair().unwrap();
+        (&agent).write_all(b"\n  \n").unwrap();
         drop(agent);
         serve_connection(server, &session, PATIENT).unwrap();
-        assert!(ended.try_recv().is_ok());
+        assert!(ended.try_recv().is_err(), "a probe");
+
+        let (agent, server) = Stream::pair().unwrap();
+        let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+        (&agent).write_all(format!("{ping}\n").as_bytes()).unwrap();
+        agent.shutdown(Shutdown::Write).unwrap();
+        serve_connection(server, &session, PATIENT).unwrap();
+        assert!(ended.try_recv().is_ok(), "an unnamed connection that spoke");
+        assert_eq!(replies(agent).len(), 1);
+    }
+
+    /// What a second server does on finding the endpoint taken: its probe
+    /// connection to the first server reports no end there.
+    #[cfg(unix)]
+    #[test]
+    fn bind_probe_reports_no_end() {
+        let dir = std::env::temp_dir().join(format!("fdmcp-probe-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let endpoint = LocalEndpoint::new(dir.join("mcp.sock"));
+        let (session, _calls, ended) = session();
+        let mut server = LocalServer::start(endpoint.clone(), session.clone()).unwrap();
+        let (other, _other_calls, other_ended) = self::session();
+        let err = LocalServer::start(endpoint.clone(), other).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        // The probe's connection thread may still be running: give it the
+        // time to report, which it must not.
+        assert!(ended.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(other_ended.try_recv().is_err());
+        server.stop();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
