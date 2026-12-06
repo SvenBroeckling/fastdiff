@@ -113,10 +113,30 @@ impl Default for FileColumns {
 
 /// Where the user dragged a floating card (the tour card): its distance in pixels from the
 /// right and the top edge of the comparison area.
+/// A field missing in a hand-edited file takes its default.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(default)]
 pub struct CardPos {
     pub right: f32,
     pub top: f32,
+}
+
+impl CardPos {
+    /// The tour card's place until the user moves it.
+    pub const TOUR_DEFAULT: CardPos = CardPos { right: 24.0, top: 96.0 };
+}
+
+impl Default for CardPos {
+    fn default() -> Self {
+        Self::TOUR_DEFAULT
+    }
+}
+
+/// A card's place from the settings file; something that isn't one (a hand-edited file) is
+/// left out, and only the card goes back to its default place, not all the settings.
+fn lenient_card<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<CardPos>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 pub const DEFAULT_UI_FONT_SIZE: f32 = 15.0;
@@ -170,6 +190,7 @@ pub struct Settings {
     /// The optional columns of the file list (all comparisons).
     pub file_columns: FileColumns,
     /// Where the tour card was dragged to; None: its default place.
+    #[serde(deserialize_with = "lenient_card")]
     pub tour_card: Option<CardPos>,
     /// Glob patterns of names to skip, separated by spaces or commas.
     pub exclude: String,
@@ -413,6 +434,23 @@ mod tests {
         let mut s = s;
         s.sanitize();
         assert_eq!(s.tab_width, 16);
+    }
+
+    #[test]
+    fn a_broken_card_place_keeps_the_other_settings() {
+        // A missing field takes its default.
+        let s: Settings = serde_json::from_str(r#"{"dark_theme": "Nord", "tour_card": {"right": 10}}"#).unwrap();
+        assert_eq!((s.dark_theme.as_str(), s.tour_card), ("Nord", Some(CardPos { right: 10.0, top: CardPos::TOUR_DEFAULT.top })));
+        // Something that isn't a place: only the card goes back to its default place.
+        for broken in [r#""left""#, r#"{"right": "far"}"#, "true", "7"] {
+            let json = format!(r#"{{"dark_theme": "Nord", "tour_card": {broken}}}"#);
+            let s: Settings = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{broken}: {e}"));
+            assert_eq!((s.dark_theme.as_str(), s.tour_card), ("Nord", None), "{broken}");
+        }
+        // Saved and read again.
+        let s = Settings { tour_card: Some(CardPos { right: 1.5, top: 2.0 }), ..Default::default() };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.tour_card, s.tour_card);
     }
 
     #[test]

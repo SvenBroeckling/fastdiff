@@ -14,7 +14,7 @@ use super::{Workspace, state};
 use crate::config::CardPos;
 
 /// The tour card's place until the user moves it.
-pub const TOUR_DEFAULT: CardPos = CardPos { right: 24.0, top: 96.0 };
+pub const TOUR_DEFAULT: CardPos = CardPos::TOUR_DEFAULT;
 /// The tour card's width.
 pub const TOUR_WIDTH: f32 = 400.0;
 /// How much of a card stays in the area at least: its header.

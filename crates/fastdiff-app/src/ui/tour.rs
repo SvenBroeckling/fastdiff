@@ -145,23 +145,24 @@ pub fn render(tour: &Tour, loading: bool, pos: CardPos, ws: WeakEntity<Workspace
         .shadow_lg()
         .occlude()
         .child(
-            // The header is the handle: drag it to move the card, double click to put it back.
+            // The header's text is the handle: drag it to move the card, double click to put it
+            // back. The close button is beside it, so a click on it never starts a drag.
             h_flex()
-                .id("tour-header")
-                .debug_selector(|| "tour-header".into())
                 .gap_2()
-                .cursor_grab()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| this.grab_card(ev, cx)))
-                .on_drag(CardDrag, |_, _, _, cx| cx.new(|_| CardDrag))
                 .child(
                     v_flex()
+                        .id("tour-header")
+                        .debug_selector(|| "tour-header".into())
                         .flex_1()
                         .min_w_0()
+                        .cursor_grab()
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| this.grab_card(ev, cx)))
+                        .on_drag(CardDrag, |_, _, _, cx| cx.new(|_| CardDrag))
                         .child(div().text_xs().text_color(theme.muted_foreground).child(format!("Tour · step {} of {n}", i + 1)))
                         .child(div().font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(tour.topic.clone())),
                 )
                 .child(
-                    Button::new("tour-close").label("×").ghost().small().tooltip("Close the tour (Esc)").on_click(move |_, _, cx| {
+                    Button::new("tour-close").debug_selector(|| "tour-close".into()).label("×").ghost().small().tooltip("Close the tour (Esc)").on_click(move |_, _, cx| {
                         let _ = w1.update(cx, |w, cx| w.close_tour(cx));
                     }),
                 ),
