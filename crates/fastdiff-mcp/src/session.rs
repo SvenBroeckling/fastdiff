@@ -1,11 +1,13 @@
 //! The MCP protocol itself: JSON-RPC 2.0 messages in, responses out.
 //!
-//! Both transports use one [`Session`]. It serves many connections at once;
-//! the only thing it keeps per client is the `clientInfo` name, by the id the
-//! transport gives the connection (stdio) or HTTP session, so tool calls can
-//! say who made them.
+//! Both transports use one [`Session`]. It serves many connections at once.
+//! Per client it keeps the `clientInfo` name and, for stdio connections, the
+//! bridge's working directory and process id from its hello
+//! ([`CLIENT_HELLO`]), by the id the transport gives the connection (stdio)
+//! or HTTP session, so tool calls can say who made them.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -16,6 +18,12 @@ use crate::{Prompt, ServerInfo, Tool, ToolCall, ToolResult};
 
 /// The protocol versions this server speaks, newest first.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// The notification `fastdiff --mcp` sends first on every connection, before
+/// any line from its client: `{"cwd": "/abs/path", "pid": 1234}` in `params`,
+/// either of them may be missing. It is a notification, so no reply is
+/// written, and a GUI that does not know it ignores it like any other.
+pub const CLIENT_HELLO: &str = "notifications/fastdiff/client";
 
 /// How long a `tools/call` waits for the app by default.
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -43,10 +51,23 @@ pub struct Session {
     info: Arc<ServerInfo>,
     calls: Sender<ToolCall>,
     tool_timeout: Duration,
-    /// `clientInfo.name` by connection or HTTP session id.
-    clients: Arc<Mutex<HashMap<String, String>>>,
+    /// What is known about the client, by connection or HTTP session id.
+    clients: Arc<Mutex<HashMap<String, Client>>>,
     /// Told the id of every connection that ends (see [`Session::with_ended`]).
     ended: Option<Sender<String>>,
+}
+
+/// What a connection or HTTP session told about its client.
+#[derive(Debug, Default, Clone)]
+struct Client {
+    /// `clientInfo.name` from `initialize`.
+    name: Option<String>,
+    /// The bridge's working directory from [`CLIENT_HELLO`].
+    cwd: Option<PathBuf>,
+    /// The bridge's process id from [`CLIENT_HELLO`].
+    pid: Option<u32>,
+    /// True once the connection sent its [`CLIENT_HELLO`].
+    hello: bool,
 }
 
 /// A JSON-RPC error.
@@ -77,10 +98,10 @@ impl Session {
     }
 
     /// Sends the id of every connection that ends to `ended`: the same id
-    /// as [`ToolCall::session`] of its calls. Only connections that named
-    /// their client in `initialize` count (not probes that connect and
-    /// leave), and only stdio connections end that way; HTTP sessions have no
-    /// end the server sees.
+    /// as [`ToolCall::session`] of its calls. Every stdio connection counts,
+    /// also one that never named its client or made a call (a probe that
+    /// connects and leaves), so the app must cope with ids it has not seen.
+    /// HTTP sessions have no end the server sees.
     ///
     /// A connection's id is sent only after the tool calls it started were
     /// answered or gave up (at most a few seconds later), so an app that
@@ -206,18 +227,47 @@ impl Session {
         }
     }
 
-    /// Forget what is kept for a connection or HTTP session that ended.
+    /// Forget what is kept for a connection or HTTP session that ended, and
+    /// report its end (see [`Session::with_ended`]).
     pub fn forget(&self, from: &str) {
-        let known = self.clients.lock().unwrap_or_else(|e| e.into_inner()).remove(from).is_some();
-        if let Some(ended) = self.ended.as_ref().filter(|_| known) {
+        self.lock_clients().remove(from);
+        if let Some(ended) = &self.ended {
             // Nobody listens any more if the app is gone. Nothing to do then.
             let _ = ended.send(from.to_owned());
         }
     }
 
+    /// Takes the [`CLIENT_HELLO`] of the connection `from`: its `params`.
+    /// Only the first hello of a connection counts, so a client cannot
+    /// replace what its bridge sent. A `cwd` that is not an absolute path
+    /// and a `pid` that is not a number are left out.
+    pub(crate) fn client_hello(&self, from: &str, params: Option<&Value>) {
+        let mut clients = self.lock_clients();
+        let client = clients.entry(from.to_owned()).or_default();
+        if client.hello {
+            log::debug!("MCP: a second client hello on one connection, ignored");
+            return;
+        }
+        client.hello = true;
+        let params = params.unwrap_or(&Value::Null);
+        client.cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        client.pid = params
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok());
+    }
+
+    fn lock_clients(&self) -> std::sync::MutexGuard<'_, HashMap<String, Client>> {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn initialize(&self, params: &Map<String, Value>, from: Option<&str>) -> Value {
         if let (Some(from), Some(name)) = (from, params.get("clientInfo").and_then(|c| c.get("name")).and_then(Value::as_str)) {
-            self.clients.lock().unwrap_or_else(|e| e.into_inner()).insert(from.to_owned(), name.to_owned());
+            self.lock_clients().entry(from.to_owned()).or_default().name = Some(name.to_owned());
         }
         let requested = params.get("protocolVersion").and_then(Value::as_str);
         let version = requested
@@ -263,12 +313,14 @@ impl Session {
             }
         };
         let (reply, answer) = mpsc::channel();
-        let client = from.and_then(|f| self.clients.lock().unwrap_or_else(|e| e.into_inner()).get(f).cloned());
+        let client = from.and_then(|f| self.lock_clients().get(f).cloned()).unwrap_or_default();
         let call = ToolCall {
             name: name.to_owned(),
             arguments,
-            client,
+            client: client.name,
             session: from.map(str::to_owned),
+            client_cwd: client.cwd,
+            client_pid: client.pid,
             reply,
         };
         let no_answer = || ToolResult::Err(format!("{} did not answer", self.info.name));
@@ -613,12 +665,52 @@ mod tests {
     }
 
     #[test]
+    fn tool_calls_carry_the_client_hello() {
+        let (tx, rx) = mpsc::channel::<ToolCall>();
+        let s = Session::new(info(), tx);
+        let app = thread::spawn(move || {
+            for call in rx {
+                let who = format!("{:?} {:?} {:?}", call.client, call.client_cwd, call.client_pid);
+                call.reply(ToolResult::Ok(who));
+            }
+        });
+        let cwd = std::env::current_dir().unwrap();
+        s.client_hello("c1", Some(&json!({"cwd": cwd.to_str().unwrap(), "pid": 42})));
+        // Only the first hello counts.
+        s.client_hello("c1", Some(&json!({"cwd": "/elsewhere", "pid": 7})));
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": {"clientInfo": {"name": "agent-x", "version": "1"}}});
+        s.handle_value_from(init, Some("c1"));
+        // A relative cwd and a pid that is no u32 are left out.
+        s.client_hello("c2", Some(&json!({"cwd": "relative/dir", "pid": -1})));
+        s.client_hello("c3", None);
+        // HTTP goes through the session, which ignores the hello like any notification.
+        let hello = json!({"jsonrpc": "2.0", "method": CLIENT_HELLO, "params": {"cwd": cwd.to_str().unwrap(), "pid": 5}});
+        assert_eq!(s.handle_value_from(hello, Some("h1")), None);
+
+        let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "echo"}});
+        let text = |from: &str| {
+            let r = s.handle_value_from(call.clone(), Some(from)).unwrap();
+            r["result"]["content"][0]["text"].as_str().unwrap().to_string()
+        };
+        assert_eq!(text("c1"), format!("Some(\"agent-x\") Some({cwd:?}) Some(42)"));
+        assert_eq!(text("c2"), "None None None");
+        assert_eq!(text("c3"), "None None None");
+        assert_eq!(text("h1"), "None None None");
+        s.forget("c1");
+        assert_eq!(text("c1"), "None None None");
+        drop(s);
+        app.join().unwrap();
+    }
+
+    #[test]
     fn ended_connections_are_reported() {
         let (tx, _rx) = mpsc::channel();
         let (etx, erx) = mpsc::channel();
         let s = Session::new(info(), tx).with_ended(etx);
+        // A connection that never initialized or said anything ends too.
         s.forget("c0");
-        assert!(erx.try_recv().is_err(), "a connection that never initialized");
+        assert_eq!(erx.try_recv().as_deref(), Ok("c0"));
         let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                           "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "agent-x", "version": "1"}}});
         s.handle_value_from(init, Some("c1"));
@@ -710,6 +802,8 @@ mod tests {
             json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
                    "params": {"requestId": 1}}),
             json!({"jsonrpc": "2.0", "method": "no/such/notification"}),
+            // What a GUI that takes no hello (HTTP, or an older version) does with it.
+            json!({"jsonrpc": "2.0", "method": CLIENT_HELLO, "params": {"cwd": "/x", "pid": 1}}),
             json!({"jsonrpc": "2.0", "id": 5, "result": {}}),
         ] {
             assert_eq!(s.handle_text(&message.to_string()), None, "{message}");

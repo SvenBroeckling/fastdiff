@@ -1,16 +1,17 @@
 //! The stdio transport: `fastdiff --mcp` copies stdin and stdout to the
 //! local endpoint of the running GUI.
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::local::{LocalEndpoint, Stream};
-use crate::session::{codes, error_response_for};
+use crate::session::{CLIENT_HELLO, codes, error_response_for};
 
 /// How long the bridge waits for a GUI it started.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -34,7 +35,7 @@ pub fn bridge_stdio(endpoint: &LocalEndpoint, start_gui: impl FnOnce()) -> io::R
         }
     };
     match stream {
-        Some(stream) => forward(stream),
+        Some(stream) => forward(stream, io::stdin(), io::stdout()),
         None => answer_without_gui(endpoint),
     }
 }
@@ -50,8 +51,18 @@ fn wait_for_gui(endpoint: &LocalEndpoint) -> Option<Stream> {
     None
 }
 
-/// Copies lines in both directions until one side closes.
-fn forward(stream: Stream) -> io::Result<()> {
+/// Sends the hello, then copies lines between `input`/`output` (stdin and
+/// stdout) and the GUI until one side closes.
+fn forward(
+    stream: Stream,
+    input: impl Read + Send + 'static,
+    output: impl Write + Send + 'static,
+) -> io::Result<()> {
+    let cwd = std::env::current_dir().ok();
+    let hello = hello_line(cwd.as_deref(), std::process::id());
+    (&stream).write_all(hello.as_bytes())?;
+    (&stream).flush()?;
+
     let (done, finished) = mpsc::channel::<()>();
 
     let from_gui = stream.try_clone()?;
@@ -59,7 +70,7 @@ fn forward(stream: Stream) -> io::Result<()> {
     thread::Builder::new()
         .name("mcp-bridge-out".into())
         .spawn(move || {
-            if let Err(e) = copy_lines(BufReader::new(from_gui), io::stdout()) {
+            if let Err(e) = copy_lines(BufReader::new(from_gui), output) {
                 log::debug!("MCP bridge: GUI to stdout ended: {e}");
             }
             let _ = done_out.send(());
@@ -69,7 +80,7 @@ fn forward(stream: Stream) -> io::Result<()> {
     thread::Builder::new()
         .name("mcp-bridge-in".into())
         .spawn(move || {
-            if let Err(e) = copy_lines(io::stdin().lock(), &mut to_gui) {
+            if let Err(e) = copy_lines(BufReader::new(input), &mut to_gui) {
                 log::debug!("MCP bridge: stdin to GUI ended: {e}");
             }
             let _ = done.send(());
@@ -78,6 +89,18 @@ fn forward(stream: Stream) -> io::Result<()> {
     let _ = finished.recv();
     let _ = stream.shutdown(Shutdown::Both);
     Ok(())
+}
+
+/// The [`CLIENT_HELLO`] line: the bridge's working directory and process id.
+/// A working directory that is not valid UTF-8 is left out rather than sent
+/// mangled.
+fn hello_line(cwd: Option<&Path>, pid: u32) -> String {
+    let mut params = json!({"pid": pid});
+    if let Some(cwd) = cwd.and_then(Path::to_str) {
+        params["cwd"] = json!(cwd);
+    }
+    let hello = json!({"jsonrpc": "2.0", "method": CLIENT_HELLO, "params": params});
+    format!("{hello}\n")
 }
 
 /// Copies newline-terminated messages, flushing after each one.
@@ -157,6 +180,42 @@ mod tests {
         let mut out = Vec::new();
         copy_lines(&b"{\"a\":1}\n\n  \n{\"b\":2}"[..], &mut out).unwrap();
         assert_eq!(out, b"{\"a\":1}\n{\"b\":2}\n");
+    }
+
+    #[test]
+    fn hello_names_cwd_and_pid() {
+        let cwd = std::env::current_dir().unwrap();
+        let line = hello_line(Some(&cwd), 42);
+        assert!(line.ends_with('\n') && !line.trim_end().contains('\n'));
+        let hello: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            hello,
+            json!({"jsonrpc": "2.0", "method": CLIENT_HELLO,
+                   "params": {"cwd": cwd.to_str().unwrap(), "pid": 42}})
+        );
+        let hello: Value = serde_json::from_str(&hello_line(None, 7)).unwrap();
+        assert_eq!(hello["params"], json!({"pid": 7}));
+    }
+
+    /// What the GUI gets from a bridge: the hello first, then the client's lines.
+    #[cfg(unix)]
+    #[test]
+    fn bridge_sends_the_hello_first() {
+        let (gui, bridge) = Stream::pair().unwrap();
+        let (client_out, bridge_out) = Stream::pair().unwrap();
+        let input = &b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"[..];
+        forward(bridge, input, bridge_out).unwrap();
+        gui.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let lines: Vec<Value> = BufReader::new(gui)
+            .lines()
+            .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["method"], CLIENT_HELLO);
+        assert_eq!(lines[0]["params"]["pid"], std::process::id());
+        assert_eq!(lines[0]["params"]["cwd"], std::env::current_dir().unwrap().to_str().unwrap());
+        assert_eq!(lines[1]["method"], "ping");
+        drop(client_out);
     }
 
     #[test]
