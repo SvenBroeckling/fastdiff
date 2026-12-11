@@ -169,9 +169,22 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
+/// The hash of a key for its id: FNV-1a, then the finaliser of MurmurHash3. FNV-1a alone
+/// barely changes its top bits for keys that differ in their last bytes (`main..a` and
+/// `main..b` gave `c-2d29b7` and `c-2d29b4`); the finaliser spreads every bit over all of them.
+/// Ids already stored keep their value: they are looked up by key, never computed again.
+fn key_hash(key: &str) -> u64 {
+    let mut h = fnv1a(key.as_bytes());
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 33)
+}
+
 /// The id a key gets when it is free: `c-` and the first 6 hex digits of its hash.
 pub fn comparison_id(key: &str) -> String {
-    format!("c-{:06x}", fnv1a(key.as_bytes()) >> 40)
+    format!("c-{:06x}", key_hash(key) >> 40)
 }
 
 /// The comparison stored under `key`, or a new one. A known comparison gets `label` and
@@ -200,7 +213,7 @@ pub(crate) fn register(
         c.last_used = c.last_used.max(used);
         return Ok(c);
     }
-    let hash = format!("{:016x}", fnv1a(key.as_bytes()));
+    let hash = format!("{:016x}", key_hash(key));
     let taken = |id: &str| -> rusqlite::Result<bool> {
         conn.prepare_cached("SELECT 1 FROM comparisons WHERE id = ?1")?
             .exists([id])
@@ -483,6 +496,11 @@ mod tests {
         let id = comparison_id("x");
         assert!(id.starts_with("c-") && id.len() == 8, "{id}");
         assert_eq!(id, comparison_id("x"), "stable");
+        assert_eq!(comparison_id("view:one"), "c-737e3d", "the same in every build");
+        // Keys that differ in their last byte get ids that differ throughout.
+        let git = |r: &str| comparison_id(&format!("git:/r/.git|main..{r}"));
+        let (a, b) = (git("a"), git("b"));
+        assert!(a[2..].chars().zip(b[2..].chars()).filter(|(x, y)| x != y).count() >= 3, "{a} {b}");
     }
 
     #[test]

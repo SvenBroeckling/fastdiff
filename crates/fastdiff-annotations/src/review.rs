@@ -509,10 +509,12 @@ pub(crate) fn merge_connection_readers(conn: &Connection) -> rusqlite::Result<()
             None => client.to_string(),
         }
     };
+    // The sessions with such readers, and their clients: only there a guide under the client's
+    // name is theirs.
     let mut clients = HashSet::new();
     for (session, reader, repo, key) in &rows {
         let Some(client) = connection_reader(reader) else { continue };
-        clients.insert(client.to_string());
+        clients.insert((*session, client.to_string()));
         let to = new_name(client, repo, key);
         conn.execute(
             "INSERT INTO review_lines (session, reader, hash, credit, read, seconds, first, last)
@@ -536,7 +538,7 @@ pub(crate) fn merge_connection_readers(conn: &Connection) -> rusqlite::Result<()
         .collect::<rusqlite::Result<_>>()?;
     for (session, author, repo, key) in guides {
         let to = new_name(&author, &repo, &key);
-        if !clients.contains(&author) || to == author {
+        if !clients.contains(&(session, author.clone())) || to == author {
             continue;
         }
         conn.execute("UPDATE OR IGNORE review_guides SET author = ?3 WHERE session = ?1 AND author = ?2", params![session, author, to])?;
@@ -591,7 +593,11 @@ mod tests {
         s.add_review_credit(other.id, "claude-code (3f2a9c1b)", &[c(1, 1.0, 1.0)]).unwrap();
         s.set_review_guide(sess.id, "claude-code", "{}").unwrap();
         s.set_review_guide(sess.id, "rev-bot", "{}").unwrap();
+        // A session without connection readers: its guide under the client's name stays.
+        let third = s.review_session(&ComparisonKey::Git { common: "/w/fastdiff/.git".into(), revs: "main..y".into(), worktree: None }, "main..y").unwrap();
+        s.set_review_guide(third.id, "claude-code", "{}").unwrap();
         merge_connection_readers(&s.conn()).unwrap();
+        assert_eq!(s.review_guides(third.id).unwrap()[0].0, "claude-code");
         assert_eq!(s.review_readers(sess.id).unwrap(), ["claude-code (fastdiff)", "rev-bot (strict)"]);
         let l = s.review_lines(sess.id, "claude-code (fastdiff)").unwrap();
         assert!((l[&1].credit - 0.5).abs() < 1e-6 && (l[&1].seconds - 3.0).abs() < 1e-6 && l[&2].read);

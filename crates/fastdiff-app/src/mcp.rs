@@ -1194,6 +1194,45 @@ fn args_of_key(key: &ComparisonKey) -> Option<(Args, PathBuf)> {
     }
 }
 
+/// The text of the lines notes are put on: from the sides of a git comparison (a revision's
+/// blob, the index or the working tree), else from the file on disk. A note's anchor is that
+/// text, by which it finds its line again after edits.
+struct Anchors {
+    /// The old and new side, and the folder of the repository the notes' paths are in.
+    git: Option<([fastdiff_tree::SharedSource; 2], Vec<PathBuf>)>,
+}
+
+impl Anchors {
+    fn of(store: &Store, comparison: &str) -> Anchors {
+        let git = (|| {
+            let c = store.comparison_by_id(comparison).ok()??;
+            let (args, cwd) = args_of_key(&parse_key(&c.key)?)?;
+            let Request::Trees(spec) = cli::resolve_in(&args, &cwd).ok()? else { return None };
+            let workdir = spec.repo.as_ref()?.workdir()?;
+            let sources: [fastdiff_tree::SharedSource; 2] = [spec.sources.first()?.clone(), spec.sources.get(1)?.clone()];
+            let dirs = [Some(workdir.clone()), workdir.canonicalize().ok()].into_iter().flatten().collect();
+            Some((sources, dirs))
+        })();
+        Anchors { git }
+    }
+
+    /// The text of 1-based `line` of `path` on `side` (None: the new side); empty if unknown.
+    fn line(&self, path: &Path, side: Option<Side>, line: u32) -> String {
+        let old = side == Some(Side::Old);
+        let text = match &self.git {
+            Some((sources, dirs)) => {
+                let paths = [Some(path.to_path_buf()), path.canonicalize().ok()];
+                let rel = paths.iter().flatten().find_map(|p| dirs.iter().find_map(|d| p.strip_prefix(d).ok().map(Path::to_path_buf)));
+                rel.and_then(|r| sources[usize::from(!old)].read(&r.to_string_lossy().replace('\\', "/")).ok()).map(|b| String::from_utf8_lossy(&b).into_owned())
+            }
+            // Outside git a note is on the file itself; the old side's text isn't known.
+            None if old => None,
+            None => std::fs::read_to_string(path).ok(),
+        };
+        text.and_then(|t| t.lines().nth(line.saturating_sub(1) as usize).map(str::to_string)).unwrap_or_default()
+    }
+}
+
 /// Whether note `a` is the caller's own. `mine`: the caller's names ([`Caller::own_names`]),
 /// its current one first. The names of earlier versions count only in comparison `here` (the
 /// one the call works on), so an old, shared name like the client's alone doesn't reach other
@@ -1719,21 +1758,15 @@ fn annotation_call(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> A
                 _ => 1,
             };
             let comparison = note_comparison(args, caller, &cwd, false, cx)?.ok_or("no comparison")?;
+            let anchors = Anchors::of(&store, &comparison);
             let mut ids = Vec::new();
             for n in notes {
                 let file = s(n, "file").ok_or("every note needs a file")?;
                 let path = abs(&file, &cwd);
                 let line = u(n, "line").ok_or("every note needs a line")?;
                 let side = s(n, "side").map(|v| v.parse::<Side>().map_err(|e| e.to_string())).transpose()?;
-                // The line's text on disk, so the note finds its line after edits.
-                let anchor = if side == Some(Side::Old) {
-                    String::new()
-                } else {
-                    std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|t| t.lines().nth(line.saturating_sub(1) as usize).map(str::to_string))
-                        .unwrap_or_default()
-                };
+                // The line's text on its side, so the note finds its line after edits.
+                let anchor = anchors.line(&path, side, line);
                 let a = store
                     .add(NewAnnotation {
                         comparison: comparison.clone(),
@@ -1776,7 +1809,8 @@ fn annotation_call(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> A
         "update_annotation" => {
             let id = args.get("id").and_then(Value::as_i64).ok_or("id is required")?;
             let note = store.get(id).map_err(err)?.ok_or_else(|| format!("no annotation {id}"))?;
-            let here = note_comparison(args, caller, &cwd, false, cx).ok().flatten();
+            // The comparison matters only for a note under one of the caller's earlier names.
+            let here = if note.author == mine[0] { None } else { note_comparison(args, caller, &cwd, false, cx).ok().flatten() };
             may_change(&note, &mine, here.as_deref(), force)?;
             let change = Change {
                 body: s(args, "body"),
@@ -2081,6 +2115,49 @@ mod tests {
         });
         let ws = slot.borrow_mut().take().unwrap();
         (ws, cx)
+    }
+
+    /// A note on a revision comparison is anchored in that revision's text, not in the file on
+    /// disk: on the new side by default, on the old one with `side: "old"`.
+    #[gpui::test]
+    fn notes_are_anchored_in_their_side(cx: &mut gpui::TestAppContext) {
+        let (_ws, cx) = workspace(cx);
+        let dir = TestDir::new("fastdiff-mcp-anchor-");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let write = |x: &str| std::fs::write(repo.join("x.rs"), format!("fn f() {{\n    let x = {x};\n}}\n")).unwrap();
+        write("1");
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "one"]);
+        git(&["checkout", "-q", "-b", "a"]);
+        write("10");
+        git(&["commit", "-q", "-am", "ten"]);
+        git(&["checkout", "-q", "main"]);
+        // Neither side is what is on disk now.
+        write("5");
+        let caller = Caller { client: Some("t".into()), session: Some("anchor0000".into()), cwd: Some(repo.clone()) };
+        let added = std::ops::DerefMut::deref_mut(cx).update(|cx| {
+            call_tool_as("add_annotations", &json!({ "paths": ["main..a"], "notes": [
+                { "file": "x.rs", "line": 2, "body": "new" }, { "file": "x.rs", "line": 2, "side": "old", "body": "old" }] }), &caller, cx)
+        });
+        let Ok(ToolResult::Json(added)) = added else { panic!("{added:?}") };
+        let store = cx.update(|_, cx| annotations::store(cx).unwrap());
+        let anchor = |i: usize| store.get(added["ids"][i].as_i64().unwrap()).unwrap().unwrap().anchor;
+        assert_eq!((anchor(0).as_str(), anchor(1).as_str()), ("    let x = 10;", "    let x = 1;"));
     }
 
     /// Two git repositories (the first with a linked worktree) and a plain folder, each with a
