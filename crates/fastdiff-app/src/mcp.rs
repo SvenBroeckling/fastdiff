@@ -945,16 +945,18 @@ impl Caller {
 
     /// Tell the window who calls: its label (the `label` argument of `show_diff` and
     /// `set_status`, else its folder's name) and its folder, where a new connection takes over
-    /// the tabs of an ended one.
+    /// the tabs of an ended one. The label is kept for the connection, so a window that opens
+    /// later (after a `set_status` without one) gets it too.
     fn register(&self, args: &Value, name: &str, cx: &mut App) {
         let Some(owner) = self.owner() else { return };
-        let label = matches!(name, "show_diff" | "set_status").then(|| s(args, "label")).flatten();
-        if let Some(l) = label.as_deref().map(str::trim).filter(|l| !l.is_empty())
+        let given = matches!(name, "show_diff" | "set_status").then(|| s(args, "label")).flatten();
+        if let Some(l) = given.as_deref().map(str::trim).filter(|l| !l.is_empty())
             && cx.has_global::<Mcp>()
         {
             let l: String = l.chars().take(40).collect();
             cx.update_global::<Mcp, _>(|m, _| m.labels.insert(owner.clone(), l));
         }
+        let label = given.or_else(|| cx.try_global::<Mcp>()?.labels.get(&owner).cloned());
         let (cwd, client) = (self.default_cwd(), self.client.clone());
         let project = self.project(args, cx);
         in_window(cx, project.as_deref(), |ws, _, cx| {
@@ -1197,37 +1199,47 @@ fn args_of_key(key: &ComparisonKey) -> Option<(Args, PathBuf)> {
 /// The text of the lines notes are put on: from the sides of a git comparison (a revision's
 /// blob, the index or the working tree), else from the file on disk. A note's anchor is that
 /// text, by which it finds its line again after edits.
-struct Anchors {
-    /// The old and new side, and the folder of the repository the notes' paths are in.
-    git: Option<([fastdiff_tree::SharedSource; 2], Vec<PathBuf>)>,
+enum Anchors {
+    /// A git comparison: the old and new side, and the folders of the repository the notes'
+    /// paths are in.
+    Git([fastdiff_tree::SharedSource; 2], Vec<PathBuf>),
+    /// A git comparison that can't be resolved now (a branch deleted since, a git error): no
+    /// anchors, since the file on disk is neither side.
+    Unknown,
+    /// Folders or files: a note is on the file itself.
+    Disk,
 }
 
 impl Anchors {
     fn of(store: &Store, comparison: &str) -> Anchors {
+        let Some(key) = store.comparison_by_id(comparison).ok().flatten().and_then(|c| parse_key(&c.key)) else { return Anchors::Unknown };
+        if !matches!(key, ComparisonKey::Git { .. }) {
+            return Anchors::Disk;
+        }
         let git = (|| {
-            let c = store.comparison_by_id(comparison).ok()??;
-            let (args, cwd) = args_of_key(&parse_key(&c.key)?)?;
+            let (args, cwd) = args_of_key(&key)?;
             let Request::Trees(spec) = cli::resolve_in(&args, &cwd).ok()? else { return None };
             let workdir = spec.repo.as_ref()?.workdir()?;
             let sources: [fastdiff_tree::SharedSource; 2] = [spec.sources.first()?.clone(), spec.sources.get(1)?.clone()];
             let dirs = [Some(workdir.clone()), workdir.canonicalize().ok()].into_iter().flatten().collect();
-            Some((sources, dirs))
+            Some(Anchors::Git(sources, dirs))
         })();
-        Anchors { git }
+        git.unwrap_or(Anchors::Unknown)
     }
 
     /// The text of 1-based `line` of `path` on `side` (None: the new side); empty if unknown.
     fn line(&self, path: &Path, side: Option<Side>, line: u32) -> String {
         let old = side == Some(Side::Old);
-        let text = match &self.git {
-            Some((sources, dirs)) => {
+        let text = match self {
+            Anchors::Git(sources, dirs) => {
                 let paths = [Some(path.to_path_buf()), path.canonicalize().ok()];
                 let rel = paths.iter().flatten().find_map(|p| dirs.iter().find_map(|d| p.strip_prefix(d).ok().map(Path::to_path_buf)));
                 rel.and_then(|r| sources[usize::from(!old)].read(&r.to_string_lossy().replace('\\', "/")).ok()).map(|b| String::from_utf8_lossy(&b).into_owned())
             }
-            // Outside git a note is on the file itself; the old side's text isn't known.
-            None if old => None,
-            None => std::fs::read_to_string(path).ok(),
+            // The old side's text of folders or files isn't known.
+            Anchors::Unknown => None,
+            Anchors::Disk if old => None,
+            Anchors::Disk => std::fs::read_to_string(path).ok(),
         };
         text.and_then(|t| t.lines().nth(line.saturating_sub(1) as usize).map(str::to_string)).unwrap_or_default()
     }
@@ -2158,6 +2170,13 @@ mod tests {
         let store = cx.update(|_, cx| annotations::store(cx).unwrap());
         let anchor = |i: usize| store.get(added["ids"][i].as_i64().unwrap()).unwrap().unwrap().anchor;
         assert_eq!((anchor(0).as_str(), anchor(1).as_str()), ("    let x = 10;", "    let x = 1;"));
+        // A branch gone: no anchor, not the disk's text.
+        git(&["branch", "-q", "-D", "a"]);
+        let again = std::ops::DerefMut::deref_mut(cx).update(|cx| {
+            call_tool_as("add_annotations", &json!({ "comparison": added["comparison"], "notes": [{ "file": "x.rs", "line": 2, "body": "gone" }] }), &caller, cx)
+        });
+        let Ok(ToolResult::Json(again)) = again else { panic!("{again:?}") };
+        assert_eq!(store.get(again["ids"][0].as_i64().unwrap()).unwrap().unwrap().anchor, "");
     }
 
     /// Two git repositories (the first with a linked worktree) and a plain folder, each with a
@@ -2249,8 +2268,12 @@ mod tests {
         assert_eq!(windows(cx), 2);
         assert!(call(cx, "s4", &folder, "goto", json!({})).is_err());
         assert_eq!(windows(cx), 2, "goto without a target opens nothing");
+        // A label given before the window exists names the session's tab once it opens.
+        call(cx, "s4", &folder, "set_status", json!({ "message": "Looking", "label": "review" })).unwrap();
         call(cx, "s4", &folder, "show_diff", json!({ "paths": ["f.txt", "f.txt"] })).unwrap();
         assert_eq!(windows(cx), 3);
+        let view = call(cx, "s4", &folder, "get_view", json!({})).unwrap();
+        assert_eq!(view["tabs"][0]["label"], "review", "{view}");
         // A closed window is opened again.
         let handle = cx.update(|cx| window_for(Some(&project_key(&other)), cx).unwrap().0);
         cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()).unwrap());
