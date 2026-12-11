@@ -23,6 +23,10 @@ fn main() -> ExitCode {
     if args.mcp {
         return mcp::bridge();
     }
+    if args.serve {
+        ui::serve();
+        return ExitCode::SUCCESS;
+    }
     if args.review_status || args.review_report {
         return match headless_review::run(&args) {
             Ok(()) => ExitCode::SUCCESS,
@@ -47,6 +51,10 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         };
+    }
+    // A running fastdiff shows it in the window of its project, and this waits until it is closed.
+    if mcp::hand_over(&args) {
+        return ExitCode::SUCCESS;
     }
     let origin = (!matches!(request, input::Request::Start)).then(|| cli::origin(&args));
     ui::run(request, origin, args);

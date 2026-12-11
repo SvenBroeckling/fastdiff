@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use crate::{Prompt, ServerInfo, Tool, ToolCall, ToolResult};
+use crate::{OpenRequest, Prompt, ServerInfo, Tool, ToolCall, ToolResult};
 
 /// The protocol versions this server speaks, newest first.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -24,6 +24,15 @@ pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05
 /// either of them may be missing. It is a notification, so no reply is
 /// written, and a GUI that does not know it ignores it like any other.
 pub const CLIENT_HELLO: &str = "notifications/fastdiff/client";
+
+/// The request a `fastdiff a b` on the command line sends to the running
+/// fastdiff instead of opening a window of its own (see [`OpenRequest`]).
+/// Only the local endpoint takes it.
+pub const OPEN_REQUEST: &str = "fastdiff/open";
+
+/// The notification that follows the answer to an [`OPEN_REQUEST`] once
+/// what it opened is closed again.
+pub const OPEN_CLOSED: &str = "notifications/fastdiff/closed";
 
 /// How long a `tools/call` waits for the app by default.
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -55,6 +64,8 @@ pub struct Session {
     clients: Arc<Mutex<HashMap<String, Client>>>,
     /// Told the id of every connection that ends (see [`Session::with_ended`]).
     ended: Option<Sender<String>>,
+    /// Gets the [`OPEN_REQUEST`]s (see [`Session::with_open`]).
+    open: Option<Sender<OpenRequest>>,
 }
 
 /// What a connection or HTTP session told about its client.
@@ -94,6 +105,7 @@ impl Session {
             tool_timeout: DEFAULT_TOOL_TIMEOUT,
             clients: Arc::default(),
             ended: None,
+            open: None,
         }
     }
 
@@ -111,6 +123,19 @@ impl Session {
     pub fn with_ended(mut self, ended: Sender<String>) -> Self {
         self.ended = Some(ended);
         self
+    }
+
+    /// Sends every [`OPEN_REQUEST`] of the local endpoint to `open`. Without
+    /// it, the request gets a "method not found" error, as from a fastdiff
+    /// older than it.
+    pub fn with_open(mut self, open: Sender<OpenRequest>) -> Self {
+        self.open = Some(open);
+        self
+    }
+
+    /// Where [`OPEN_REQUEST`]s go, if the app takes them.
+    pub(crate) fn open_requests(&self) -> Option<&Sender<OpenRequest>> {
+        self.open.as_ref()
     }
 
     /// Sets how long a `tools/call` waits for the app (default 120 s).

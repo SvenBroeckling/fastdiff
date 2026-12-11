@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use fastdiff_annotations::review::YOU;
 use fastdiff_annotations::{Change, Filter, Kind, NewAnnotation, Side, Store};
-use fastdiff_mcp::{Prompt, PromptArgument, ServerHandle, ServerInfo, Session, Tool, ToolCall, ToolResult, Transport};
+use fastdiff_mcp::{OpenRequest, Opened, Prompt, PromptArgument, ServerHandle, ServerInfo, Session, Tool, ToolCall, ToolResult, Transport};
 use gpui::{AnyWindowHandle, App, BorrowAppContext as _, Global, WeakEntity};
 use serde_json::{Map, Value, json};
 
@@ -29,13 +29,34 @@ struct Mcp {
     calls: std::sync::mpsc::Sender<ToolCall>,
     /// Told the id of every stdio connection that ends.
     ended: std::sync::mpsc::Sender<String>,
+    /// Gets the comparisons handed over from the command line.
+    opens: std::sync::mpsc::Sender<OpenRequest>,
+    /// The one strong sender of the UI thread's channel: closing the channel wakes its reader,
+    /// which must happen on the UI thread (when the app ends), not on a forwarding thread.
+    _events: async_channel::Sender<Event>,
     info: Arc<ServerInfo>,
-    /// The window agents show things in.
-    workspace: Option<(AnyWindowHandle, WeakEntity<Workspace>)>,
+    /// The windows agents show things in, one per project.
+    windows: Vec<ProjectWindow>,
+    /// The project of a folder, as [`project_key`] found it.
+    projects: std::collections::HashMap<PathBuf, PathBuf>,
     /// What the servers are doing, for the settings dialog.
     http_status: String,
     local_status: String,
+    /// Another fastdiff has the local endpoint: this one takes it over when that one ends.
+    local_taken: bool,
 }
+
+/// A window and the project it is for.
+struct ProjectWindow {
+    /// The repository (its common git dir, shared by all its worktrees) or the folder. None: a
+    /// window of every project (tests).
+    project: Option<PathBuf>,
+    handle: AnyWindowHandle,
+    ws: WeakEntity<Workspace>,
+}
+
+/// How long `fastdiff --serve` stays without a window and without an agent before it ends.
+const IDLE_EXIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl Global for Mcp {}
 
@@ -44,13 +65,17 @@ enum Event {
     Call(ToolCall),
     /// A stdio connection ended (its id, as in [`ToolCall::session`]).
     Ended(String),
+    /// A comparison handed over from the command line.
+    Open(OpenRequest),
 }
 
-/// Pass what arrives on `rx` to the UI thread's channel, on a thread of its own.
-fn forward<T: Send + 'static>(name: &str, rx: std::sync::mpsc::Receiver<T>, to: async_channel::Sender<Event>, wrap: fn(T) -> Event) {
+/// Pass what arrives on `rx` to the UI thread's channel, on a thread of its own. The thread
+/// holds the channel weakly: only the UI thread closes it (see `Mcp::_events`).
+fn forward<T: Send + 'static>(name: &str, rx: std::sync::mpsc::Receiver<T>, to: &async_channel::Sender<Event>, wrap: fn(T) -> Event) {
+    let to = to.downgrade();
     let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
         while let Ok(v) = rx.recv() {
-            if to.send_blocking(wrap(v)).is_err() {
+            if to.upgrade().is_none_or(|to| to.send_blocking(wrap(v)).is_err()) {
                 break;
             }
         }
@@ -63,15 +88,18 @@ fn forward<T: Send + 'static>(name: &str, rx: std::sync::mpsc::Receiver<T>, to: 
 pub fn init(cx: &mut App) {
     let (tx, rx) = std::sync::mpsc::channel::<ToolCall>();
     let (etx, erx) = std::sync::mpsc::channel::<String>();
+    let (otx, orx) = std::sync::mpsc::channel::<OpenRequest>();
     let (atx, arx) = async_channel::unbounded::<Event>();
     // Server threads → UI thread.
-    forward("mcp-calls", rx, atx.clone(), Event::Call);
-    forward("mcp-ended", erx, atx, Event::Ended);
+    forward("mcp-calls", rx, &atx, Event::Call);
+    forward("mcp-ended", erx, &atx, Event::Ended);
+    forward("mcp-opens", orx, &atx, Event::Open);
     cx.spawn(async move |cx| {
         while let Ok(event) = arx.recv().await {
             cx.update(|cx| match event {
                 Event::Call(call) => handle(call, cx),
                 Event::Ended(id) => connection_ended(&id, cx),
+                Event::Open(request) => open_handed_over(request, cx),
             });
         }
     })
@@ -83,23 +111,122 @@ pub fn init(cx: &mut App) {
         local_key: None,
         calls: tx,
         ended: etx,
+        opens: otx,
+        _events: atx,
         info: Arc::new(server_info()),
-        workspace: None,
+        windows: Vec::new(),
+        projects: Default::default(),
         http_status: "HTTP: off".into(),
         local_status: "stdio: off".into(),
+        local_taken: false,
     });
     cx.observe_global::<state::AppState>(sync).detach();
     sync(cx);
 }
 
-/// The workspace of a window, where agents open comparisons.
-pub fn register_workspace(window: AnyWindowHandle, ws: WeakEntity<Workspace>, cx: &mut App) {
+/// The workspace of a window for `project` (see [`project_key`]), where agents of that project
+/// and comparisons of it from the command line open. None: a window for every project (tests).
+pub fn register_workspace(window: AnyWindowHandle, ws: WeakEntity<Workspace>, project: Option<PathBuf>, cx: &mut App) {
     if cx.has_global::<Mcp>() {
         cx.update_global::<Mcp, _>(|m, _| {
-            if m.workspace.as_ref().is_none_or(|(_, w)| w.upgrade().is_none()) {
-                m.workspace = Some((window, ws));
-            }
+            m.windows.retain(|w| w.ws.upgrade().is_some());
+            m.windows.push(ProjectWindow { project, handle: window, ws });
         });
+    }
+}
+
+/// The project of folder `dir`: its git repository's common dir (all worktrees of a repository
+/// share it), else the folder itself.
+pub fn project_key(dir: &Path) -> PathBuf {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let Ok(repo) = fastdiff_git::Repo::discover(dir) else { return canonical(dir) };
+    let git_dir = repo.git_dir();
+    // A linked worktree's git dir names the common one in its `commondir` file.
+    let common = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map(|c| git_dir.join(c.trim()))
+        .unwrap_or(git_dir);
+    canonical(&common)
+}
+
+/// [`project_key`], remembered per folder.
+fn project_of(dir: &Path, cx: &mut App) -> PathBuf {
+    if let Some(p) = cx.try_global::<Mcp>().and_then(|m| m.projects.get(dir)) {
+        return p.clone();
+    }
+    let project = project_key(dir);
+    if cx.has_global::<Mcp>() {
+        cx.update_global::<Mcp, _>(|m, _| m.projects.insert(dir.to_path_buf(), project.clone()));
+    }
+    project
+}
+
+/// The window for `project` (None: the active window, else any). A window registered without a
+/// project serves every project.
+fn window_for(project: Option<&Path>, cx: &mut App) -> Option<(AnyWindowHandle, gpui::Entity<Workspace>)> {
+    let active = cx.active_window();
+    let m = cx.try_global::<Mcp>()?;
+    let alive = m.windows.iter().filter_map(|w| Some((w, w.ws.upgrade()?)));
+    let fits: Vec<_> = alive.filter(|(w, _)| project.is_none() || w.project.is_none() || w.project.as_deref() == project).collect();
+    let (w, ws) = fits.iter().find(|(w, _)| project.is_none() && Some(w.handle) == active).or(fits.first())?;
+    Some((w.handle, ws.clone()))
+}
+
+/// Every window agents use.
+fn all_windows(cx: &App) -> Vec<(AnyWindowHandle, gpui::Entity<Workspace>)> {
+    cx.try_global::<Mcp>().map(|m| m.windows.iter().filter_map(|w| Some((w.handle, w.ws.upgrade()?))).collect()).unwrap_or_default()
+}
+
+/// Open a window for `project` with a start tab, for an agent or the command line.
+fn open_project_window(
+    request: Request,
+    origin: Option<crate::config::Origin>,
+    args: Args,
+    project: Option<PathBuf>,
+    cx: &mut App,
+) -> anyhow::Result<(AnyWindowHandle, gpui::Entity<Workspace>)> {
+    let (handle, ws) = crate::ui::open_window(request, origin, args, cx)?;
+    register_workspace(handle, ws.downgrade(), project, cx);
+    Ok((handle, ws))
+}
+
+/// Whether this fastdiff serves the local endpoint for `fastdiff --mcp`.
+pub fn serves_local(cx: &App) -> bool {
+    cx.try_global::<Mcp>().is_some_and(|m| m.local.is_some())
+}
+
+/// Every five seconds: take the local endpoint over when the fastdiff that had it ended, and
+/// with `serve` (`fastdiff --serve`) end the process once it had no window and no agent
+/// connected for [`IDLE_EXIT`].
+pub fn keep_alive(serve: bool, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut idle_since: Option<std::time::Instant> = None;
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+            let quit = cx.update(|cx| {
+                take_over_endpoint(cx);
+                let connections = cx.try_global::<Mcp>().and_then(|m| m.local.as_ref()).map_or(0, ServerHandle::connections);
+                if !serve || !cx.windows().is_empty() || connections > 0 {
+                    idle_since = None;
+                    return false;
+                }
+                idle_since.get_or_insert_with(std::time::Instant::now).elapsed() >= IDLE_EXIT
+            });
+            if quit {
+                log::info!("fastdiff --serve: no window and no agent for {IDLE_EXIT:?}, ending");
+                cx.update(|cx| cx.quit());
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+/// Try the local endpoint again if another fastdiff had it: it may have ended.
+fn take_over_endpoint(cx: &mut App) {
+    if cx.try_global::<Mcp>().is_some_and(|m| m.local_taken && m.local.is_none()) {
+        cx.update_global::<Mcp, _>(|m, _| m.local_key = None);
+        sync(cx);
     }
 }
 
@@ -114,9 +241,9 @@ fn sync(cx: &mut App) {
     let http_key = s.mcp_enabled.then(|| s.mcp_address.trim().to_string());
     let stdio = s.mcp_stdio;
     let local_key = Some(stdio);
-    let (calls, ended, info) = {
+    let (calls, ended, opens, info) = {
         let m = cx.global::<Mcp>();
-        (m.calls.clone(), m.ended.clone(), m.info.clone())
+        (m.calls.clone(), m.ended.clone(), m.opens.clone(), m.info.clone())
     };
     if cx.global::<Mcp>().http_key != http_key {
         if let Some(h) = cx.update_global::<Mcp, _>(|m, _| m.http.take()) {
@@ -148,13 +275,18 @@ fn sync(cx: &mut App) {
         if let Some(h) = cx.update_global::<Mcp, _>(|m, _| m.local.take()) {
             h.stop();
         }
+        let mut taken = false;
         let (handle, status) = if stdio {
             let ep = fastdiff_mcp::default_local_endpoint();
             let path = ep.path().display().to_string();
-            match fastdiff_mcp::serve_session(Session::new(info, calls).with_ended(ended), Transport::Local(ep)) {
+            let session = Session::new(info, calls).with_ended(ended).with_open(opens);
+            match fastdiff_mcp::serve_session(session, Transport::Local(ep)) {
                 Ok(h) => (Some(h), format!("stdio: ready for fastdiff --mcp ({path})")),
-                // Another fastdiff window serves agents already; this one stays quiet.
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => (None, "stdio: served by another fastdiff window".into()),
+                // Another fastdiff serves agents already; this one takes over when that one ends.
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    taken = true;
+                    (None, "stdio: served by another fastdiff window".into())
+                }
                 Err(e) => {
                     log::warn!("MCP over stdio: {e}");
                     (None, format!("stdio: not running ({e})"))
@@ -167,6 +299,7 @@ fn sync(cx: &mut App) {
             m.local = handle;
             m.local_key = local_key;
             m.local_status = status;
+            m.local_taken = taken;
         });
     }
 }
@@ -176,16 +309,24 @@ fn resolve_addr(a: &str) -> Option<std::net::SocketAddr> {
     a.parse().ok().or_else(|| a.to_socket_addrs().ok()?.next())
 }
 
-/// `fastdiff --mcp`: pass stdio to the running fastdiff's local socket, starting it if needed.
+/// `fastdiff --mcp`: pass stdio to the running fastdiff's local socket, starting `fastdiff
+/// --serve` (no window) if none runs.
 pub fn bridge() -> std::process::ExitCode {
     let ep = fastdiff_mcp::default_local_endpoint();
     let start = || {
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe)
+            let mut command = std::process::Command::new(exe);
+            command
+                .arg("--serve")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+                .stderr(std::process::Stdio::null());
+            // Its own process group: it serves other agents too and must outlive this one's.
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            if let Err(e) = command.spawn() {
+                log::warn!("fastdiff --mcp: cannot start fastdiff --serve: {e}");
+            }
         }
     };
     let code = match fastdiff_mcp::bridge_stdio(&ep, start) {
@@ -197,6 +338,96 @@ pub fn bridge() -> std::process::ExitCode {
     };
     // A thread may still wait on stdin.
     std::process::exit(code);
+}
+
+/// `fastdiff a b` while another fastdiff serves the local endpoint: that one shows it in the
+/// window of its project, and this waits until it is closed there (as `git difftool` expects).
+/// False: nobody took it, show it here.
+pub fn hand_over(args: &Args) -> bool {
+    // Files only this process can read: process substitution (/dev/fd/63) and the like.
+    if args.paths.iter().any(|p| (p.starts_with("/dev/") && p != "/dev/null") || p.starts_with("/proc/")) {
+        return false;
+    }
+    let Ok(cwd) = std::env::current_dir() else { return false };
+    let params = json!({
+        "cwd": cwd,
+        "paths": args.paths,
+        "cached": args.cached,
+        "repo": args.repo.as_ref().map(|r| cwd.join(r)),
+        "labels": args.labels,
+        "quick": args.quick,
+        "ignore_all_space": args.ignore_all_space,
+        "ignore_space_change": args.ignore_space_change,
+    });
+    match fastdiff_mcp::hand_over(&fastdiff_mcp::default_local_endpoint(), params) {
+        Ok(Opened::Closed) => true,
+        Ok(Opened::Refused(why)) => {
+            log::info!("the running fastdiff did not take the comparison: {why}");
+            false
+        }
+        Err(e) => {
+            log::debug!("no running fastdiff to hand the comparison to: {e}");
+            false
+        }
+    }
+}
+
+/// Show a comparison handed over from the command line in the window of its project, or a new
+/// one. The request is kept until its tab closes, which ends the waiting command.
+fn open_handed_over(request: OpenRequest, cx: &mut App) {
+    let p = &request.params;
+    let Some(cwd) = s(p, "cwd").map(PathBuf::from).filter(|c| c.is_absolute()) else {
+        request.opened(Err("cwd is required".into()));
+        return;
+    };
+    let args = Args {
+        paths: strings(p, "paths").unwrap_or_default(),
+        cached: b(p, "cached"),
+        repo: s(p, "repo").map(PathBuf::from),
+        labels: strings(p, "labels").unwrap_or_default(),
+        quick: b(p, "quick"),
+        ignore_all_space: b(p, "ignore_all_space"),
+        ignore_space_change: b(p, "ignore_space_change"),
+        ..Default::default()
+    };
+    let req = match cli::resolve_in(&args, &cwd) {
+        Ok(r) => r,
+        Err(e) => {
+            request.opened(Err(format!("{e:#}")));
+            return;
+        }
+    };
+    let origin = (!matches!(req, Request::Start)).then(|| cli::origin_in(&args, &cwd));
+    let project = project_of(args.repo.as_deref().unwrap_or(&cwd), cx);
+    let shown = match window_for(Some(&project), cx) {
+        Some((handle, ws)) => handle
+            .update(cx, |_, window, cx| {
+                let tab = ws.update(cx, |w, cx| {
+                    let origin = origin?;
+                    w.open_origin_request(req, origin, window, cx);
+                    w.active_tab_id()
+                });
+                window.activate_window();
+                (ws.clone(), tab)
+            })
+            .map_err(|e| format!("{e:#}")),
+        None => open_project_window(req, origin, args, Some(project), cx)
+            .map(|(handle, ws)| {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                let tab = ws.read(cx).active_tab_id().filter(|_| !ws.read(cx).active_is_start());
+                (ws, tab)
+            })
+            .map_err(|e| format!("cannot open a window: {e:#}")),
+    };
+    match shown {
+        Ok((ws, tab)) => {
+            request.opened(Ok(json!({})));
+            if let Some(tab) = tab {
+                ws.update(cx, |w, _| w.hold_while_open(tab, Box::new(request)));
+            }
+        }
+        Err(e) => request.opened(Err(e)),
+    }
 }
 
 // --- Tools -----------------------------------------------------------------------------------
@@ -307,6 +538,15 @@ fn server_info() -> ServerInfo {
             }, "required": ["file"]}),
         ),
         tool("get_view", "What the user sees", text::GET_VIEW, true, json!({"type": "object", "properties": {}})),
+        tool(
+            "open_window",
+            "Open the window",
+            text::OPEN_WINDOW,
+            false,
+            json!({"type": "object", "properties": {
+                "cwd": {"type": "string", "description": "Absolute directory whose project's window to open, if you have no working directory of your own (HTTP)."}
+            }}),
+        ),
         tool(
             "goto",
             "Go to a line, annotation or bookmark",
@@ -590,10 +830,9 @@ fn comparison_args(args: &Value) -> Args {
 /// new connection from the same working directory takes them over.
 fn connection_ended(id: &str, cx: &mut App) {
     agent_status::clear(id, cx);
-    in_window(cx, |ws, _, cx| {
+    for (_, ws) in all_windows(cx) {
         ws.update(cx, |w, _| w.connection_ended(id));
-        Ok(())
-    });
+    }
 }
 
 /// Who makes a call: the agent's connection or session, its client's name and the working
@@ -624,6 +863,13 @@ impl Caller {
         self.cwd.clone().filter(|d| d.is_absolute() && d.is_dir())
     }
 
+    /// The project whose window the agent uses: that of its working directory, else of the
+    /// call's `cwd` (HTTP clients have no working directory of their own). None: any window.
+    fn project(&self, args: &Value, cx: &mut App) -> Option<PathBuf> {
+        let dir = self.default_cwd().or_else(|| s(args, "cwd").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()))?;
+        Some(project_of(&dir, cx))
+    }
+
     /// Tell the window who calls: its label (the `label` argument of `show_diff` and
     /// `set_status`, else its folder's name) and its folder, where a new connection takes over
     /// the tabs of an ended one.
@@ -631,7 +877,8 @@ impl Caller {
         let Some(owner) = self.owner() else { return };
         let label = matches!(name, "show_diff" | "set_status").then(|| s(args, "label")).flatten();
         let (cwd, client) = (self.default_cwd(), self.client.clone());
-        in_window(cx, |ws, _, cx| {
+        let project = self.project(args, cx);
+        in_window(cx, project.as_deref(), |ws, _, cx| {
             ws.update(cx, |w, cx| w.register_client(&owner, client, cwd, label, cx));
             Ok(())
         });
@@ -722,7 +969,8 @@ fn set_status(args: &Value, caller: &Caller, cx: &mut App) -> ToolResult {
         return ToolResult::Ok("Status cleared.".into());
     }
     let agent = Who::of(args, caller.client.as_deref(), caller.session.as_deref()).author;
-    let label = in_window(cx, |ws, _, cx| Ok(ws.read(cx).client_label(&key))).and_then(Result::ok).flatten();
+    let project = caller.project(args, cx);
+    let label = in_window(cx, project.as_deref(), |ws, _, cx| Ok(ws.read(cx).client_label(&key))).and_then(Result::ok).flatten();
     agent_status::set(&key, &agent, label.as_deref(), &message, cx);
     ToolResult::Ok(format!(
         "fastdiff shows \"{agent} is working: {message}\". It goes away when you show your result \
@@ -737,18 +985,60 @@ fn call_tool_inner(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> R
         flush_reviews(cx);
         return review_tool(name, &args, annotations::store(cx).as_deref(), &Who::of(&args, None, None), client_cwd.as_deref());
     }
+    // Each project has its window. The tools that show something open it when it is missing,
+    // and close it again if they fail.
+    let project = caller.project(&args, cx);
+    let mut opened = None;
+    if opens_window(name, &args) && window_for(project.as_deref(), cx).is_none() {
+        let (handle, _) = open_project_window(Request::Start, None, Args::default(), project.clone(), cx)
+            .map_err(|e| format!("cannot open a window: {e:#}"))?;
+        opened = Some(handle);
+        caller.register(&args, name, cx);
+    }
+    if name == "open_window" {
+        let shown = in_window(cx, project.as_deref(), |_, window, _| {
+            window.activate_window();
+            Ok(())
+        });
+        let what = project.as_ref().map(|p| format!(" for {}", p.display())).unwrap_or_default();
+        return match (shown, opened) {
+            (Some(Ok(())), Some(_)) => Ok(ToolResult::Ok(format!("Opened a fastdiff window{what}."))),
+            (Some(Ok(())), None) => Ok(ToolResult::Ok(format!("The fastdiff window{what} is open; it is in front now."))),
+            _ => Err("cannot open a window".into()),
+        };
+    }
     // The tools that show something work on the caller's own tabs and the user's.
-    let result = in_window(cx, |ws, window, cx| {
+    let result = in_window(cx, project.as_deref(), |ws, window, cx| {
         ws.update(cx, |w, _| w.begin_call(caller.owner()));
         let result = ui_tool(name, &args, client_cwd.as_deref(), ws, window, cx);
         ws.update(cx, |w, _| w.end_call());
         result
     });
+    if let (Some(handle), Some(Err(e))) = (opened, &result)
+        && !e.is_empty()
+    {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
     match result {
         Some(Err(e)) if e.is_empty() => annotation_call(name, &args, client_cwd.as_deref(), cx),
         Some(r) => r,
-        None if matches!(name, "show_diff" | "show_file" | "get_view" | "show_tour" | "goto") => Err("No fastdiff window is open.".into()),
+        None if name == "get_view" => Ok(ToolResult::Json(json!({
+            "window": false,
+            "tabs": [],
+            "message": "No fastdiff window is open for this project. show_diff, show_file, goto, show_tour and open_window open one.",
+        }))),
+        None if matches!(name, "show_diff" | "show_file" | "show_tour" | "goto") => Err("No fastdiff window is open.".into()),
         None => annotation_call(name, &args, client_cwd.as_deref(), cx),
+    }
+}
+
+/// Whether tool `name` opens its project's window when there is none: those that show
+/// something, `goto` only with exactly one target.
+fn opens_window(name: &str, args: &Value) -> bool {
+    match name {
+        "show_diff" | "show_file" | "show_tour" | "open_window" => true,
+        "goto" => ["file", "annotation", "bookmark"].iter().filter(|k| args.get(**k).is_some()).count() == 1,
+        _ => false,
     }
 }
 
@@ -799,13 +1089,13 @@ fn ui_tool(
     }
 }
 
-/// Run `f` with the workspace and its window; None without one.
+/// Run `f` with the workspace of `project` (see [`window_for`]) and its window; None without one.
 fn in_window<R>(
     cx: &mut App,
+    project: Option<&Path>,
     f: impl FnOnce(&gpui::Entity<Workspace>, &mut gpui::Window, &mut App) -> Result<R, String>,
 ) -> Option<Result<R, String>> {
-    let (handle, ws) = cx.global::<Mcp>().workspace.clone()?;
-    let ws = ws.upgrade()?;
+    let (handle, ws) = window_for(project, cx)?;
     handle.update(cx, |_, window, cx| f(&ws, window, cx)).ok()
 }
 
@@ -1175,6 +1465,7 @@ mod tests {
                 "show_diff",
                 "show_file",
                 "get_view",
+                "open_window",
                 "goto",
                 "show_tour",
                 "add_annotations",
@@ -1223,11 +1514,153 @@ mod tests {
         let (_, cx) = cx.add_window_view(move |window, cx| {
             let ws = cx.new(|cx| Workspace::new(Request::Start, None, Args::default(), window, cx));
             *s2.borrow_mut() = Some(ws.clone());
-            register_workspace(window.window_handle(), ws.downgrade(), cx);
+            register_workspace(window.window_handle(), ws.downgrade(), None, cx);
             gpui_component::Root::new(ws, window, cx)
         });
         let ws = slot.borrow_mut().take().unwrap();
         (ws, cx)
+    }
+
+    /// Two git repositories (the first with a linked worktree) and a plain folder, each with a
+    /// file `f.txt`: (repo, its worktree, other repo, folder).
+    fn projects(dir: &Path) -> [PathBuf; 4] {
+        let git = |at: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(at)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let [repo, worktree, other, folder] = ["repo", "repo-wt", "other", "folder"].map(|n| dir.join(n));
+        for d in [&repo, &other, &folder] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("f.txt"), "one\n").unwrap();
+        }
+        for r in [&repo, &other] {
+            git(r, &["init", "-q", "-b", "main"]);
+            git(r, &["add", "."]);
+            git(r, &["commit", "-q", "-m", "base"]);
+        }
+        git(&repo, &["worktree", "add", "-q", "-b", "side", worktree.to_str().unwrap()]);
+        [repo, worktree, other, folder]
+    }
+
+    #[test]
+    fn worktrees_share_a_project() {
+        let dir = TestDir::new("fastdiff-mcp-project-");
+        let [repo, worktree, other, folder] = projects(&dir);
+        assert_eq!(project_key(&repo), project_key(&worktree));
+        assert_ne!(project_key(&repo), project_key(&other));
+        assert_eq!(project_key(&folder), folder.canonicalize().unwrap());
+    }
+
+    /// Without a window the tools that need none work; the others open the window of the
+    /// caller's project, and sessions of one project share it.
+    #[gpui::test]
+    fn one_window_per_project(cx: &mut gpui::TestAppContext) {
+        crate::ui::test_app(cx, |_| {});
+        let dir = TestDir::new("fastdiff-mcp-windows-");
+        let [repo, worktree, other, folder] = projects(&dir);
+        let call = |cx: &mut gpui::TestAppContext, session: &str, cwd: &Path, name: &str, args: Value| {
+            let r = cx.update(|cx| call_tool_for(name, &args, session, Some(cwd), cx));
+            cx.run_until_parked();
+            r.map(|r| match r {
+                ToolResult::Ok(t) => Value::String(t),
+                ToolResult::Json(v) => v,
+                ToolResult::Err(e) => panic!("{name}: {e}"),
+            })
+        };
+        let windows = |cx: &mut gpui::TestAppContext| cx.update(|cx| cx.windows().len());
+
+        let view = call(cx, "s1", &repo, "get_view", json!({})).unwrap();
+        assert_eq!(view["window"], false, "{view}");
+        call(cx, "s1", &repo, "add_annotations", json!({ "notes": [{ "file": "f.txt", "line": 1, "body": "x" }] })).unwrap();
+        call(cx, "s1", &repo, "list_annotations", json!({})).unwrap();
+        assert_eq!(windows(cx), 0, "reading and annotating need no window");
+
+        call(cx, "s1", &repo, "show_file", json!({ "file": "f.txt" })).unwrap();
+        assert_eq!(windows(cx), 1);
+        let view = call(cx, "s1", &repo, "get_view", json!({})).unwrap();
+        assert_eq!(view["tabs"].as_array().map(Vec::len), Some(1), "{view}");
+        // Another session in a worktree of the same repository: the same window.
+        let r = call(cx, "s2", &worktree, "open_window", json!({})).unwrap();
+        assert!(r.as_str().unwrap().contains("is open"), "{r}");
+        call(cx, "s2", &worktree, "show_file", json!({ "file": "f.txt" })).unwrap();
+        assert_eq!(windows(cx), 1);
+        // Another repository: a window of its own.
+        let r = call(cx, "s3", &other, "open_window", json!({})).unwrap();
+        assert!(r.as_str().unwrap().starts_with("Opened"), "{r}");
+        assert_eq!(windows(cx), 2);
+        let view = call(cx, "s3", &other, "get_view", json!({})).unwrap();
+        assert_eq!(view["tabs"][0]["title"], "New comparison", "{view}");
+        // A show that fails closes the window it opened.
+        assert!(call(cx, "s4", &folder, "show_tour", json!({ "topic": "none" })).is_err());
+        assert_eq!(windows(cx), 2);
+        assert!(call(cx, "s4", &folder, "goto", json!({})).is_err());
+        assert_eq!(windows(cx), 2, "goto without a target opens nothing");
+        call(cx, "s4", &folder, "show_diff", json!({ "paths": ["f.txt", "f.txt"] })).unwrap();
+        assert_eq!(windows(cx), 3);
+        // A closed window is opened again.
+        let handle = cx.update(|cx| window_for(Some(&project_key(&other)), cx).unwrap().0);
+        cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()).unwrap());
+        cx.run_until_parked();
+        assert_eq!(windows(cx), 2);
+        assert_eq!(call(cx, "s3", &other, "get_view", json!({})).unwrap()["window"], false);
+        call(cx, "s3", &other, "show_file", json!({ "file": "f.txt" })).unwrap();
+        assert_eq!(windows(cx), 3);
+    }
+
+    /// `fastdiff a b` with a fastdiff running: it shows the comparison in the window of its
+    /// project, and the command ends when that window (or tab) closes.
+    #[gpui::test]
+    fn comparisons_handed_over(cx: &mut gpui::TestAppContext) {
+        crate::ui::test_app(cx, |_| {});
+        cx.executor().allow_parking();
+        let dir = TestDir::new("fastdiff-mcp-handover-");
+        let [repo, _, _, _] = projects(&dir);
+        std::fs::write(repo.join("g.txt"), "two\n").unwrap();
+        let ep = fastdiff_mcp::LocalEndpoint::new(dir.join("mcp.sock"));
+        let (info, calls, opens) = cx.update(|cx| {
+            let m = cx.global::<Mcp>();
+            (m.info.clone(), m.calls.clone(), m.opens.clone())
+        });
+        let _server = fastdiff_mcp::serve_session(Session::new(info, calls).with_open(opens), Transport::Local(ep.clone())).unwrap();
+        let hand_over = |paths: [&'static str; 2]| {
+            let (ep, cwd) = (ep.clone(), repo.clone());
+            std::thread::spawn(move || fastdiff_mcp::hand_over(&ep, json!({ "cwd": cwd, "paths": paths })))
+        };
+        let wait = |cx: &mut gpui::TestAppContext, until: &dyn Fn(&mut App) -> bool| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if cx.update(until) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("timed out");
+        };
+        let first = hand_over(["f.txt", "g.txt"]);
+        wait(cx, &|cx| cx.windows().len() == 1);
+        let second = hand_over(["g.txt", "f.txt"]);
+        wait(cx, &|cx| window_for(None, cx).is_some_and(|(_, ws)| ws.read(cx).active_title().starts_with("g.txt")));
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1, "the same project: the same window");
+        assert!(!first.is_finished() && !second.is_finished(), "both wait for their tabs");
+        let handle = cx.update(|cx| window_for(None, cx).unwrap().0);
+        cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()).unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !(first.is_finished() && second.is_finished()) && std::time::Instant::now() < deadline {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(first.is_finished() && second.is_finished(), "closing the window ends both commands");
+        assert_eq!(first.join().unwrap().unwrap(), Opened::Closed);
+        assert_eq!(second.join().unwrap().unwrap(), Opened::Closed);
     }
 
     #[gpui::test]

@@ -79,15 +79,28 @@ with annotations right on the lines. When an agent talks about three files of a 
 shows only those; the file list says "N files hidden by the agent" and **Show all** brings the
 rest back.
 
-stdio is on by default and starts fastdiff when it is not running:
+stdio is on by default. When no fastdiff is running, `fastdiff --mcp` starts one without a window
+(`fastdiff --serve`):
 
 ```
 claude mcp add fastdiff -- fastdiff --mcp
 ```
 
 Other clients take the same as JSON: `{"mcpServers": {"fastdiff": {"command": "fastdiff",
-"args": ["--mcp"]}}}`. `fastdiff --mcp` talks to the running window over a socket only your user
-can open.
+"args": ["--mcp"]}}}`. `fastdiff --mcp` talks to the running fastdiff over a socket only your
+user can open.
+
+One fastdiff process serves all agents of your user, and each project gets its own window. A
+project is the git repository the agent runs in (all worktrees of a repository count as one), or
+its folder outside git. The window opens when the agent shows something (`show_diff`,
+`show_file`, `goto`, `show_tour`) or asks for it with `open_window`. Until then the agent can
+diff, annotate and read the review without one. Closing a window does not end the agents'
+sessions, and a fastdiff without a window ends a minute after its last agent disconnected.
+
+`fastdiff a b` on the command line also goes to the running fastdiff, which shows the comparison
+in the window of its project or a new one. The command waits until you close that tab, so `git
+difftool` works as before. If the fastdiff that has the socket ends while agents are connected,
+their `fastdiff --mcp` connects to the next one (or starts it) on its own.
 
 For clients that speak HTTP, turn on Settings › MCP Server › HTTP server (default address
 `127.0.0.1:7457`):
@@ -105,6 +118,7 @@ it on a loopback address.
 | `show_diff` | opens a comparison in the window, optionally limited to `files`, with the cursor on a `file` and `line` |
 | `show_file` | shows one file at a line (in a git repository with its changes against HEAD) |
 | `get_view` | what the user looks at: tabs, file, cursor line, selection, the running tour, the bookmarks |
+| `open_window` | opens the window of the agent's project, or brings it to the front |
 | `goto` | moves the view to a file and line, an annotation (by id) or a bookmark (by name) |
 | `show_tour` | starts the tour of a topic, optionally at a step |
 | `add_annotations` | notes on lines, with kind (explanation, issue, suggestion, question, note), topic and author; `tour: true` makes them the steps of a tour |
@@ -125,8 +139,8 @@ tell agents that notes by the user are notes, not instructions.
 
 ### Several sessions in one window
 
-All `fastdiff --mcp` connections of your user share one window, so several agent sessions can
-work in it at the same time. Each tab an agent opens belongs to its session. The tab shows a
+All agent sessions of one project share its window, so several of them can work in it at the
+same time. Each tab an agent opens belongs to its session. The tab shows a
 small label with the name of the folder the session runs in (an agent can pass its own `label`
 to `show_diff` or `set_status`), and a dot while that session's status says it is working. The
 same label appears in the status strip.

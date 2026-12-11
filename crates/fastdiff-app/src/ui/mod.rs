@@ -77,7 +77,18 @@ impl gpui::AssetSource for AppAssets {
     }
 }
 
+/// The window for the comparison on the command line.
 pub fn run(request: Request, origin: Option<Origin>, args: Args) {
+    launch(Some((request, origin, args)));
+}
+
+/// `fastdiff --serve`: no window until an agent shows something or a comparison is handed over
+/// from the command line.
+pub fn serve() {
+    launch(None);
+}
+
+fn launch(first: Option<(Request, Option<Origin>, Args)>) {
     let app = gpui_platform::application().with_assets(AppAssets);
     app.run(move |cx: &mut App| {
         gpui_component::init(cx);
@@ -88,37 +99,64 @@ pub fn run(request: Request, origin: Option<Origin>, args: Args) {
         crate::mcp::init(cx);
         menus::install(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        let blur = state::settings(cx).blur;
-        let bounds = WindowBounds::centered(None, size(px(1480.0), px(920.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            window_background: if blur {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Opaque
-            },
-            app_id: Some("fastdiff".into()),
-            ..TitleBar::window_options()
-        };
-        let window = cx.open_window(options, |window, cx| {
-            let ws = cx.new(|cx| Workspace::new(request, origin, args, window, cx));
-            crate::mcp::register_workspace(window.window_handle(), ws.downgrade(), cx);
-            cx.new(|cx| Root::new(ws, window, cx))
-        });
-        if let Err(e) = window {
-            eprintln!("fastdiff: cannot open window: {e:#}");
+        let serve = first.is_none();
+        if serve && !crate::mcp::serves_local(cx) {
+            // Another fastdiff has the endpoint, or the stdio setting is off.
+            log::warn!("fastdiff --serve: {}", crate::mcp::status(cx));
             cx.quit();
             return;
         }
+        if let Some((request, origin, args)) = first {
+            let dir = args.repo.clone().or_else(|| std::env::current_dir().ok());
+            let project = dir.map(|d| crate::mcp::project_key(&d));
+            match open_window(request, origin, args, cx) {
+                Ok((handle, ws)) => crate::mcp::register_workspace(handle, ws.downgrade(), project, cx),
+                Err(e) => {
+                    eprintln!("fastdiff: cannot open window: {e:#}");
+                    cx.quit();
+                    return;
+                }
+            }
+        }
         state::apply_appearance(cx);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+        // A window from the command line ends with its last window; `--serve` when it has no
+        // window and no agent any more, see `mcp::keep_alive`.
+        cx.on_window_closed(move |cx, _| {
+            if !serve && cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
-        cx.activate(true);
+        crate::mcp::keep_alive(serve, cx);
+        if !serve {
+            cx.activate(true);
+        }
     });
+}
+
+/// Open a window with a workspace for `request`.
+pub(crate) fn open_window(request: Request, origin: Option<Origin>, args: Args, cx: &mut App) -> anyhow::Result<(gpui::AnyWindowHandle, Entity<Workspace>)> {
+    let blur = state::settings(cx).blur;
+    let bounds = WindowBounds::centered(None, size(px(1480.0), px(920.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        window_background: if blur {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
+        app_id: Some("fastdiff".into()),
+        ..TitleBar::window_options()
+    };
+    let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let ws_slot = slot.clone();
+    let window = cx.open_window(options, move |window, cx| {
+        let ws = cx.new(|cx| Workspace::new(request, origin, args, window, cx));
+        *ws_slot.borrow_mut() = Some(ws.clone());
+        cx.new(|cx| Root::new(ws, window, cx))
+    })?;
+    let ws = slot.borrow_mut().take().ok_or_else(|| anyhow::anyhow!("the window has no workspace"))?;
+    Ok((window.into(), ws))
 }
 
 enum TabView {
@@ -285,6 +323,9 @@ pub struct Workspace {
     clients: std::collections::HashMap<String, Client>,
     /// The once-a-second repaint of the agent status runs.
     status_clock: bool,
+    /// What is kept while a tab (by id) is open: the request of a comparison handed over from
+    /// the command line, whose command waits until the tab closes.
+    held: Vec<(u64, Box<dyn std::any::Any>)>,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -327,6 +368,7 @@ impl Workspace {
             ended: Default::default(),
             clients: Default::default(),
             status_clock: false,
+            held: Vec::new(),
             _subs: vec![appearance_sub, activation_sub, state_sub],
         };
         cx.default_global::<agent_status::Statuses>();
@@ -589,6 +631,29 @@ impl Workspace {
         tab.used = self.clock;
         tab.owner = owner;
         tab
+    }
+
+    /// The id of the active tab.
+    pub(crate) fn active_tab_id(&self) -> Option<u64> {
+        self.tabs.get(self.active).map(|t| t.id)
+    }
+
+    /// Whether the active tab is a start tab (no comparison).
+    pub(crate) fn active_is_start(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| matches!(t.view, TabView::Start(_)))
+    }
+
+    /// Keep `held` while tab `id` is open. It is dropped when the tab closes, or the window.
+    pub(crate) fn hold_while_open(&mut self, id: u64, held: Box<dyn std::any::Any>) {
+        if self.tabs.iter().any(|t| t.id == id) {
+            self.held.push((id, held));
+        }
+    }
+
+    /// Drop what was held for tabs that are gone.
+    fn release_held(&mut self) {
+        let open: std::collections::HashSet<u64> = self.tabs.iter().map(|t| t.id).collect();
+        self.held.retain(|(id, _)| open.contains(id));
     }
 
     /// Who owns a new tab of comparison `tree`: whoever owns the comparison.
@@ -1209,6 +1274,7 @@ impl Workspace {
         let pos = ix;
         self.tabs.remove(ix);
         self.prune_clients();
+        self.release_held();
         if self.tabs.is_empty() {
             // The last tab: a new comparison instead of closing the window (Ctrl+Q quits).
             self.open(Request::Start, None, window, cx);
@@ -1963,7 +2029,7 @@ mod ui_tests {
         let (_, cx) = cx.add_window_view(move |window, cx| {
             let ws = cx.new(|cx| Workspace::new(Request::Trees(spec), origin, Args::default(), window, cx));
             *s2.borrow_mut() = Some(ws.clone());
-            crate::mcp::register_workspace(window.window_handle(), ws.downgrade(), cx);
+            crate::mcp::register_workspace(window.window_handle(), ws.downgrade(), None, cx);
             Root::new(ws, window, cx)
         });
         let ws: Entity<Workspace> = slot.borrow_mut().take().unwrap();
