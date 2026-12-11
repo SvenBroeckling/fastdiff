@@ -9,6 +9,9 @@ All notable changes to fastdiff. The downloads are on the release pages of [Forg
 - Each project has its own window: the git repository the agent runs in (all its worktrees count as one), or its folder outside git. Agents of one project share the window, as before.
 - `fastdiff a b` goes to the running fastdiff, which shows the comparison in the window of its project or a new one. The command waits until you close that tab, so `git difftool` works as before.
 - When the fastdiff an agent talks to ends, its `fastdiff --mcp` connects to the next one (or starts it) and goes on. Requests that were waiting at that moment get an error. A fastdiff that finds the socket taken takes it over once its owner ends.
+- Every comparison has a short id (`c-1a2b3c`). The tools that work on a comparison return it, `get_view` lists it for each tab, and the annotation and review tools take it as `comparison`. Without it they use the comparison `paths` name, else the agent's tab in front. Notes an agent adds belong to that comparison, and `list_annotations` and `delete_annotations` stay inside it unless asked for `"all"`.
+- An agent changes and deletes only its own notes. Another agent's need `force: true`, and notes by you are never touched. New tool `clear_annotations`: an agent removes its notes of a comparison (or of one topic) before a new round. The prompts use it.
+- Agents count as one reader in a review across their sessions: their client's name and session label (`claude-code (fastdiff)`), no longer a new reader for every connection. The same name is the default author of their notes. Tools that change something return the session id (`s-` and six characters).
 - `fastdiff --mcp` and the command line connect only to a socket that belongs to your user. Without `XDG_RUNTIME_DIR` the socket is in the shared temp folder, where another user could otherwise place one first.
 
 ## 0.3.2 (2026-12-06)

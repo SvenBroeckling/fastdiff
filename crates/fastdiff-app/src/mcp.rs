@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fastdiff_annotations::review::YOU;
-use fastdiff_annotations::{Change, Filter, Kind, NewAnnotation, Side, Store};
+use fastdiff_annotations::{Annotation, Change, ComparisonKey, Filter, Kind, NewAnnotation, Side, Store, Worktree};
 use fastdiff_mcp::{OpenRequest, Opened, Prompt, PromptArgument, ServerHandle, ServerInfo, Session, Tool, ToolCall, ToolResult, Transport};
 use gpui::{AnyWindowHandle, App, BorrowAppContext as _, Global, WeakEntity};
 use serde_json::{Map, Value, json};
@@ -39,6 +39,8 @@ struct Mcp {
     windows: Vec<ProjectWindow>,
     /// The project of a folder, as [`project_key`] found it.
     projects: std::collections::HashMap<PathBuf, PathBuf>,
+    /// The `label` each session gave (`show_diff`, `set_status`), by its key.
+    labels: std::collections::HashMap<String, String>,
     /// What the servers are doing, for the settings dialog.
     http_status: String,
     local_status: String,
@@ -116,6 +118,7 @@ pub fn init(cx: &mut App) {
         info: Arc::new(server_info()),
         windows: Vec::new(),
         projects: Default::default(),
+        labels: Default::default(),
         http_status: "HTTP: off".into(),
         local_status: "stdio: off".into(),
         local_taken: false,
@@ -468,8 +471,25 @@ fn review_props() -> Map<String, Value> {
     m
 }
 
+/// How an annotation tool names its comparison (default: that of your tab in front).
+fn note_scope_props(all: bool) -> Map<String, Value> {
+    let id = if all {
+        "The comparison id (from get_view or another tool's result), or \"all\" for every comparison. Default: the comparison of your tab in front, else the one paths name, else the uncommitted changes at cwd."
+    } else {
+        "The comparison id (from get_view or another tool's result). Default: the comparison of your tab in front, else the one paths name, else the uncommitted changes at cwd."
+    };
+    let v = json!({
+        "comparison": {"type": "string", "description": id},
+        "paths": {"type": "array", "items": {"type": "string"}, "description": "Name the comparison like the fastdiff command line instead of by id."},
+        "cached": {"type": "boolean", "description": "With paths: HEAD against the index."},
+        "repo": {"type": "string", "description": "With paths: the git repository, if not the one at cwd."}
+    });
+    v.as_object().cloned().unwrap_or_default()
+}
+
 fn comparison_props() -> Map<String, Value> {
     let v = json!({
+        "comparison": {"type": "string", "description": "A comparison id (from get_view or another tool's result) instead of paths."},
         "paths": {"type": "array", "items": {"type": "string"}, "description": "Like the fastdiff command line: files, folders or git revisions. Empty: uncommitted changes of the repository at cwd."},
         "cwd": {"type": "string", "description": "Absolute directory; relative paths and the git repository are taken from it."},
         "cached": {"type": "boolean", "description": "Compare HEAD with the index (staged changes)."},
@@ -525,7 +545,7 @@ fn server_info() -> ServerInfo {
                     "context": {"type": "integer", "minimum": 0, "description": "Context lines (default 3)."},
                     "ignore_whitespace": {"type": "boolean"},
                     "max_bytes": {"type": "integer", "description": "Stop adding files after this much text (default 200000)."},
-                    "reader": {"type": "string", "description": "Your name for review coverage (default: your client's name and session)."}
+                    "reader": {"type": "string", "description": "Your name for review coverage (default: your client's name and session label)."}
                 }),
                 &[],
             ),
@@ -597,23 +617,31 @@ fn server_info() -> ServerInfo {
             "Annotate lines",
             text::ADD_ANNOTATIONS,
             false,
-            json!({"type": "object", "properties": {
-                "notes": {"type": "array", "items": note},
-                "cwd": {"type": "string"},
-                "topic": {"type": "string"},
-                "author": {"type": "string", "description": "Your name, shown with the notes."},
-                "tour": {"type": "boolean", "description": "Make the notes, in the order given, the steps of a tour of the topic (after its existing steps). Needs topic."}
-            }, "required": ["notes"]}),
+            with(
+                note_scope_props(false),
+                json!({
+                    "notes": {"type": "array", "items": note},
+                    "cwd": {"type": "string"},
+                    "topic": {"type": "string"},
+                    "author": {"type": "string", "description": "Your name, shown with the notes (default: your client's name and session label)."},
+                    "tour": {"type": "boolean", "description": "Make the notes, in the order given, the steps of a tour of the topic (after its existing steps). Needs topic."}
+                }),
+                &["notes"],
+            ),
         ),
         tool(
             "list_annotations",
             "List annotations",
             text::LIST_ANNOTATIONS,
             true,
-            json!({"type": "object", "properties": {
-                "file": {"type": "string"}, "under": {"type": "string"}, "cwd": {"type": "string"},
-                "topic": {"type": "string"}, "author": {"type": "string"}, "include_resolved": {"type": "boolean"}
-            }}),
+            with(
+                note_scope_props(true),
+                json!({
+                    "file": {"type": "string"}, "under": {"type": "string"}, "cwd": {"type": "string"},
+                    "topic": {"type": "string"}, "author": {"type": "string"}, "include_resolved": {"type": "boolean"}
+                }),
+                &[],
+            ),
         ),
         tool(
             "update_annotation",
@@ -625,7 +653,9 @@ fn server_info() -> ServerInfo {
                 "kind": {"type": "string", "enum": ["explanation", "issue", "suggestion", "question", "note"]},
                 "line": {"type": "integer", "minimum": 1}, "end_line": {"type": "integer", "minimum": 1},
                 "resolved": {"type": "boolean"},
-                "step": {"type": "integer", "minimum": 0, "description": "New tour step; 0 takes the note out of the tour."}
+                "step": {"type": "integer", "minimum": 0, "description": "New tour step; 0 takes the note out of the tour."},
+                "author": {"type": "string", "description": "The author you act as (default: your client's name and session label)."},
+                "force": {"type": "boolean", "description": "Change another agent's note. Notes by the user are never changed."}
             }, "required": ["id"]}),
         ),
         tool(
@@ -633,11 +663,32 @@ fn server_info() -> ServerInfo {
             "Delete annotations",
             text::DELETE_ANNOTATIONS,
             false,
-            json!({"type": "object", "properties": {
-                "ids": {"type": "array", "items": {"type": "integer"}},
-                "topic": {"type": "string"}, "file": {"type": "string"}, "under": {"type": "string"},
-                "author": {"type": "string"}, "cwd": {"type": "string"}
-            }}),
+            with(
+                note_scope_props(true),
+                json!({
+                    "ids": {"type": "array", "items": {"type": "integer"}},
+                    "topic": {"type": "string"}, "file": {"type": "string"}, "under": {"type": "string"},
+                    "author": {"type": "string", "description": "Only notes by this author, who you act as (default: your client's name and session label)."},
+                    "cwd": {"type": "string"},
+                    "force": {"type": "boolean", "description": "Delete other agents' notes too. Notes by the user are never deleted."}
+                }),
+                &[],
+            ),
+        ),
+        tool(
+            "clear_annotations",
+            "Clear your annotations",
+            text::CLEAR_ANNOTATIONS,
+            false,
+            with(
+                note_scope_props(false),
+                json!({
+                    "topic": {"type": "string", "description": "Only the notes of this topic."},
+                    "author": {"type": "string", "description": "The author you act as (default: your client's name and session label)."},
+                    "cwd": {"type": "string"}
+                }),
+                &[],
+            ),
         ),
         tool("get_review", "Review state", text::GET_REVIEW, true, with(review_props(), json!({}), &[])),
         tool(
@@ -849,6 +900,9 @@ fn comparison_args(args: &Value) -> Args {
 /// new connection from the same working directory takes them over.
 fn connection_ended(id: &str, cx: &mut App) {
     agent_status::clear(id, cx);
+    if cx.has_global::<Mcp>() {
+        cx.update_global::<Mcp, _>(|m, _| m.labels.remove(id));
+    }
     for (_, ws) in all_windows(cx) {
         ws.update(cx, |w, _| w.connection_ended(id));
     }
@@ -895,12 +949,212 @@ impl Caller {
     fn register(&self, args: &Value, name: &str, cx: &mut App) {
         let Some(owner) = self.owner() else { return };
         let label = matches!(name, "show_diff" | "set_status").then(|| s(args, "label")).flatten();
+        if let Some(l) = label.as_deref().map(str::trim).filter(|l| !l.is_empty())
+            && cx.has_global::<Mcp>()
+        {
+            let l: String = l.chars().take(40).collect();
+            cx.update_global::<Mcp, _>(|m, _| m.labels.insert(owner.clone(), l));
+        }
         let (cwd, client) = (self.default_cwd(), self.client.clone());
         let project = self.project(args, cx);
         in_window(cx, project.as_deref(), |ws, _, cx| {
             ws.update(cx, |w, cx| w.register_client(&owner, client, cwd, label, cx));
             Ok(())
         });
+    }
+}
+
+impl Caller {
+    /// The session id as agents and the user see it: `s-` and its first 6 characters.
+    fn short_session(&self) -> Option<String> {
+        self.session.as_ref().map(|id| format!("s-{}", id.chars().take(6).collect::<String>()))
+    }
+
+    /// The session's label: the one it gave, else the name of its working directory.
+    fn label(&self, cx: &App) -> Option<String> {
+        let given = self.owner().and_then(|o| cx.try_global::<Mcp>()?.labels.get(&o).cloned());
+        given.or_else(|| self.default_cwd()?.file_name().map(|n| n.to_string_lossy().into_owned()))
+    }
+
+    /// Who the agent is across its sessions: its client's name and its label
+    /// (`claude-code (fastdiff)`). Its reader name in reviews and the default author of its
+    /// notes, never the user's.
+    fn identity(&self, cx: &App) -> String {
+        let client = self.client.as_deref().map(str::trim).filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(YOU)).unwrap_or("agent");
+        match self.label(cx) {
+            Some(label) => format!("{client} ({label})"),
+            None => client.to_string(),
+        }
+    }
+
+    /// The author the call acts as: its `author` argument (never the user), else its identity.
+    fn author(&self, args: &Value, cx: &App) -> String {
+        s(args, "author").filter(|a| !a.trim().eq_ignore_ascii_case(YOU)).unwrap_or_else(|| self.identity(cx))
+    }
+}
+
+/// The tools that change something: their results name the caller's session.
+fn changes(name: &str) -> bool {
+    matches!(
+        name,
+        "set_status" | "show_diff" | "show_file" | "goto" | "show_tour" | "open_window" | "get_view" | "add_annotations" | "update_annotation" | "delete_annotations" | "clear_annotations" | "set_review_guide"
+    )
+}
+
+/// `result` with the comparison id and the session id: fields of a JSON object (a `comparison`
+/// that held the label keeps it as `label`), or a last line of a text.
+fn with_ids(result: ToolResult, comparison: Option<&str>, session: Option<&str>) -> ToolResult {
+    match result {
+        ToolResult::Json(Value::Object(mut o)) => {
+            if let Some(c) = comparison
+                && let Some(old) = o.insert("comparison".into(), json!(c))
+                && old != json!(c)
+            {
+                o.entry("label").or_insert(old);
+            }
+            if let Some(id) = session {
+                o.insert("session".into(), json!(id));
+            }
+            ToolResult::Json(Value::Object(o))
+        }
+        ToolResult::Ok(mut text) => {
+            let ids: Vec<String> = [comparison.map(|c| format!("comparison {c}")), session.map(|id| format!("session {id}"))].into_iter().flatten().collect();
+            if !ids.is_empty() {
+                text.push_str(&format!("\n({})", ids.join(", ")));
+            }
+            ToolResult::Ok(text)
+        }
+        other => other,
+    }
+}
+
+/// Whether a call names its comparison by `paths`, `cached` or `repo`.
+fn names_comparison(args: &Value) -> bool {
+    ["paths", "cached", "repo"].iter().any(|k| args.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+/// The comparison of the caller's tab in front (its own or the user's): its key and label.
+fn tab_comparison(caller: &Caller, project: Option<&Path>, cx: &mut App) -> Option<(ComparisonKey, String)> {
+    let owner = caller.owner();
+    in_window(cx, project, |ws, _, cx| {
+        let review = ws.update(cx, |w, cx| {
+            w.begin_call(owner);
+            let r = w.target_review(cx);
+            w.end_call();
+            r
+        });
+        Ok(review.map(|r| (r.read(cx).key.clone(), r.read(cx).label.clone())))
+    })
+    .and_then(Result::ok)
+    .flatten()
+}
+
+/// The stored id of a comparison, registered if new.
+fn comparison_id(store: &Store, key: &ComparisonKey, label: &str) -> Result<String, String> {
+    store.comparison(key, label).map(|c| c.id).map_err(|e| e.to_string())
+}
+
+/// The comparison an annotation tool works on: `comparison` (an id; `"all"` with `all`: every
+/// comparison, None), else the one `paths`, `cached` or `repo` name, else that of the caller's
+/// tab in front, else the uncommitted changes at `cwd`.
+fn note_comparison(args: &Value, caller: &Caller, cwd: &Path, all: bool, cx: &mut App) -> Result<Option<String>, String> {
+    let store = annotations::store(cx).ok_or("the annotation database is not available")?;
+    if let Some(id) = s(args, "comparison") {
+        if all && id == "all" {
+            return Ok(None);
+        }
+        let c = store.comparison_by_id(&id).map_err(|e| e.to_string())?;
+        return c.map(|c| Some(c.id)).ok_or_else(|| format!("no comparison {id}"));
+    }
+    let (key, label) = if names_comparison(args) {
+        crate::ui::review::comparison_key(Some(&cli::origin_in(&comparison_args(args), cwd)), "")
+    } else {
+        let project = caller.project(args, cx);
+        match tab_comparison(caller, project.as_deref(), cx) {
+            Some(k) => k,
+            None => crate::ui::review::comparison_key(Some(&cli::origin_in(&Args::default(), cwd)), ""),
+        }
+    };
+    comparison_id(&store, &key, &label).map(Some)
+}
+
+/// What a review tool (or `diff`) compares: the command line arguments and the folder they are
+/// taken from. `comparison` (an id) first, else `paths`, `cached` or `repo`, else (with
+/// `tab`) the comparison of the caller's tab in front, else the uncommitted changes at `cwd`.
+fn review_target(args: &Value, caller: &Caller, tab: bool, cx: &mut App) -> Result<(Args, PathBuf), String> {
+    let cwd = cwd(args, caller.default_cwd().as_deref());
+    if let Some(id) = s(args, "comparison") {
+        let store = annotations::store(cx).ok_or("the annotation database is not available")?;
+        let c = store.comparison_by_id(&id).map_err(|e| e.to_string())?.ok_or_else(|| format!("no comparison {id}"))?;
+        return parse_key(&c.key)
+            .as_ref()
+            .and_then(args_of_key)
+            .ok_or_else(|| format!("comparison {id} ({}) is not of folders, files or git revisions: pass `paths`", c.label));
+    }
+    if !names_comparison(args) && tab {
+        let project = caller.project(args, cx);
+        if let Some(target) = tab_comparison(caller, project.as_deref(), cx).and_then(|(key, _)| args_of_key(&key)) {
+            return Ok(target);
+        }
+    }
+    Ok((comparison_args(args), cwd))
+}
+
+/// A comparison key back from its stored form (see `ComparisonKey`'s `Display`).
+fn parse_key(stored: &str) -> Option<ComparisonKey> {
+    if let Some(rest) = stored.strip_prefix("git:") {
+        let mut parts = rest.split('|');
+        let common = PathBuf::from(parts.next()?);
+        let revs = parts.next()?.to_string();
+        let worktree = match parts.next() {
+            Some(wt) => {
+                let (path, head) = wt.strip_prefix("wt:")?.rsplit_once('@')?;
+                Some(Worktree { path: PathBuf::from(path), head: head.to_string() })
+            }
+            None => None,
+        };
+        return Some(ComparisonKey::Git { common, revs, worktree });
+    }
+    if let Some(rest) = stored.strip_prefix("paths:") {
+        return Some(ComparisonKey::Paths(rest.split('|').map(PathBuf::from).collect()));
+    }
+    stored.strip_prefix("view:").map(|v| ComparisonKey::View(v.to_string()))
+}
+
+/// The command line that compares `key` again, with the folder it is taken from. None for a
+/// view without one (a compare with the clipboard).
+fn args_of_key(key: &ComparisonKey) -> Option<(Args, PathBuf)> {
+    match key {
+        ComparisonKey::Git { common, revs, worktree } => {
+            let repo = match worktree {
+                Some(w) => w.path.clone(),
+                None if common.file_name().is_some_and(|n| n == ".git") => common.parent()?.to_path_buf(),
+                None => common.clone(),
+            };
+            let (paths, cached) = match revs.as_str() {
+                "uncommitted" => (Vec::new(), false),
+                "staged" => (Vec::new(), true),
+                r => (r.split(' ').map(str::to_string).collect(), false),
+            };
+            Some((Args { paths, cached, repo: Some(repo.clone()), ..Default::default() }, repo))
+        }
+        ComparisonKey::Paths(paths) => {
+            let cwd = paths.first()?.parent()?.to_path_buf();
+            Some((Args { paths: paths.iter().map(|p| p.display().to_string()).collect(), ..Default::default() }, cwd))
+        }
+        ComparisonKey::View(_) => None,
+    }
+}
+
+/// Whether the caller (as `me`) may change or delete note `a`: never one by the user, one by
+/// another agent only with `force`.
+fn may_change(a: &Annotation, me: &str, force: bool) -> Result<(), String> {
+    if a.author.trim().eq_ignore_ascii_case(YOU) {
+        Err(format!("annotation {} is by the user; agents don't change or delete the user's notes", a.id))
+    } else if a.author != me && !force {
+        Err(format!("annotation {} is by {}, not by you ({me}); pass force: true to change another agent's note", a.id, a.author))
+    } else {
+        Ok(())
     }
 }
 
@@ -925,17 +1179,18 @@ fn handle(call: ToolCall, cx: &mut App) {
     match call.name.as_str() {
         name @ ("diff" | "get_review" | "get_review_report" | "set_review_guide") => {
             let name = name.to_string();
-            let who = Who::of(&args, call.client.as_deref(), call.session.as_deref());
+            let who = Who::of(&args, &caller, cx);
             let store = annotations::store(cx);
-            let client_cwd = caller.default_cwd();
+            let target = review_target(&args, &caller, name != "diff", cx);
+            let session = changes(&name).then(|| caller.short_session()).flatten();
             flush_reviews(cx);
             // Off the UI thread: a large comparison takes a while.
             let task = cx.background_executor().spawn({
                 let name = name.clone();
-                async move { review_tool(&name, &args, store.as_deref(), &who, client_cwd.as_deref()) }
+                async move { review_tool(&name, &args, &target?, store.as_deref(), &who) }
             });
             cx.spawn(async move |cx| {
-                let result = task.await;
+                let result = task.await.map(|(r, comparison)| with_ids(r, comparison.as_deref(), session.as_deref()));
                 cx.update(|cx| after_call(&name, &result, &key, cx));
                 call.reply(result.unwrap_or_else(ToolResult::Err));
             })
@@ -971,10 +1226,11 @@ pub(crate) fn end_connection(session: &str, cx: &mut App) {
 }
 
 fn call_tool_as(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> Result<ToolResult, String> {
+    let session = changes(name).then(|| caller.short_session()).flatten();
     if name == "set_status" {
-        return Ok(set_status(args, caller, cx));
+        return Ok(with_ids(set_status(args, caller, cx), None, session.as_deref()));
     }
-    let result = call_tool_inner(name, args, caller, cx);
+    let result = call_tool_inner(name, args, caller, cx).map(|(r, comparison)| with_ids(r, comparison.as_deref(), session.as_deref()));
     after_call(name, &result, &caller.key(), cx);
     result
 }
@@ -987,7 +1243,8 @@ fn set_status(args: &Value, caller: &Caller, cx: &mut App) -> ToolResult {
         agent_status::clear(&key, cx);
         return ToolResult::Ok("Status cleared.".into());
     }
-    let agent = Who::of(args, caller.client.as_deref(), caller.session.as_deref()).author;
+    let client = caller.client.as_deref().map(str::trim).filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(YOU));
+    let agent = s(args, "author").filter(|a| !a.trim().eq_ignore_ascii_case(YOU)).or(client.map(str::to_string)).unwrap_or_else(|| "agent".into());
     let project = caller.project(args, cx);
     let label = in_window(cx, project.as_deref(), |ws, _, cx| Ok(ws.read(cx).client_label(&key))).and_then(Result::ok).flatten();
     agent_status::set(&key, &agent, label.as_deref(), &message, cx);
@@ -997,12 +1254,20 @@ fn set_status(args: &Value, caller: &Caller, cx: &mut App) -> ToolResult {
     ))
 }
 
-fn call_tool_inner(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> Result<ToolResult, String> {
+/// A tool's result and the id of the comparison it worked on.
+type Answer = Result<(ToolResult, Option<String>), String>;
+
+fn call_tool_inner(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> Answer {
     let args = args.clone();
     let client_cwd = caller.default_cwd();
     if matches!(name, "diff" | "get_review" | "get_review_report" | "set_review_guide") {
         flush_reviews(cx);
-        return review_tool(name, &args, annotations::store(cx).as_deref(), &Who::of(&args, None, None), client_cwd.as_deref());
+        let target = review_target(&args, caller, name != "diff", cx)?;
+        let who = Who::of(&args, caller, cx);
+        return review_tool(name, &args, &target, annotations::store(cx).as_deref(), &who);
+    }
+    if matches!(name, "add_annotations" | "list_annotations" | "update_annotation" | "delete_annotations" | "clear_annotations") {
+        return annotation_call(name, &args, caller, cx);
     }
     // Each project has its window. The tools that show something open it when it is missing,
     // and close it again if they fail.
@@ -1021,8 +1286,8 @@ fn call_tool_inner(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> R
         });
         let what = project.as_ref().map(|p| format!(" for {}", p.display())).unwrap_or_default();
         return match (shown, opened) {
-            (Some(Ok(())), Some(_)) => Ok(ToolResult::Ok(format!("Opened a fastdiff window{what}."))),
-            (Some(Ok(())), None) => Ok(ToolResult::Ok(format!("The fastdiff window{what} is open; it is in front now."))),
+            (Some(Ok(())), Some(_)) => Ok((ToolResult::Ok(format!("Opened a fastdiff window{what}.")), None)),
+            (Some(Ok(())), None) => Ok((ToolResult::Ok(format!("The fastdiff window{what} is open; it is in front now.")), None)),
             _ => Err("cannot open a window".into()),
         };
     }
@@ -1039,15 +1304,26 @@ fn call_tool_inner(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> R
         let _ = handle.update(cx, |_, window, _| window.remove_window());
     }
     match result {
-        Some(Err(e)) if e.is_empty() => annotation_call(name, &args, client_cwd.as_deref(), cx),
-        Some(r) => r,
-        None if name == "get_view" => Ok(ToolResult::Json(json!({
-            "window": false,
-            "tabs": [],
-            "message": "No fastdiff window is open for this project. show_diff, show_file, goto, show_tour and open_window open one.",
-        }))),
+        // What it shows now: the comparison of the caller's tab in front.
+        Some(Ok(r)) => {
+            let comparison = match name {
+                "get_view" => None,
+                _ => tab_comparison(caller, project.as_deref(), cx).and_then(|(key, label)| annotations::store(cx).and_then(|st| comparison_id(&st, &key, &label).ok())),
+            };
+            Ok((r, comparison))
+        }
+        Some(Err(e)) if e.is_empty() => Err(format!("unknown tool {name}")),
+        Some(Err(e)) => Err(e),
+        None if name == "get_view" => Ok((
+            ToolResult::Json(json!({
+                "window": false,
+                "tabs": [],
+                "message": "No fastdiff window is open for this project. show_diff, show_file, goto, show_tour and open_window open one.",
+            })),
+            None,
+        )),
         None if matches!(name, "show_diff" | "show_file" | "show_tour" | "goto") => Err("No fastdiff window is open.".into()),
-        None => annotation_call(name, &args, client_cwd.as_deref(), cx),
+        None => Err(format!("unknown tool {name}")),
     }
 }
 
@@ -1201,30 +1477,25 @@ struct Who {
 }
 
 impl Who {
-    /// From the `reader` / `author` argument, else the client's name (and, for the reader, its
-    /// session, so two sessions of one client count apart), else "agent".
-    fn of(args: &Value, client: Option<&str>, session: Option<&str>) -> Who {
-        let not_you = |v: String| (!v.eq_ignore_ascii_case(YOU)).then_some(v);
-        let name = client.map(str::trim).filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(YOU)).unwrap_or("agent");
-        let reader = s(args, "reader").and_then(not_you).unwrap_or_else(|| match session {
-            Some(id) => format!("{name} ({})", id.chars().take(8).collect::<String>()),
-            None => name.to_string(),
-        });
-        let author = s(args, "author").and_then(not_you).unwrap_or_else(|| name.to_string());
-        Who { reader, author }
+    /// From the `reader` / `author` argument, else the caller's identity (its client's name and
+    /// session label), the same in every session of that agent.
+    fn of(args: &Value, caller: &Caller, cx: &App) -> Who {
+        let reader = s(args, "reader").filter(|r| !r.trim().eq_ignore_ascii_case(YOU)).unwrap_or_else(|| caller.identity(cx));
+        Who { reader, author: caller.author(args, cx) }
     }
 }
 
-/// `diff` and the review tools: no window needed.
-fn review_tool(name: &str, args: &Value, store: Option<&Store>, who: &Who, client_cwd: Option<&Path>) -> Result<ToolResult, String> {
+/// `diff` and the review tools, on the comparison `target` (see [`review_target`]): no window
+/// needed. Returns the comparison's id with the result, when the database is there.
+fn review_tool(name: &str, args: &Value, target: &(Args, PathBuf), store: Option<&Store>, who: &Who) -> Answer {
     let err = |e: anyhow::Error| format!("{e:#}");
-    let cwd = cwd(args, client_cwd);
+    let (cargs, cwd) = (&target.0, target.1.clone());
     if name == "diff" {
         let q = DiffQuery {
-            paths: strings(args, "paths").unwrap_or_default(),
+            paths: cargs.paths.clone(),
             cwd: cwd.clone(),
-            cached: b(args, "cached"),
-            repo: s(args, "repo").map(PathBuf::from),
+            cached: cargs.cached,
+            repo: cargs.repo.clone(),
             files: strings(args, "files"),
             context: u(args, "context").unwrap_or(3),
             stat_only: b(args, "stat"),
@@ -1233,33 +1504,36 @@ fn review_tool(name: &str, args: &Value, store: Option<&Store>, who: &Who, clien
         };
         let (text, read) = textdiff::diff_read(&q).map_err(err)?;
         // What the agent was given counts as read by it, in the comparison's review.
-        if let Some(store) = store.filter(|_| !read.is_empty()) {
-            let (key, label) = crate::ui::review::comparison_key(Some(&cli::origin_in(&q.args(), &cwd)), "");
-            if let Err(e) = headless_review::credit_reader(store, &key, &label, &read, &q.options(), &who.reader) {
-                log::warn!("review coverage for {}: {e:#}", who.reader);
-            }
+        let (key, label) = crate::ui::review::comparison_key(Some(&cli::origin_in(&q.args(), &cwd)), "");
+        if let Some(store) = store.filter(|_| !read.is_empty())
+            && let Err(e) = headless_review::credit_reader(store, &key, &label, &read, &q.options(), &who.reader)
+        {
+            log::warn!("review coverage for {}: {e:#}", who.reader);
         }
-        return Ok(ToolResult::Ok(text));
+        let id = store.and_then(|store| comparison_id(store, &key, &label).ok());
+        return Ok((ToolResult::Ok(text), id));
     }
-    let cmp = Comparison::resolve(&comparison_args(args), &cwd, Default::default()).map_err(err)?;
+    let cmp = Comparison::resolve(cargs, &cwd, Default::default()).map_err(err)?;
+    let id = store.and_then(|store| comparison_id(store, &cmp.key, &cmp.label).ok());
     let a = cmp.analyze();
-    match name {
-        "get_review" => Ok(ToolResult::Json(headless_review::review_json(&cmp, &a, store))),
+    let result = match name {
+        "get_review" => ToolResult::Json(headless_review::review_json(&cmp, &a, store)),
         "get_review_report" => {
             let options = fastdiff_review::report::Options {
                 excerpts: b(args, "excerpts"),
                 agent_notes: args.get("agent_notes").and_then(Value::as_bool).unwrap_or(true),
                 open_only: b(args, "open_only"),
             };
-            Ok(ToolResult::Ok(headless_review::report_markdown(&cmp, &a, store, options)))
+            ToolResult::Ok(headless_review::report_markdown(&cmp, &a, store, options))
         }
         "set_review_guide" => {
             let store = store.ok_or("the annotation database is not available")?;
             let guide = guide_arg(args, &cmp, &cwd)?;
-            headless_review::set_guide(store, &cmp, &a, &who.author, &guide).map(ToolResult::Json).map_err(err)
+            headless_review::set_guide(store, &cmp, &a, &who.author, &guide).map(ToolResult::Json).map_err(err)?
         }
-        _ => Err(format!("unknown tool {name}")),
-    }
+        _ => return Err(format!("unknown tool {name}")),
+    };
+    Ok((result, id))
 }
 
 /// The guide of a `set_review_guide` call, with its files as paths in the comparison.
@@ -1345,14 +1619,19 @@ fn kind(args: &Value) -> Result<Option<Kind>, String> {
     s(args, "kind").map(|k| k.parse::<Kind>().map_err(|e| e.to_string())).transpose()
 }
 
-fn annotation_call(name: &str, args: &Value, client_cwd: Option<&Path>, cx: &mut App) -> Result<ToolResult, String> {
+/// The annotation tools, on the comparison [`note_comparison`] finds. Agents change and delete
+/// only their own notes (by the author they act as), another agent's with `force`, the user's
+/// never.
+fn annotation_call(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> Answer {
     let store = annotations::store(cx).ok_or("the annotation database is not available")?;
-    let cwd = cwd(args, client_cwd);
+    let cwd = cwd(args, caller.default_cwd().as_deref());
     let err = |e: fastdiff_annotations::Error| e.to_string();
+    let force = b(args, "force");
+    let me = caller.author(args, cx);
     let result = match name {
         "add_annotations" => {
             let notes = args.get("notes").and_then(Value::as_array).ok_or("notes is required")?;
-            let author = s(args, "author").unwrap_or_else(|| "agent".into());
+            let author = me.clone();
             let topic = s(args, "topic");
             let tour = b(args, "tour");
             if tour && topic.is_none() {
@@ -1377,9 +1656,7 @@ fn annotation_call(name: &str, args: &Value, client_cwd: Option<&Path>, cx: &mut
                 }
                 _ => 1,
             };
-            // Until the tool takes a comparison: the uncommitted changes where the agent works.
-            let (key, label) = crate::ui::review::comparison_key(Some(&cli::origin_in(&Args::default(), &cwd)), "");
-            let comparison = store.comparison(&key, &label).map_err(err)?.id;
+            let comparison = note_comparison(args, caller, &cwd, false, cx)?.ok_or("no comparison")?;
             let mut ids = Vec::new();
             for n in notes {
                 let file = s(n, "file").ok_or("every note needs a file")?;
@@ -1419,10 +1696,12 @@ fn annotation_call(name: &str, args: &Value, client_cwd: Option<&Path>, cx: &mut
                     .map_err(err)?;
                 ids.push(a.id);
             }
-            ToolResult::Json(json!({ "ids": ids }))
+            (ToolResult::Json(json!({ "ids": ids, "author": author })), Some(comparison))
         }
         "list_annotations" => {
+            let comparison = note_comparison(args, caller, &cwd, true, cx)?;
             let filter = Filter {
+                comparison: comparison.clone(),
                 path: s(args, "file").map(|f| abs(&f, &cwd)),
                 under: topic_scope(args, &cwd),
                 topic: s(args, "topic"),
@@ -1430,10 +1709,12 @@ fn annotation_call(name: &str, args: &Value, client_cwd: Option<&Path>, cx: &mut
                 include_resolved: b(args, "include_resolved"),
                 ..Default::default()
             };
-            return Ok(ToolResult::Json(json!({ "annotations": store.list(&filter).map_err(err)? })));
+            return Ok((ToolResult::Json(json!({ "annotations": store.list(&filter).map_err(err)? })), comparison));
         }
         "update_annotation" => {
             let id = args.get("id").and_then(Value::as_i64).ok_or("id is required")?;
+            let note = store.get(id).map_err(err)?.ok_or_else(|| format!("no annotation {id}"))?;
+            may_change(&note, &me, force)?;
             let change = Change {
                 body: s(args, "body"),
                 kind: kind(args)?,
@@ -1443,13 +1724,23 @@ fn annotation_call(name: &str, args: &Value, client_cwd: Option<&Path>, cx: &mut
                 step: u(args, "step"),
                 ..Default::default()
             };
-            ToolResult::Json(json!(store.update(id, change).map_err(err)?))
+            let updated = store.update(id, change).map_err(err)?;
+            let comparison = updated.comparison.clone();
+            (ToolResult::Json(json!(updated)), Some(comparison))
         }
         "delete_annotations" => {
-            let n = match args.get("ids").and_then(Value::as_array) {
-                Some(ids) => ids.iter().filter_map(Value::as_i64).filter(|&id| store.delete(id).unwrap_or(false)).count(),
+            let (notes, comparison) = match args.get("ids").and_then(Value::as_array) {
+                Some(ids) => {
+                    let mut notes = Vec::new();
+                    for id in ids.iter().filter_map(Value::as_i64) {
+                        notes.extend(store.get(id).map_err(err)?);
+                    }
+                    (notes, None)
+                }
                 None => {
+                    let comparison = note_comparison(args, caller, &cwd, true, cx)?;
                     let filter = Filter {
+                        comparison: comparison.clone(),
                         path: s(args, "file").map(|f| abs(&f, &cwd)),
                         under: topic_scope(args, &cwd),
                         topic: s(args, "topic"),
@@ -1458,12 +1749,40 @@ fn annotation_call(name: &str, args: &Value, client_cwd: Option<&Path>, cx: &mut
                         ..Default::default()
                     };
                     if filter.path.is_none() && filter.under.is_none() && filter.topic.is_none() && filter.author.is_none() {
-                        return Err("give ids, or at least one of topic, file, under, author".into());
+                        return Err("give ids, or at least one of topic, file, under, author (clear_annotations deletes all your notes of a comparison)".into());
                     }
-                    store.delete_where(&filter).map_err(err)?
+                    (store.list(&filter).map_err(err)?, comparison)
                 }
             };
-            ToolResult::Ok(format!("Deleted {n} annotation{}.", if n == 1 { "" } else { "s" }))
+            let (mut deleted, mut users, mut others) = (0, 0, 0);
+            for note in &notes {
+                match may_change(note, &me, force) {
+                    Ok(()) => deleted += usize::from(store.delete(note.id).map_err(err)?),
+                    Err(_) if note.author.trim().eq_ignore_ascii_case(YOU) => users += 1,
+                    Err(_) => others += 1,
+                }
+            }
+            let mut text = format!("Deleted {deleted} annotation{}.", if deleted == 1 { "" } else { "s" });
+            if users > 0 {
+                text.push_str(&format!(" Left {users} by the user: agents don't delete the user's notes."));
+            }
+            if others > 0 {
+                text.push_str(&format!(" Left {others} by other agents (you are {me}); force: true deletes those."));
+            }
+            (ToolResult::Ok(text), comparison)
+        }
+        "clear_annotations" => {
+            let comparison = note_comparison(args, caller, &cwd, false, cx)?.ok_or("no comparison")?;
+            let filter = Filter {
+                comparison: Some(comparison.clone()),
+                author: Some(me.clone()),
+                topic: s(args, "topic"),
+                include_resolved: true,
+                ..Default::default()
+            };
+            let n = store.delete_where(&filter).map_err(err)?;
+            let topic = s(args, "topic").map(|t| format!(" of topic {t}")).unwrap_or_default();
+            (ToolResult::Ok(format!("Deleted {n} of your annotations{topic} (author {me}).")), Some(comparison))
         }
         _ => return Err(format!("unknown tool {name}")),
     };
@@ -1495,6 +1814,7 @@ mod tests {
                 "list_annotations",
                 "update_annotation",
                 "delete_annotations",
+                "clear_annotations",
                 "get_review",
                 "get_review_report",
                 "set_review_guide"
@@ -1518,14 +1838,137 @@ mod tests {
         assert!(!t.contains('{'), "{t}");
     }
 
+    /// Agents read and write under their client's name and session label, never as the user.
+    #[gpui::test]
+    fn who_reads(cx: &mut gpui::TestAppContext) {
+        crate::ui::test_app(cx, |_| {});
+        let dir = TestDir::new("fastdiff-mcp-who-");
+        std::fs::create_dir_all(dir.join("proj")).unwrap();
+        let caller = Caller { client: Some("claude-code".into()), session: Some("3f2a9c1b77aa".into()), cwd: Some(dir.join("proj")) };
+        cx.update(|cx| {
+            let w = Who::of(&json!({}), &caller, cx);
+            assert_eq!((w.reader.as_str(), w.author.as_str()), ("claude-code (proj)", "claude-code (proj)"));
+            let w = Who::of(&json!({ "reader": "You", "author": "you" }), &caller, cx);
+            assert_eq!((w.reader.as_str(), w.author.as_str()), ("claude-code (proj)", "claude-code (proj)"), "agents can't act as the user");
+            let w = Who::of(&json!({ "reader": "rev-bot" }), &Caller::default(), cx);
+            assert_eq!((w.reader.as_str(), w.author.as_str()), ("rev-bot", "agent"));
+            // A label the session gave wins over its folder.
+            caller.register(&json!({ "label": "  docs " }), "set_status", cx);
+            assert_eq!(caller.identity(cx), "claude-code (docs)");
+            assert_eq!(caller.short_session().as_deref(), Some("s-3f2a9c"));
+            connection_ended("3f2a9c1b77aa", cx);
+            assert_eq!(caller.identity(cx), "claude-code (proj)");
+        });
+    }
+
     #[test]
-    fn who_reads() {
-        let w = Who::of(&json!({}), Some("claude-code"), Some("3f2a9c1b77aa"));
-        assert_eq!((w.reader.as_str(), w.author.as_str()), ("claude-code (3f2a9c1b)", "claude-code"));
-        let w = Who::of(&json!({ "reader": "You", "author": "you" }), None, None);
-        assert_eq!((w.reader.as_str(), w.author.as_str()), ("agent", "agent"), "agents can't act as the user");
-        let w = Who::of(&json!({ "reader": "rev-bot" }), Some("x"), Some("1"));
-        assert_eq!(w.reader, "rev-bot");
+    fn comparison_keys_give_their_command_line_back() {
+        let git = ComparisonKey::Git {
+            common: "/r/.git".into(),
+            revs: "main..side".into(),
+            worktree: None,
+        };
+        let wt = ComparisonKey::Git {
+            common: "/r/.git".into(),
+            revs: "uncommitted".into(),
+            worktree: Some(Worktree { path: "/r-wt".into(), head: "side".into() }),
+        };
+        let paths = ComparisonKey::Paths(vec!["/x/a".into(), "/x/b".into()]);
+        for key in [&git, &wt, &paths, &ComparisonKey::View("clip".into())] {
+            assert_eq!(parse_key(&key.to_string()).as_ref(), Some(key));
+        }
+        let (args, cwd) = args_of_key(&git).unwrap();
+        assert_eq!((args.paths, args.repo, cwd), (vec!["main..side".to_string()], Some(PathBuf::from("/r")), PathBuf::from("/r")));
+        let (args, _) = args_of_key(&wt).unwrap();
+        assert_eq!((args.paths.len(), args.cached, args.repo), (0, false, Some(PathBuf::from("/r-wt"))));
+        let staged = ComparisonKey::Git { common: "/r/.git".into(), revs: "staged".into(), worktree: Some(Worktree { path: "/r".into(), head: "main".into() }) };
+        assert!(args_of_key(&staged).unwrap().0.cached);
+        let (args, cwd) = args_of_key(&paths).unwrap();
+        assert_eq!((args.paths, cwd), (vec!["/x/a".to_string(), "/x/b".to_string()], PathBuf::from("/x")));
+        assert!(args_of_key(&ComparisonKey::View("clip".into())).is_none());
+    }
+
+    /// Notes belong to a comparison: the one of the agent's tab by default, or the one it
+    /// names. Agents change only their own notes, other agents' with force, the user's never.
+    #[gpui::test]
+    fn notes_by_comparison_and_owner(cx: &mut gpui::TestAppContext) {
+        let (_ws, cx) = workspace(cx);
+        let tmp = TestDir::new("fastdiff-mcp-scoped-");
+        let dir = tmp.join("proj");
+        for side in ["a", "b", "c"] {
+            std::fs::create_dir_all(dir.join(side)).unwrap();
+            std::fs::write(dir.join(side).join("x.rs"), format!("{side}\n")).unwrap();
+        }
+        let agent = |session: &str, client: &str| Caller { client: Some(client.into()), session: Some(session.into()), cwd: Some(dir.clone()) };
+        let (alpha, beta) = (agent("aaaaaaaa", "alpha"), agent("bbbbbbbb", "beta"));
+        let call = |cx: &mut gpui::VisualTestContext, caller: &Caller, name: &str, args: Value| {
+            let r = std::ops::DerefMut::deref_mut(cx).update(|cx| call_tool_as(name, &args, caller, cx));
+            cx.run_until_parked();
+            r.map(|r| match r {
+                ToolResult::Ok(t) => Value::String(t),
+                ToolResult::Json(v) => v,
+                ToolResult::Err(e) => panic!("{name}: {e}"),
+            })
+        };
+        let ok = |cx: &mut gpui::VisualTestContext, caller: &Caller, name: &str, args: Value| call(cx, caller, name, args).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let ids = |v: &Value| v["annotations"].as_array().unwrap().iter().map(|a| a["id"].as_i64().unwrap()).collect::<Vec<_>>();
+
+        // alpha shows a/b: its notes go to that comparison, the one get_view names.
+        let shown = ok(cx, &alpha, "show_diff", json!({ "paths": ["a", "b"] }));
+        let view = ok(cx, &alpha, "get_view", json!({}));
+        let ab = view["tabs"][0]["comparison"].as_str().unwrap().to_string();
+        assert!(ab.starts_with("c-"), "{view}");
+        assert_eq!(view["session"], "s-aaaaaa");
+        assert!(shown.as_str().unwrap().ends_with(&format!("(comparison {ab}, session s-aaaaaa)")), "{shown}");
+        let added = ok(cx, &alpha, "add_annotations", json!({ "topic": "t", "notes": [{ "file": "b/x.rs", "line": 1, "body": "one" }] }));
+        assert_eq!(added["comparison"], ab.as_str(), "{added}");
+        assert_eq!((added["author"].as_str(), added["session"].as_str()), (Some("alpha (proj)"), Some("s-aaaaaa")));
+        let mine = added["ids"][0].as_i64().unwrap();
+        // beta names another comparison by its paths; the user has a note in a/b too.
+        let other = ok(cx, &beta, "add_annotations", json!({ "paths": ["a", "c"], "topic": "t", "notes": [{ "file": "c/x.rs", "line": 1, "body": "two" }] }));
+        let ac = other["comparison"].as_str().unwrap().to_string();
+        assert_ne!(ac, ab);
+        let theirs = ok(cx, &beta, "add_annotations", json!({ "comparison": ab, "notes": [{ "file": "b/x.rs", "line": 1, "body": "three" }] }))["ids"][0].as_i64().unwrap();
+        let store = cx.update(|_, cx| annotations::store(cx).unwrap());
+        let users = store
+            .add(NewAnnotation { comparison: ab.clone(), path: dir.join("b/x.rs"), line: 1, body: "mine".into(), author: YOU.into(), ..Default::default() })
+            .unwrap()
+            .id;
+
+        // list: the tab's comparison by default, another by id, or all.
+        assert_eq!(ids(&ok(cx, &alpha, "list_annotations", json!({}))), [mine, theirs, users]);
+        assert_eq!(ids(&ok(cx, &alpha, "list_annotations", json!({ "comparison": ac }))).len(), 1);
+        // (The tests of a process share one database: only the notes of this test's folder.)
+        assert_eq!(ids(&ok(cx, &alpha, "list_annotations", json!({ "comparison": "all", "under": dir }))).len(), 4);
+        assert!(call(cx, &alpha, "list_annotations", json!({ "comparison": "c-000000" })).is_err());
+
+        // Changing: own notes only, others' with force, the user's never.
+        assert!(ok(cx, &alpha, "update_annotation", json!({ "id": mine, "body": "one!" }))["body"] == "one!");
+        let e = call(cx, &alpha, "update_annotation", json!({ "id": theirs, "body": "x" })).unwrap_err();
+        assert!(e.contains("by beta (proj)") && e.contains("force"), "{e}");
+        ok(cx, &alpha, "update_annotation", json!({ "id": theirs, "resolved": true, "force": true }));
+        let e = call(cx, &alpha, "update_annotation", json!({ "id": users, "resolved": true, "force": true })).unwrap_err();
+        assert!(e.contains("by the user"), "{e}");
+        let r = ok(cx, &alpha, "delete_annotations", json!({ "ids": [mine, theirs, users] }));
+        assert!(r.as_str().unwrap().starts_with("Deleted 1 annotation. Left 1 by the user"), "{r}");
+        assert!(r.as_str().unwrap().contains("Left 1 by other agents (you are alpha (proj))"), "{r}");
+        assert!(store.get(theirs).unwrap().is_some() && store.get(users).unwrap().is_some());
+
+        // clear: the caller's own notes of one comparison.
+        ok(cx, &alpha, "add_annotations", json!({ "topic": "u", "notes": [{ "file": "b/x.rs", "line": 1, "body": "four" }] }));
+        ok(cx, &alpha, "add_annotations", json!({ "paths": ["a", "c"], "notes": [{ "file": "c/x.rs", "line": 1, "body": "five" }] }));
+        let r = ok(cx, &alpha, "clear_annotations", json!({}));
+        assert!(r.as_str().unwrap().starts_with("Deleted 1 of your annotations (author alpha (proj))"), "{r}");
+        assert_eq!(ids(&ok(cx, &alpha, "list_annotations", json!({ "comparison": "all", "under": dir, "author": "alpha (proj)" }))).len(), 1, "the note in a/c stays");
+        assert_eq!(ids(&ok(cx, &alpha, "list_annotations", json!({}))), [users], "beta's resolved note is hidden, the user's stays");
+
+        // The review tools take the id and name the comparison back.
+        let r = ok(cx, &alpha, "get_review", json!({ "comparison": ab }));
+        assert_eq!((r["comparison"].as_str(), r["label"].is_string()), (Some(ab.as_str()), true), "{r}");
+        let r = ok(cx, &alpha, "get_review", json!({}));
+        assert_eq!(r["comparison"], ab.as_str(), "the tab in front by default");
+        let d = ok(cx, &beta, "diff", json!({ "comparison": ac }));
+        assert!(d.as_str().unwrap().ends_with(&format!("(comparison {ac})")), "{d}");
     }
 
     /// A workspace in a test window, for tools that need one.
@@ -1733,7 +2176,7 @@ mod tests {
         call(cx, "set_status", json!({ "done": true }), &agent("c2"));
         assert!(shown(cx).is_empty());
         call(cx, "set_status", json!({ "message": "x" }), &agent("c3"));
-        assert_eq!(call(cx, "set_status", json!({ "message": "  " }), &agent("c3")), "Status cleared.");
+        assert_eq!(call(cx, "set_status", json!({ "message": "  " }), &agent("c3")), "Status cleared.\n(session s-c3)");
         call(cx, "set_status", json!({ "message": "x" }), &agent("c4"));
         std::ops::DerefMut::deref_mut(cx).update(|cx| connection_ended("c4", cx));
         assert!(shown(cx).is_empty());
@@ -1772,7 +2215,7 @@ mod tests {
         assert_eq!(r["unread"].as_array().unwrap().len(), 2);
         // show_diff with review: true turns review mode on.
         let shown = call(cx, "show_diff", with(json!({ "review": true })));
-        assert!(shown.as_str().unwrap().ends_with("in review mode"), "{shown}");
+        assert!(shown.as_str().unwrap().contains("in review mode\n(comparison c-"), "{shown}");
         let review = cx.update(|_, cx| ws.read(cx).active_review(cx).unwrap());
         assert!(cx.update(|_, cx| review.read(cx).mode()));
         cx.executor().advance_clock(std::time::Duration::from_secs(1));

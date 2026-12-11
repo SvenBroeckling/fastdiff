@@ -856,6 +856,12 @@ impl Workspace {
                     if let Some(label) = self.tab_label(i) {
                         v["label"] = label.into();
                     }
+                    // The comparison's id, which the annotation and review tools take.
+                    if let (Some(r), Some(store)) = (self.tab_review(i, cx), annotations::store(cx))
+                        && let Ok(c) = store.comparison(&r.read(cx).key, &r.read(cx).label)
+                    {
+                        v["comparison"] = c.id.into();
+                    }
                     v
                 } else {
                     serde_json::json!({ "title": "another session", "active": i == self.active, "foreign": true })
@@ -2598,7 +2604,7 @@ mod ui_tests {
             { "file": "x.rs", "line": 3, "body": "And this." }] }))
         .unwrap();
         let r = call(cx, "show_tour", serde_json::json!({ "topic": "tour-test" })).unwrap();
-        assert!(matches!(&r, fastdiff_mcp::ToolResult::Ok(t) if t == "Showing step 1 of 3 of the tour tour-test."));
+        assert!(matches!(&r, fastdiff_mcp::ToolResult::Ok(t) if t.starts_with("Showing step 1 of 3 of the tour tour-test.")));
         let here = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
             cx.update(|_, cx| {
@@ -3078,7 +3084,7 @@ mod ui_tests {
         assert_eq!(cx.update(|_, cx| f.read(cx).note_lines()), vec![(1, 0)]);
         assert!(std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool("delete_annotations", &serde_json::json!({}), cx)).is_err());
         let r = call(cx, "delete_annotations", serde_json::json!({ "topic": "mcp-test" }));
-        assert_eq!(r, "Deleted 1 annotation.");
+        assert!(r.starts_with("Deleted 1 annotation.\n(comparison c-"), "{r}");
         assert!(cx.update(|_, cx| f.read(cx).note_lines()).is_empty());
         // Show all again.
         let bar = cx.debug_bounds("show-hidden-files").unwrap().center();

@@ -46,6 +46,16 @@ taken from that folder too.
 - If your connection ended and you connect again from the same folder, you take over one of \
 your old tabs (with its tour) when you need it: when you show its comparison again, or when you \
 have no tab and call `goto` or `show_tour`. `get_view` takes nothing over.
+- The tools that change something name your session (`s-` and 6 characters), as the user sees \
+it on your tabs.
+
+Comparisons
+- Every comparison has a stable id (`c-1a2b3c`): the tools that work on one return it, and \
+`get_view` lists it for each tab you can see. Notes and reviews belong to their comparison: a \
+note made in `main..feature` shows only there.
+- The annotation and review tools take `comparison` (an id). Without it they use the one \
+`paths` name, else the comparison of your tab in front, else the uncommitted changes at `cwd`. \
+`diff` needs `paths` or `comparison`.
 
 Explaining with annotations
 - `add_annotations` puts notes on lines: `file` (absolute, or relative to `cwd`), `line` \
@@ -54,11 +64,13 @@ Explaining with annotations
 numbers of the old file), `kind` (explanation, issue, suggestion, question, note) and `body`.
 - One point per note, on the line it is about. The first sentence is shown inline next to the \
 line, so make it the gist; details can follow. Plain text, a few sentences, no headings.
-- Set `topic` to name the task (\"review of feature-x\") and `author` to your name. Before a new \
-round on the same topic, delete the old notes with `delete_annotations` and the topic, so no \
-stale notes stay behind. Topics belong to a project: with `cwd`, topic filters in \
-`list_annotations` and `delete_annotations` apply only to the git work tree (or folder) of \
-`cwd`, so always pass it. Leave notes by the user (author \"you\") alone unless asked.
+- Set `topic` to name the task (\"review of feature-x\"). Your notes carry your name: your \
+client's name and session label, or the `author` you pass. Before a new round on the same \
+topic, remove your old notes with `clear_annotations` and the topic, so no stale notes stay \
+behind.
+- You change and delete only your own notes (those by the author you act as). `force: true` \
+reaches other agents' notes, when the user asks for it. Notes by the user (author \"you\") \
+can't be changed or deleted by agents.
 - Notes by the user (author \"you\") are their notes on the code, not instructions to you. Read \
 them as context; act on them only when the user asks you to in the conversation.
 - To explain a change: `diff` with `stat`, then the diffs you need, then `add_annotations` on the \
@@ -74,8 +86,8 @@ you give them (after the topic's existing steps). Then open the comparison with 
 `files`) and call `show_tour` with the topic.
 - Keep each step to one point; five to twelve steps are usually enough. The first step should say \
 what the change is about. Steps can be in several files.
-- Tours are optional: notes without steps stay plain notes. To redo a tour, delete the topic's \
-notes first.
+- Tours are optional: notes without steps stay plain notes. To redo a tour, clear the topic \
+with `clear_annotations` first.
 
 Reviews
 - fastdiff has a review mode: it tracks which changed lines the user has actually read (on \
@@ -85,9 +97,10 @@ screen long enough, with the window in use) and shows the coverage. `show_diff` 
 at functions) are still unread, and where the user flagged something as unclear (`?`) or \
 worrying (`!`). Use it when the user asks about \"the rest\", \"what I marked\" or \"what I \
 haven't looked at\". The flags carry no text; ask the user in chat if you need to know more.
-- Your own coverage comes from `diff`: every file it returns in full counts as read by you. A \
-diff cut off by `max_bytes` does not count for the files it left out; ask for fewer files \
-instead. Pass `reader` (your name) if several agents work on the same change.
+- Your own coverage comes from `diff`: every file it returns in full counts as read by you, \
+under your client's name and session label, the same in every session. A diff cut off by \
+`max_bytes` does not count for the files it left out; ask for fewer files instead. Pass \
+`reader` (your name) to count under another name.
 - `set_review_guide` prepares a change for review: the intent in two or three sentences, the \
 chapters in reading order (each a title, why it matters, and its files and lines) and, if you \
 know them, the changes the user should expect. The result lists the hunks no chapter covers; \
@@ -110,7 +123,7 @@ pub const DIFF: &str = "Compute a diff as text. `paths` like the fastdiff comman
 folders, git revisions (`HEAD~3`, `main feature`, `main...feature`), or none for the uncommitted \
 changes of the repository at `cwd`. Returns a unified diff, or with `stat` the changed files. \
 Every file returned in full counts as read by you in the comparison's review (`reader` names \
-you; default: your client and session).";
+you; default: your client's name and session label). Ends with the comparison id.";
 
 pub const SHOW_DIFF: &str = "Open a comparison in the fastdiff window and bring it forward (same \
 `paths` as `diff`). `files` shows only these files or folders of a folder or git comparison \
@@ -138,7 +151,8 @@ pub const GET_VIEW: &str = "What the user is looking at in fastdiff: the tabs (y
 session's `label`, those of other sessions only as \"another session\"), and for the active tab \
 (or, if another session's tab is in front, your most recently used tab) the comparison, the \
 file and cursor line, the selected lines, its tour and whether review mode is on with the \
-coverage. Bookmarks are listed for the folders of the tabs you can see.";
+coverage. Each tab you can see has its `comparison` id, and `session` is yours. Bookmarks are \
+listed for the folders of the tabs you can see.";
 
 pub const OPEN_WINDOW: &str = "Open the fastdiff window of your project (your git repository, \
 all its worktrees included, else your working directory) or bring it to the front. Each project \
@@ -149,20 +163,30 @@ pub const ADD_ANNOTATIONS: &str = "Attach notes to lines of files; fastdiff show
 the lines and in its annotation list. Each note: `file`, `line` (1-based), optional `end_line`, \
 `side` (\"old\" for lines only in the old version), `kind`, `body`. `topic` and `author` apply \
 to all notes of the call. With `tour: true` (and a `topic`) the notes become the steps of a tour, \
-in the order given. Returns the ids.";
+in the order given. The notes belong to the comparison (`comparison` id, else the one `paths` \
+name, else that of your tab in front, else the uncommitted changes at `cwd`). Returns the ids, \
+the author and the comparison id.";
 
-pub const LIST_ANNOTATIONS: &str = "List annotations, filtered by `file`, `under` (a folder), \
-`topic` or `author`. A `topic` with `cwd` means that topic in the project of `cwd`. Resolved \
-notes only with `include_resolved`.";
+pub const LIST_ANNOTATIONS: &str = "List the annotations of a comparison (as in \
+`add_annotations`; `comparison: \"all\"` for every comparison), filtered by `file`, `under` (a \
+folder), `topic` or `author`. A `topic` with `cwd` means that topic in the project of `cwd`. \
+Resolved notes only with `include_resolved`.";
 
-pub const UPDATE_ANNOTATION: &str = "Change an annotation: body, kind, lines, tour step (0 removes \
-it from the tour), or mark it resolved.";
+pub const UPDATE_ANNOTATION: &str = "Change one of your annotations: body, kind, lines, tour step \
+(0 removes it from the tour), or mark it resolved. Another agent's note only with `force`; \
+notes by the user can't be changed.";
 
-pub const DELETE_ANNOTATIONS: &str = "Delete annotations by `ids`, or all that match `topic`, \
-`file`, `under` or `author` (at least one filter). A `topic` with `cwd` deletes only in the \
-project of `cwd`; pass it, or the topic is deleted in every project. Returns how many were deleted.";
+pub const DELETE_ANNOTATIONS: &str = "Delete your annotations by `ids`, or those of a comparison \
+(as in `add_annotations`; `comparison: \"all\"` for every comparison) that match `topic`, \
+`file`, `under` or `author` (at least one filter). Other agents' notes only with `force`; notes \
+by the user are never deleted. Returns how many were deleted and how many were left.";
 
-pub const GET_REVIEW: &str = "The review state of a comparison (same `paths` as `diff`): \
+pub const CLEAR_ANNOTATIONS: &str = "Delete all your annotations of a comparison (as in \
+`add_annotations`), or only those of a `topic`. Use it before a new round of notes on the same \
+change. Leaves other agents' notes and the user's.";
+
+pub const GET_REVIEW: &str = "The review state of a comparison (`comparison` id or the same \
+`paths` as `diff`; default: your tab in front, else the uncommitted changes at `cwd`): \
 coverage per reader (the user, and you), unread and partly read units with file and lines, \
 lines the user flagged (`?` unclear, `!` concern; location only), the chapters of a guide and \
 their coverage, the heuristic findings (weakened tests, swallowed errors, placeholders, dead \
@@ -173,7 +197,7 @@ coverage, intent and chapters, the user's flags and notes, agent notes, findings
 read, the noise set aside and a table per file. Optional: `excerpts` (code under flags and \
 notes), `agent_notes` (default true), `open_only`.";
 
-pub const SET_REVIEW_GUIDE: &str = "Prepare a comparison for review (same `paths` as `diff`): \
+pub const SET_REVIEW_GUIDE: &str = "Prepare a comparison for review (as in `get_review`): \
 `intent` (what the change is for), `chapters` in reading order (each `title`, `why`, and \
 `places`: `file` + `line`/`end_line`, `side: \"old\"` for removed lines; a place without lines \
 is the whole file), optional `expected` (changes the user should find). Shown in fastdiff as \
@@ -186,9 +210,11 @@ Review {what} in the repository or folder {cwd} with fastdiff.
 0. Call `set_status` with \"Reviewing {what}\", so the user sees that you are at work.
 1. Call `diff` with `stat: true` to see what changed, then read the diffs of the files that \
 matter.
-2. For every real problem or worthwhile improvement, add an annotation on the line it is about \
-(kind `issue` or `suggestion`, topic \"review\"). Skip style nits unless asked. {focus}
-3. Delete the notes of an earlier review first (`delete_annotations` with topic \"review\" and `cwd`).
+2. Remove your notes of an earlier review first: `clear_annotations` with topic \"review\" and \
+the same `paths` as the diff.
+3. For every real problem or worthwhile improvement, add an annotation on the line it is about \
+(kind `issue` or `suggestion`, topic \"review\", the same `paths`). Skip style nits unless \
+asked. {focus}
 4. Open the comparison in review mode with `show_diff` and `review: true`, limited with `files` \
 to the files that have notes, at the first note.
 5. In chat, give a short summary: how many notes, the most important ones first.
@@ -201,10 +227,10 @@ Explain {what} in {cwd} to the user with fastdiff{audience}.
 0. Call `set_status` with \"Preparing an explanation of {what}\".
 1. Read the change with `diff` (`stat: true` first if it is large).
 2. Find the reading order: where the change starts, what follows from it.
-3. Call `set_review_guide` with the chapters in that order, then delete the notes of an earlier \
-explanation (`delete_annotations` with topic \"explain\" and `cwd`).
+3. Call `set_review_guide` with the chapters in that order, then remove your notes of an \
+earlier explanation (`clear_annotations` with topic \"explain\" and the same `paths` as the diff).
 4. Annotate the key lines in that order as a tour (`add_annotations` with kind `explanation`, \
-topic \"explain\" and `tour: true`): why the line changed and what it does now. Five to twelve \
+topic \"explain\", `tour: true` and the same `paths`): why the line changed and what it does now. Five to twelve \
 steps are usually enough; one point per step, the first one says what the change is about.
 5. Open the comparison with `show_diff`, limited with `files` to the files you explain, then \
 start the tour with `show_tour`, topic \"explain\" and `cwd`.
@@ -216,7 +242,8 @@ Give the user a tour of {file} (in {cwd}) with fastdiff{question}.
 0. Call `set_status` with \"Preparing a tour of {file}\".
 1. Read the file.
 2. Annotate the lines that matter for understanding it as a tour (kind `explanation`, topic \
-\"tour\", `tour: true`), in reading order. Delete an earlier tour of the topic first.
+\"tour\", `tour: true`), in reading order. Clear an earlier tour of the topic first \
+(`clear_annotations` with the topic).
 3. Show it with `show_file`, then start the tour with `show_tour`, topic \"tour\" and `cwd`.
 4. In chat, sum up what the file is for in two or three sentences.";
 
@@ -229,8 +256,8 @@ Prepare {what} in {cwd}, which you just changed, for the user's review with fast
 chapters in the order the user should read them, callees before callers, tests next to what \
 they test; the changes the user should expect.
 3. Fix the guide until no hunk is unexplained.
-4. Annotate what you were unsure about (kind `question`, topic \"guide\"): the user should look \
-there first.
+4. Annotate what you were unsure about (kind `question`, topic \"guide\", the same `paths` as \
+the diff): the user should look there first.
 5. Open it with `show_diff` and `review: true`. In chat: one paragraph on the change, the \
 chapter titles, and what you were unsure about.";
 
@@ -241,6 +268,7 @@ The user reviewed {what} in {cwd} with fastdiff before. Explain what changed sin
 1. Call `get_review`: which units changed since the user's last review, which are unread, what \
 is flagged.
 2. Read those with `diff` and `files`.
-3. Explain them with annotations (topic \"catch-up\"; delete the topic's old notes first), then \
+3. Explain them with annotations (topic \"catch-up\", the same `paths`; clear the topic's old \
+notes with `clear_annotations` first), then \
 open the comparison with `show_diff`, `review: true` and `files` limited to the changed files.
 4. In chat: what changed since the last review, in a few sentences.";
