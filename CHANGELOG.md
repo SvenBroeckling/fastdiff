@@ -2,7 +2,7 @@
 
 All notable changes to fastdiff. The downloads are on the release pages of [Forgejo](https://lorebase.eu/sven/fastdiff/releases) and GitHub.
 
-## Unreleased
+## 0.4.0 (2026-12-11)
 
 ### Agents (MCP)
 - fastdiff no longer opens a window just because an agent connected. `fastdiff --mcp` starts `fastdiff --serve` when no fastdiff is running, a process without a window. A window opens when an agent shows something (`show_diff`, `show_file`, `goto`, `show_tour`) or calls the new tool `open_window`. Until then agents can diff, annotate and read the review, and `get_view` says that no window is open. The process ends a minute after its last window and its last agent are gone.
