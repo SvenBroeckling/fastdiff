@@ -2667,8 +2667,23 @@ mod ui_tests {
         for m in cx.update(|cx| menus::build(cx)) {
             assert!(m.items.len() <= 20, "{}: {} entries", m.name, m.items.len());
         }
-        // Bookmarks grow with the list: Add, Manage, a separator and the bookmarks.
-        const { assert!(3 + menus::MENU_BOOKMARKS <= 20) };
+        // Bookmarks grow with the list: Add, Manage, a separator, the bookmarks and More Bookmarks….
+        const { assert!(4 + menus::MENU_BOOKMARKS <= 20) };
+        let origin = Origin { paths: vec!["/tmp/menu-test-a".into(), "/tmp/menu-test-b".into()], repo: None, cached: false };
+        let many: Vec<Bookmark> = (0..25).map(|i| Bookmark { id: 7700 + i, name: format!("Menu test {i}"), origin: origin.clone(), file: None, pane: 1, line: 0, mark: None }).collect();
+        cx.update(|cx| state::update_bookmarks(cx, |v| v.extend(many)));
+        let menus = cx.update(|cx| menus::build(cx));
+        cx.update(|cx| state::update_bookmarks(cx, |v| v.retain(|b| !(7700..7725).contains(&b.id))));
+        let bookmarks = menus.iter().find(|m| m.name.as_ref() == "Bookmarks").unwrap();
+        assert!(bookmarks.items.len() <= 20, "{} entries", bookmarks.items.len());
+        // The ones the menu leaves out are a click away.
+        match bookmarks.items.last() {
+            Some(gpui::MenuItem::Action { name, action, .. }) => {
+                assert!(name.starts_with("More Bookmarks"), "{name}");
+                assert!(action.partial_eq(&ManageBookmarks));
+            }
+            _ => panic!("no More Bookmarks… entry"),
+        }
     }
 
     #[gpui::test]

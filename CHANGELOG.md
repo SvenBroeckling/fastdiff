@@ -18,7 +18,8 @@ All notable changes to fastdiff. The downloads are on the release pages of [Forg
 
 ### Window
 - The View menu no longer scrolls. Ignore (whitespace, line endings, case, blank lines), File List (tree or flat, expand, collapse, identical files), Tours and Zoom are submenus now, and the command palette lists their commands there. The keys stay the same.
-- The Bookmarks menu lists up to 17 bookmarks, so it doesn't scroll either. Bookmarks › Manage Bookmarks… has all of them.
+- The Bookmarks menu lists up to 16 bookmarks, so it doesn't scroll either. With more, its last entry More Bookmarks… opens Manage Bookmarks.
+- Manage Bookmarks… scrolls through all bookmarks. It used to show only the first 11 or so.
 
 ### Annotations
 - A note belongs to the comparison it was made in and shows only there: a note made in `main..a` no longer shows in `main..b`. A note made in the uncommitted changes of a worktree belongs to the branch checked out there. The update deletes every existing note once, because the old notes have no comparison. Restart running fastdiff windows after updating: an older fastdiff that is still running can't add notes to the updated database.

@@ -7,9 +7,9 @@ use gpui_component::GlobalState;
 use super::actions::*;
 use super::state;
 
-/// Bookmarks listed in the menu: with Add, Manage and the separator, the menu stays at 20
-/// entries and does not scroll.
-pub(crate) const MENU_BOOKMARKS: usize = 17;
+/// Bookmarks listed in the menu: with Add, Manage, the separator and More Bookmarks…, the menu
+/// stays at 20 entries and does not scroll.
+pub(crate) const MENU_BOOKMARKS: usize = 16;
 
 pub fn build(cx: &App) -> Vec<Menu> {
     let s = state::settings(cx);
@@ -41,6 +41,10 @@ pub fn build(cx: &App) -> Vec<Menu> {
                 .enumerate()
                 .map(|(i, b)| MenuItem::action(b.display_name(), OpenBookmark(i))),
         );
+        // The rest are in Manage Bookmarks.
+        if bookmarks.len() > MENU_BOOKMARKS {
+            bookmark_items.push(MenuItem::action(format!("More Bookmarks ({})…", bookmarks.len() - MENU_BOOKMARKS), ManageBookmarks));
+        }
     }
 
     vec![
