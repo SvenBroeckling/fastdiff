@@ -42,6 +42,16 @@ impl ServerHandle {
         }
     }
 
+    /// How many local connections are open: bridges of agents, hand-overs
+    /// from the command line, and for a moment the probes of other
+    /// fastdiffs. Always 0 for HTTP, whose sessions have no connection.
+    pub fn connections(&self) -> usize {
+        match &self.running {
+            Running::Http(_) => 0,
+            Running::Local(server) => server.connections(),
+        }
+    }
+
     /// Stops the server. It accepts no new connections, local connections
     /// are closed, and the socket or port file is removed. Tool calls that
     /// are still waiting for the app finish on their own threads.

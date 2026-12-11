@@ -24,13 +24,14 @@ pub mod session;
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 
 use serde_json::{Map, Value};
 
-pub use bridge::bridge_stdio;
+pub use bridge::{Opened, bridge_stdio, hand_over};
 pub use local::{ENDPOINT_ENV, LocalEndpoint, default_local_endpoint};
 pub use server::{ServerHandle, Transport, serve, serve_session};
+pub use session::{OPEN_CLOSED, OPEN_REQUEST};
 pub use session::Session;
 
 /// Everything the server tells a client about itself.
@@ -151,4 +152,33 @@ pub enum ToolResult {
     /// Failure, returned as a text block with `isError: true`. The model sees
     /// the message and can react to it.
     Err(String),
+}
+
+/// A comparison handed over from the command line ([`hand_over`]): a
+/// `fastdiff a b` asks the running fastdiff to show it instead of opening a
+/// window of its own.
+///
+/// It arrives on the channel given to [`Session::with_open`]. The app calls
+/// [`OpenRequest::opened`] once it shows the comparison (or could not), and
+/// keeps the request while the comparison is open: dropping it tells the
+/// command line that it was closed, and that command ends then, as it would
+/// have when closing its own window (`git difftool` relies on that).
+#[derive(Debug)]
+pub struct OpenRequest {
+    /// The `params` of the request: what [`hand_over`] was given.
+    pub params: Value,
+    reply: mpsc::Sender<Result<Value, String>>,
+}
+
+impl OpenRequest {
+    pub(crate) fn new(params: Value) -> (Self, mpsc::Receiver<Result<Value, String>>) {
+        let (reply, rx) = mpsc::channel();
+        (OpenRequest { params, reply }, rx)
+    }
+
+    /// Answers the request: `Ok` when the comparison is shown, `Err` with a
+    /// message if not. Only the first answer counts.
+    pub fn opened(&self, result: Result<Value, String>) {
+        let _ = self.reply.send(result);
+    }
 }

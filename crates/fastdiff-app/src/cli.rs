@@ -36,7 +36,8 @@ Review (see Review mode in the window):
 AI agents (MCP):
   fastdiff has an MCP server: agents make diffs, open comparisons in the window, limit the file
   list to what they talk about, and annotate lines to explain changes.
-  stdio, for Claude Code and most agents (fastdiff starts itself when it is not running):
+  stdio, for Claude Code and most agents (when fastdiff is not running, it starts without a
+  window, fastdiff --serve; a window opens when an agent shows something, one per project):
     claude mcp add fastdiff -- fastdiff --mcp
   For other clients the same as JSON:
     {\"mcpServers\": {\"fastdiff\": {\"command\": \"fastdiff\", \"args\": [\"--mcp\"]}}}
@@ -65,7 +66,7 @@ Environment:
 
 Exit status:
   Headless modes: 0 equal, 1 different, 2 error. --review-status and --review-report: 0, or 2 on
-  error. Window and --mcp: 0, or 1 on error.";
+  error. Window, --mcp and --serve: 0, or 1 on error.";
 
 /// Fast diff and compare tool for files, directories and git revisions.
 ///
@@ -106,6 +107,12 @@ pub struct Args {
     /// one when there is none. Add it to an agent with: claude mcp add fastdiff -- fastdiff --mcp
     #[arg(long)]
     pub mcp: bool,
+
+    /// Run without a window as the server for agents (--mcp starts it when no fastdiff runs).
+    /// Windows open when an agent shows something. It ends a minute after its last window and
+    /// its last agent are gone.
+    #[arg(long, conflicts_with = "mcp")]
+    pub serve: bool,
 
     /// Headless: print a change summary with line counts and exit (exit 1 if different).
     #[arg(long)]

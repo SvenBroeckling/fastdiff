@@ -35,7 +35,8 @@ opening another.
 name); use it to point at something while you talk about it. `get_view` lists the bookmarks.
 
 Sessions
-- Several agent sessions can share one fastdiff window. The tabs you open are yours: other \
+- Each project (git repository, else folder) has its own fastdiff window, which opens when you \
+show something. Several agent sessions of a project share it. The tabs you open are yours: other \
 sessions don't see what they show, and you don't see theirs. `get_view` lists them only as \
 \"another session\". You can use your own tabs and the tabs the user opened. If another \
 session's tab is in front, `goto` and `show_tour` switch to your most recently used tab first.
@@ -138,6 +139,11 @@ session's `label`, those of other sessions only as \"another session\"), and for
 (or, if another session's tab is in front, your most recently used tab) the comparison, the \
 file and cursor line, the selected lines, its tour and whether review mode is on with the \
 coverage. Bookmarks are listed for the folders of the tabs you can see.";
+
+pub const OPEN_WINDOW: &str = "Open the fastdiff window of your project (your git repository, \
+all its worktrees included, else your working directory) or bring it to the front. Each project \
+has its own window. fastdiff runs without one until something is shown: show_diff, show_file, \
+goto and show_tour open it themselves, so you need this only to give the user an empty window.";
 
 pub const ADD_ANNOTATIONS: &str = "Attach notes to lines of files; fastdiff shows them next to \
 the lines and in its annotation list. Each note: `file`, `line` (1-based), optional `end_line`, \
