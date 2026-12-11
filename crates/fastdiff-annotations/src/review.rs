@@ -478,6 +478,66 @@ pub(crate) fn merge_session(conn: &Connection, from: i64, into: i64) -> rusqlite
     ))
 }
 
+/// Schema 5: before, every connection of an agent was a reader of its own,
+/// `claude-code (3f2a9c1b)` (the client's name and 8 hex digits of the session), and its guide
+/// was stored under the client's name. Now an agent reads and writes as its client's name and
+/// project, `claude-code (fastdiff)`, the folder of the comparison's repository. The coverage of
+/// those readers is merged into that name (or just the client's name without a repository), and
+/// their client's guides move there.
+pub(crate) fn merge_connection_readers(conn: &Connection) -> rusqlite::Result<()> {
+    let rows: Vec<(i64, String, Option<String>)> = conn
+        .prepare(
+            "SELECT DISTINCT l.session, l.reader, c.repo FROM review_lines l
+             JOIN review_sessions s ON s.id = l.session LEFT JOIN comparisons c ON c.id = s.key",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let new_name = |client: &str, repo: &Option<String>| match repo {
+        Some(r) => format!("{client} ({})", crate::paths::project_name(std::path::Path::new(r))),
+        None => client.to_string(),
+    };
+    let mut clients = HashSet::new();
+    for (session, reader, repo) in &rows {
+        let Some(client) = connection_reader(reader) else { continue };
+        clients.insert(client.to_string());
+        let to = new_name(client, repo);
+        conn.execute(
+            "INSERT INTO review_lines (session, reader, hash, credit, read, seconds, first, last)
+               SELECT session, ?3, hash, credit, read, seconds, first, last FROM review_lines
+               WHERE session = ?1 AND reader = ?2 AND true
+             ON CONFLICT (session, reader, hash) DO UPDATE SET
+               credit = max(credit, excluded.credit), read = max(read, excluded.read),
+               seconds = seconds + excluded.seconds, first = min(first, excluded.first),
+               last = max(last, excluded.last)",
+            params![session, reader, to],
+        )?;
+        conn.execute("DELETE FROM review_lines WHERE session = ?1 AND reader = ?2", params![session, reader])?;
+    }
+    // Guides of those clients: a guide already under the new name is newer and stays.
+    let guides: Vec<(i64, String, Option<String>)> = conn
+        .prepare(
+            "SELECT g.session, g.author, c.repo FROM review_guides g
+             JOIN review_sessions s ON s.id = g.session LEFT JOIN comparisons c ON c.id = s.key",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (session, author, repo) in guides {
+        let to = new_name(&author, &repo);
+        if !clients.contains(&author) || to == author {
+            continue;
+        }
+        conn.execute("UPDATE OR IGNORE review_guides SET author = ?3 WHERE session = ?1 AND author = ?2", params![session, author, to])?;
+        conn.execute("DELETE FROM review_guides WHERE session = ?1 AND author = ?2", params![session, author])?;
+    }
+    Ok(())
+}
+
+/// The client's name of a reader of one connection (`claude-code (3f2a9c1b)`).
+fn connection_reader(reader: &str) -> Option<&str> {
+    let (client, id) = reader.strip_suffix(')')?.rsplit_once(" (")?;
+    (!client.is_empty() && id.len() == 8 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(client)
+}
+
 pub(crate) fn session_of(conn: &Connection, comparison: &str) -> rusqlite::Result<Option<Session>> {
     conn.query_row("SELECT id, key, label, mode, speed, created, updated FROM review_sessions WHERE key = ?1", [comparison], session_row)
         .optional()
@@ -490,6 +550,32 @@ fn session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Schema 5: an agent's readers of single connections become one, and its guide joins it.
+    #[test]
+    fn connection_readers_merge_into_the_agent() {
+        let s = Store::open_in_memory().unwrap();
+        let git = ComparisonKey::Git { common: "/w/fastdiff/.git".into(), revs: "main..x".into(), worktree: None };
+        let sess = s.review_session(&git, "main..x").unwrap();
+        let other = s.review_session(&ComparisonKey::View("clip".into()), "clip").unwrap();
+        let c = |hash, credit, seconds| Credit { hash, credit, cost: 1.0, seconds };
+        s.add_review_credit(sess.id, "claude-code (3f2a9c1b)", &[c(1, 0.4, 1.0), c(2, 1.0, 1.0)]).unwrap();
+        s.add_review_credit(sess.id, "claude-code (77aa0b12)", &[c(1, 0.5, 2.0)]).unwrap();
+        s.add_review_credit(sess.id, "rev-bot (strict)", &[c(3, 1.0, 1.0)]).unwrap();
+        s.add_review_credit(other.id, "claude-code (3f2a9c1b)", &[c(1, 1.0, 1.0)]).unwrap();
+        s.set_review_guide(sess.id, "claude-code", "{}").unwrap();
+        s.set_review_guide(sess.id, "rev-bot", "{}").unwrap();
+        merge_connection_readers(&s.conn()).unwrap();
+        assert_eq!(s.review_readers(sess.id).unwrap(), ["claude-code (fastdiff)", "rev-bot (strict)"]);
+        let l = s.review_lines(sess.id, "claude-code (fastdiff)").unwrap();
+        assert!((l[&1].credit - 0.5).abs() < 1e-6 && (l[&1].seconds - 3.0).abs() < 1e-6 && l[&2].read);
+        assert_eq!(s.review_readers(other.id).unwrap(), ["claude-code"], "no repository: the client's name");
+        let authors: Vec<String> = s.review_guides(sess.id).unwrap().into_iter().map(|g| g.0).collect();
+        assert_eq!(authors.len(), 2);
+        assert!(authors.contains(&"claude-code (fastdiff)".to_string()) && authors.contains(&"rev-bot".to_string()));
+        assert_eq!(crate::project_name(std::path::Path::new("/w/fastdiff.git")), "fastdiff");
+        assert_eq!(crate::project_name(std::path::Path::new("/w/notes")), "notes");
+    }
 
     #[test]
     fn coverage_accumulates_and_clears() {

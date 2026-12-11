@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 pub use comparisons::{Comparison, ComparisonKey, Worktree};
 pub use locate::{Located, locate};
-pub use paths::{default_path, normalize_path};
+pub use paths::{default_path, normalize_path, project_name};
 pub use store::{SCHEMA_VERSION, Store};
 
 /// Errors of this crate.
