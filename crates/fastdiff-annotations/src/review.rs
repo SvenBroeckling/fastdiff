@@ -1,15 +1,17 @@
 //! Review state in the same database: sessions per comparison, what each reader has read,
 //! confirmed units, the reader's flags, rounds (snapshots), agent guides and pinboards.
 //!
-//! A session is keyed by the comparison, not by commit ids (a branch moves): the key is
-//! built by the app from the repository and the comparison as typed. Line and unit identities
-//! are the hashes from `fastdiff-review`, so state survives line shifts and rebases.
+//! A session belongs to a comparison ([`crate::comparisons`]), not to commit ids (a branch
+//! moves): the app builds the comparison's key from the repository, the revisions and, for
+//! working tree compares, the checked-out branch. Line and unit identities are the hashes from
+//! `fastdiff-review`, so state survives line shifts and rebases.
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
+use crate::comparisons::{self, ComparisonKey};
 use crate::Result;
 use crate::store::{Store, now};
 
@@ -91,7 +93,8 @@ pub(crate) fn create_tables(tx: &Transaction) -> rusqlite::Result<()> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     pub id: i64,
-    pub key: String,
+    /// Id of the comparison ([`crate::Comparison`]).
+    pub comparison: String,
     /// The comparison as the user typed it, for display (`main..feature (hadicontrol)`).
     pub label: String,
     /// Review mode is on for this comparison.
@@ -151,28 +154,34 @@ fn h(v: u64) -> i64 {
 }
 
 impl Store {
-    /// The session of `key`, created with `label` if new.
-    pub fn review_session(&self, key: &str, label: &str) -> Result<Session> {
-        let conn = self.conn();
+    /// The session of the comparison `key`, created with `label` if new (the comparison too).
+    pub fn review_session(&self, key: &ComparisonKey, label: &str) -> Result<Session> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let t = now();
-        conn.execute(
+        let c = comparisons::register(&tx, &key.to_string(), label, key.repo(), t, t)?;
+        tx.execute(
             "INSERT INTO review_sessions (key, label, created, updated) VALUES (?1, ?2, ?3, ?3)
              ON CONFLICT(key) DO UPDATE SET label = excluded.label",
-            params![key, label, t],
+            params![c.id, label, t],
         )?;
-        Ok(conn.query_row(
-            "SELECT id, key, label, mode, speed, created, updated FROM review_sessions WHERE key = ?1",
-            [key],
-            session_row,
-        )?)
+        let s = session_of(&tx, &c.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        tx.commit()?;
+        Ok(s)
     }
 
-    /// The session of `key`, if there is one.
-    pub fn find_review_session(&self, key: &str) -> Result<Option<Session>> {
-        Ok(self
-            .conn()
-            .query_row("SELECT id, key, label, mode, speed, created, updated FROM review_sessions WHERE key = ?1", [key], session_row)
-            .optional()?)
+    /// The session of the comparison `key`, if there is one. Writes nothing.
+    pub fn find_review_session(&self, key: &ComparisonKey) -> Result<Option<Session>> {
+        let conn = self.conn();
+        match comparisons::find(&conn, &key.to_string())? {
+            Some(c) => Ok(session_of(&conn, &c.id)?),
+            None => Ok(None),
+        }
+    }
+
+    /// The session of a comparison by its id, if there is one.
+    pub fn review_session_of(&self, comparison: &str) -> Result<Option<Session>> {
+        Ok(session_of(&self.conn(), comparison)?)
     }
 
     /// All sessions, the most recent first.
@@ -258,12 +267,7 @@ impl Store {
 
     /// Delete the whole session: coverage, flags, rounds, guides, pinboards.
     pub fn discard_review(&self, session: i64) -> Result<()> {
-        let conn = self.conn();
-        for t in ["review_round_lines", "review_rounds", "review_lines", "review_units", "review_flags", "review_guides", "review_pinboards"] {
-            conn.execute(&format!("DELETE FROM {t} WHERE session = ?1"), [session])?;
-        }
-        conn.execute("DELETE FROM review_sessions WHERE id = ?1", [session])?;
-        Ok(())
+        Ok(delete_session(&self.conn(), session)?)
     }
 
     pub fn set_unit_confirmed(&self, session: i64, unit: u64, on: bool) -> Result<()> {
@@ -394,8 +398,21 @@ impl Store {
     }
 }
 
+pub(crate) fn delete_session(conn: &Connection, session: i64) -> rusqlite::Result<()> {
+    for t in ["review_round_lines", "review_rounds", "review_lines", "review_units", "review_flags", "review_guides", "review_pinboards"] {
+        conn.execute(&format!("DELETE FROM {t} WHERE session = ?1"), [session])?;
+    }
+    conn.execute("DELETE FROM review_sessions WHERE id = ?1", [session])?;
+    Ok(())
+}
+
+fn session_of(conn: &Connection, comparison: &str) -> rusqlite::Result<Option<Session>> {
+    conn.query_row("SELECT id, key, label, mode, speed, created, updated FROM review_sessions WHERE key = ?1", [comparison], session_row)
+        .optional()
+}
+
 fn session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
-    Ok(Session { id: r.get(0)?, key: r.get(1)?, label: r.get(2)?, mode: r.get(3)?, speed: r.get(4)?, created: r.get(5)?, updated: r.get(6)? })
+    Ok(Session { id: r.get(0)?, comparison: r.get(1)?, label: r.get(2)?, mode: r.get(3)?, speed: r.get(4)?, created: r.get(5)?, updated: r.get(6)? })
 }
 
 #[cfg(test)]
@@ -405,7 +422,9 @@ mod tests {
     #[test]
     fn coverage_accumulates_and_clears() {
         let s = Store::open_in_memory().unwrap();
-        let sess = s.review_session("repo|main..x", "main..x").unwrap();
+        let key = ComparisonKey::View("main..x".into());
+        let sess = s.review_session(&key, "main..x").unwrap();
+        assert_eq!(sess.comparison, s.find_comparison(&key).unwrap().unwrap().id);
         assert!(!sess.mode);
         let c = |hash, credit| Credit { hash, credit, cost: 1.0, seconds: 0.5 };
         s.add_review_credit(sess.id, YOU, &[c(1, 0.6), c(2, 1.0)]).unwrap();
@@ -421,13 +440,15 @@ mod tests {
         assert!(s.confirmed_units(sess.id).unwrap().is_empty());
         assert_eq!(s.review_lines(sess.id, "agent").unwrap().len(), 1, "other readers stay");
         // Same key, same session.
-        assert_eq!(s.review_session("repo|main..x", "main..x").unwrap().id, sess.id);
+        assert_eq!(s.review_session(&key, "main..x").unwrap().id, sess.id);
+        assert_eq!(s.review_session_of(&sess.comparison).unwrap().unwrap().id, sess.id);
     }
 
     #[test]
     fn rounds_flags_guides() {
         let s = Store::open_in_memory().unwrap();
-        let id = s.review_session("k", "k").unwrap().id;
+        let k = ComparisonKey::View("k".into());
+        let id = s.review_session(&k, "k").unwrap().id;
         let auto = s.snapshot_review(id, false, "{}", &[1, 2]).unwrap();
         assert_eq!(auto.round, 1);
         let again = s.snapshot_review(id, false, "{}", &[1, 2, 3]).unwrap();
@@ -445,6 +466,6 @@ mod tests {
         assert_eq!(s.review_guides(id).unwrap()[0].0, "claude");
         s.save_pinboard(id, "Pinboard", "[]").unwrap();
         s.discard_review(id).unwrap();
-        assert!(s.find_review_session("k").unwrap().is_none());
+        assert!(s.find_review_session(&k).unwrap().is_none());
     }
 }

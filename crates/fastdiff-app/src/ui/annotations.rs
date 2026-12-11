@@ -258,6 +258,8 @@ pub fn open_list(workspace: WeakEntity<Workspace>, near: Vec<PathBuf>, window: &
 /// Where a new note goes: the file, side and lines under the cursor.
 #[derive(Clone)]
 pub struct Target {
+    /// The comparison of the view (key and label); stored when a note is saved.
+    pub comparison: (fastdiff_annotations::ComparisonKey, String),
     pub path: PathBuf,
     pub side: Option<Side>,
     /// 1-based.
@@ -297,7 +299,15 @@ pub fn open_add(target: Target, kind: Kind, window: &mut Window, cx: &mut App) {
             if body.is_empty() {
                 return;
             }
+            let comparison = match store.comparison(&target.comparison.0, &target.comparison.1) {
+                Ok(c) => c.id,
+                Err(e) => {
+                    log::warn!("annotation: {e}");
+                    return;
+                }
+            };
             let new = NewAnnotation {
+                comparison,
                 path: target.path.clone(),
                 side: target.side,
                 line: target.line,

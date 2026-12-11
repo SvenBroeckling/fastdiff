@@ -854,6 +854,7 @@ impl Workspace {
     ) -> String {
         let a = fastdiff_annotations::Annotation {
             id: 0,
+            comparison: String::new(),
             path: fastdiff_annotations::normalize_path(path).unwrap_or_else(|_| path.to_path_buf()),
             side,
             line,
@@ -2392,6 +2393,7 @@ mod ui_tests {
         let store = cx.update(|_, cx| annotations::store(cx).unwrap());
         let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.to_path_buf()), include_resolved: true, ..Default::default() });
         let note = |line: u32, body: &str| fastdiff_annotations::NewAnnotation {
+            comparison: store.comparison(&fastdiff_annotations::ComparisonKey::View("test".into()), "test").unwrap().id,
             path: x.clone(),
             side: None,
             line,
@@ -2445,6 +2447,7 @@ mod ui_tests {
         let add = |line: u32, kind| {
             store
                 .add(fastdiff_annotations::NewAnnotation {
+                    comparison: store.comparison(&fastdiff_annotations::ComparisonKey::View("test".into()), "test").unwrap().id,
                     path: path.clone(),
                     side: None,
                     line,

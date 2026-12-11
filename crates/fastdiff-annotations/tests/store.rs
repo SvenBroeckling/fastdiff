@@ -1,11 +1,30 @@
 use std::path::{Path, PathBuf};
 
+use fastdiff_annotations::review::YOU;
 use fastdiff_annotations::{
-    Annotation, Change, Error, Filter, Kind, NewAnnotation, SCHEMA_VERSION, Side, Store, locate,
+    Annotation, Change, ComparisonKey, Error, Filter, Kind, NewAnnotation, SCHEMA_VERSION, Side,
+    Store, Worktree, locate,
 };
+
+/// The comparison `note` puts its notes in; [`reg`] stores it.
+fn test_key() -> ComparisonKey {
+    ComparisonKey::View("test".into())
+}
+
+fn reg(s: &Store) -> String {
+    s.comparison(&test_key(), "test").unwrap().id
+}
+
+/// An in-memory store with the test comparison.
+fn mem() -> Store {
+    let s = Store::open_in_memory().unwrap();
+    reg(&s);
+    s
+}
 
 fn note(path: &str, line: u32, body: &str) -> NewAnnotation {
     NewAnnotation {
+        comparison: fastdiff_annotations::comparisons::comparison_id(&test_key().to_string()),
         path: PathBuf::from(path),
         line,
         anchor: format!("line {line}"),
@@ -26,6 +45,7 @@ fn two_stores_share_one_file() {
     let a = Store::open(&db).unwrap();
     let b = Store::open(&db).unwrap();
     assert!(db.exists());
+    reg(&a);
 
     let v0 = b.data_version().unwrap();
     let added = a.add(note("/p/x.rs", 3, "from a")).unwrap();
@@ -77,6 +97,7 @@ fn migrates_empty_database() {
         assert_eq!(v, 0);
     }
     let store = Store::open(&db).unwrap();
+    reg(&store);
     store.add(note("/p/x.rs", 1, "hi")).unwrap();
     drop(store);
     let conn = rusqlite::Connection::open(&db).unwrap();
@@ -95,7 +116,7 @@ fn migrates_empty_database() {
 
 #[test]
 fn add_normalizes_and_validates() {
-    let s = Store::open_in_memory().unwrap();
+    let s = mem();
     let a = s
         .add(NewAnnotation {
             side: Some(Side::Old),
@@ -143,7 +164,7 @@ fn add_normalizes_and_validates() {
 
 #[test]
 fn list_filters() {
-    let s = Store::open_in_memory().unwrap();
+    let s = mem();
     let a1 = s
         .add(note("/a/b/x.rs", 10, "Fix the Ünicode handling"))
         .unwrap();
@@ -278,7 +299,7 @@ fn list_filters() {
 
 #[test]
 fn update_and_delete() {
-    let s = Store::open_in_memory().unwrap();
+    let s = mem();
     let a = s
         .add(NewAnnotation {
             end_line: Some(12),
@@ -397,6 +418,7 @@ fn located(
 ) -> fastdiff_annotations::Located {
     let a = Annotation {
         id: 1,
+        comparison: "c-000000".into(),
         path: "/p".into(),
         side: None,
         line,
@@ -468,8 +490,9 @@ fn locate_cases() {
 
 #[test]
 fn tour_steps() {
-    let store = Store::open_in_memory().unwrap();
+    let store = mem();
     let mut n = NewAnnotation {
+        comparison: reg(&store),
         path: std::env::temp_dir().join("tour.rs"),
         line: 3,
         body: "first".into(),
@@ -490,7 +513,7 @@ fn tour_steps() {
 }
 
 #[test]
-fn version_1_databases_get_the_step_column() {
+fn version_1_databases_lose_their_notes() {
     let dir = std::env::temp_dir().join(format!("fd-ann-v1-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("annotations.db");
@@ -509,7 +532,124 @@ fn version_1_databases_get_the_step_column() {
         .unwrap();
     }
     let store = Store::open(&path).unwrap();
-    let all = store.list(&Filter::default()).unwrap();
-    assert_eq!((all.len(), all[0].step), (1, None));
+    let all = store.list(&Filter { include_resolved: true, ..Default::default() }).unwrap();
+    assert!(all.is_empty(), "notes without a comparison are deleted");
+    store.add(NewAnnotation { step: Some(2), ..note("/x.rs", 1, "new") }).unwrap_err();
+    reg(&store);
+    let a = store.add(NewAnnotation { step: Some(2), ..note("/x.rs", 1, "new") }).unwrap();
+    assert_eq!(a.step, Some(2));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scoped_by_comparison() {
+    let s = mem();
+    let a = reg(&s);
+    let b = s.comparison(&ComparisonKey::View("other".into()), "other").unwrap().id;
+    assert_ne!(a, b);
+    let in_b = |n: NewAnnotation| NewAnnotation { comparison: b.clone(), ..n };
+    assert!(matches!(s.add(NewAnnotation { comparison: String::new(), ..note("/p/x.rs", 1, "x") }), Err(Error::Invalid(_))));
+    assert!(matches!(s.add(NewAnnotation { comparison: "c-nothere".into(), ..note("/p/x.rs", 1, "x") }), Err(Error::Invalid(_))));
+
+    let a1 = s.add(note("/p/x.rs", 1, "a1")).unwrap();
+    let a2 = s.add(NewAnnotation { author: YOU.into(), topic: Some("t".into()), ..note("/p/x.rs", 2, "a2") }).unwrap();
+    let a3 = s.add(NewAnnotation { topic: Some("t".into()), ..note("/p/sub/y.rs", 1, "a3") }).unwrap();
+    let b1 = s.add(in_b(note("/p/x.rs", 1, "b1"))).unwrap();
+    let b2 = s.add(in_b(NewAnnotation { topic: Some("t".into()), ..note("/p/x.rs", 5, "b2") })).unwrap();
+    assert_eq!(a1.comparison, a);
+    assert_eq!(b1.comparison, b);
+
+    // Readers: scoped and unscoped.
+    let x = [Path::new("/p/x.rs")];
+    assert_eq!(ids(&s.for_paths_in(&a, &x).unwrap()), vec![a1.id, a2.id]);
+    assert_eq!(ids(&s.for_paths_in(&b, &x).unwrap()), vec![b1.id, b2.id]);
+    assert_eq!(s.for_paths(&x).unwrap().len(), 4);
+    let counts = s.counts_under_in(&a, Path::new("/p")).unwrap();
+    assert_eq!((counts[Path::new("/p/x.rs")], counts[Path::new("/p/sub/y.rs")]), (2, 1));
+    assert_eq!(s.counts_under_in(&b, Path::new("/p")).unwrap()[Path::new("/p/x.rs")], 2);
+    assert_eq!(s.counts_under(Path::new("/p")).unwrap()[Path::new("/p/x.rs")], 4);
+    let of = |c: &str| Filter { comparison: Some(c.into()), include_resolved: true, ..Default::default() };
+    assert_eq!(ids(&s.list(&of(&a)).unwrap()), vec![a3.id, a1.id, a2.id]);
+
+    // Resolve by topic within a comparison, then only the resolved ones.
+    let topic_a = Filter { topic: Some("t".into()), ..of(&a) };
+    assert_eq!(s.resolve_where(&topic_a).unwrap(), 2);
+    assert_eq!(s.resolve_where(&topic_a).unwrap(), 0, "resolved notes stay as they are");
+    assert!(s.get(a2.id).unwrap().unwrap().resolved && !s.get(b2.id).unwrap().unwrap().resolved);
+    let resolved = Filter { only_resolved: true, ..of(&a) };
+    assert_eq!(ids(&s.list(&resolved).unwrap()), vec![a3.id, a2.id]);
+    assert_eq!(s.counts_under_in(&a, Path::new("/p")).unwrap().len(), 1, "resolved notes are not counted");
+
+    // Delete by author, by resolved, by comparison.
+    assert_eq!(s.delete_where(&Filter { author: Some(YOU.into()), ..of(&a) }).unwrap(), 1);
+    assert_eq!(s.delete_where(&resolved).unwrap(), 1);
+    assert_eq!(ids(&s.list(&of(&a)).unwrap()), vec![a1.id]);
+    assert_eq!(s.resolve_where(&of(&b)).unwrap(), 2);
+    assert_eq!(s.delete_where(&of(&b)).unwrap(), 2);
+    assert!(s.list(&of(&b)).unwrap().is_empty());
+    assert_eq!(ids(&s.list(&Filter { include_resolved: true, ..Default::default() }).unwrap()), vec![a1.id]);
+}
+
+/// A schema 3 database: notes without comparison, review sessions keyed by the comparison as
+/// typed.
+#[test]
+fn version_3_databases_lose_notes_and_rekey_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("annotations.db");
+    // A linked worktree on `feat`.
+    let wt = dir.path().join("wt");
+    let wt_git = dir.path().join("repo/.git/worktrees/wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::create_dir_all(&wt_git).unwrap();
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+    std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat\n").unwrap();
+    drop(Store::open(&db).unwrap());
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let sessions = [
+            (format!("git:/r/.git|{}|uncommitted", wt.display()), "wt", 1),
+            ("git:/r/.git|/gone|uncommitted".to_string(), "gone", 2),
+            ("git:/r/.git|main feat".to_string(), "old range", 3),
+            ("git:/r/.git|main..feat".to_string(), "new range", 4),
+            ("git:/r/.git|main..HEAD".to_string(), "head", 5),
+            ("paths:/a|/b".to_string(), "paths", 6),
+        ];
+        c.execute_batch(
+            "DROP TABLE annotations; DROP TABLE comparisons;
+             CREATE TABLE annotations (id INTEGER PRIMARY KEY, path TEXT NOT NULL, side TEXT,
+               line INTEGER NOT NULL, end_line INTEGER NOT NULL, anchor TEXT NOT NULL DEFAULT '',
+               body TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'note', author TEXT NOT NULL, topic TEXT,
+               created INTEGER NOT NULL, updated INTEGER NOT NULL, resolved INTEGER NOT NULL DEFAULT 0,
+               step INTEGER);
+             INSERT INTO annotations (path, line, end_line, body, author, created, updated)
+               VALUES ('/x.rs', 1, 1, 'old', 'me', 0, 0), ('/y.rs', 2, 2, 'mine', 'you', 0, 0);
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        for (i, (key, label, updated)) in sessions.iter().enumerate() {
+            let id = i as i64 + 1;
+            c.execute("INSERT INTO review_sessions (id, key, label, created, updated) VALUES (?1, ?2, ?3, 0, ?4)", rusqlite::params![id, key, label, updated]).unwrap();
+            c.execute("INSERT INTO review_lines (session, reader, hash, first, last) VALUES (?1, 'you', 7, 0, 0)", [id]).unwrap();
+        }
+    }
+    let s = Store::open(&db).unwrap();
+    assert!(s.list(&Filter { include_resolved: true, ..Default::default() }).unwrap().is_empty(), "no notes left");
+    let label = |k: ComparisonKey| s.find_review_session(&k).unwrap().map(|x| x.label);
+    let git = |revs: &str, worktree| ComparisonKey::Git { common: "/r/.git".into(), revs: revs.into(), worktree };
+    let here = Worktree { path: wt.clone(), head: "feat".into() };
+    assert_eq!(label(git("uncommitted", Some(here))).as_deref(), Some("wt"), "follows the checked-out branch");
+    assert_eq!(label(git("main..feat", None)).as_deref(), Some("new range"), "the newer of two sessions");
+    assert_eq!(label(ComparisonKey::Paths(vec!["/a".into(), "/b".into()])).as_deref(), Some("paths"));
+    let kept = s.review_sessions().unwrap();
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    for k in &kept {
+        assert!(s.comparison_by_id(&k.comparison).unwrap().is_some(), "{k:?}");
+        assert_eq!(s.review_lines(k.id, YOU).unwrap().len(), 1, "coverage stays");
+    }
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let lines: i64 = c.query_row("SELECT count(*) FROM review_lines", [], |r| r.get(0)).unwrap();
+    assert_eq!(lines, 3, "dropped sessions take their coverage along");
+    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, SCHEMA_VERSION);
+    assert_eq!(s.comparisons().unwrap().len(), 3);
 }
