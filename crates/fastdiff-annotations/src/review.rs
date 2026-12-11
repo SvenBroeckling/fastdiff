@@ -478,29 +478,42 @@ pub(crate) fn merge_session(conn: &Connection, from: i64, into: i64) -> rusqlite
     ))
 }
 
-/// Schema 5: before, every connection of an agent was a reader of its own,
+/// Before schema 5, every connection of an agent was a reader of its own,
 /// `claude-code (3f2a9c1b)` (the client's name and 8 hex digits of the session), and its guide
 /// was stored under the client's name. Now an agent reads and writes as its client's name and
-/// project, `claude-code (fastdiff)`, the folder of the comparison's repository. The coverage of
-/// those readers is merged into that name (or just the client's name without a repository), and
-/// their client's guides move there.
+/// project, `claude-code (fastdiff)`. The coverage of those readers is merged into that name, and
+/// their client's guides move there. The project is the folder of the comparison's repository,
+/// else the folder holding the compared paths (an agent outside git is named after its folder),
+/// else just the client's name. Runs on every open: a search of the reader names, and nothing
+/// more without such readers.
 pub(crate) fn merge_connection_readers(conn: &Connection) -> rusqlite::Result<()> {
-    let rows: Vec<(i64, String, Option<String>)> = conn
+    let rows: Vec<(i64, String, Option<String>, Option<String>)> = conn
         .prepare(
-            "SELECT DISTINCT l.session, l.reader, c.repo FROM review_lines l
-             JOIN review_sessions s ON s.id = l.session LEFT JOIN comparisons c ON c.id = s.key",
+            "SELECT DISTINCT l.session, l.reader, c.repo, c.key FROM review_lines l
+             JOIN review_sessions s ON s.id = l.session LEFT JOIN comparisons c ON c.id = s.key
+             WHERE l.reader GLOB '* ([0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])'",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let new_name = |client: &str, repo: &Option<String>| match repo {
-        Some(r) => format!("{client} ({})", crate::paths::project_name(std::path::Path::new(r))),
-        None => client.to_string(),
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let new_name = |client: &str, repo: &Option<String>, key: &Option<String>| {
+        let project = match (repo, key) {
+            (Some(r), _) => Some(crate::paths::project_name(std::path::Path::new(r))),
+            (None, Some(k)) => k.strip_prefix("paths:").and_then(|p| paths_folder(p.split('|'))),
+            _ => None,
+        };
+        match project {
+            Some(p) => format!("{client} ({p})"),
+            None => client.to_string(),
+        }
     };
     let mut clients = HashSet::new();
-    for (session, reader, repo) in &rows {
+    for (session, reader, repo, key) in &rows {
         let Some(client) = connection_reader(reader) else { continue };
         clients.insert(client.to_string());
-        let to = new_name(client, repo);
+        let to = new_name(client, repo, key);
         conn.execute(
             "INSERT INTO review_lines (session, reader, hash, credit, read, seconds, first, last)
                SELECT session, ?3, hash, credit, read, seconds, first, last FROM review_lines
@@ -514,15 +527,15 @@ pub(crate) fn merge_connection_readers(conn: &Connection) -> rusqlite::Result<()
         conn.execute("DELETE FROM review_lines WHERE session = ?1 AND reader = ?2", params![session, reader])?;
     }
     // Guides of those clients: a guide already under the new name is newer and stays.
-    let guides: Vec<(i64, String, Option<String>)> = conn
+    let guides: Vec<(i64, String, Option<String>, Option<String>)> = conn
         .prepare(
-            "SELECT g.session, g.author, c.repo FROM review_guides g
+            "SELECT g.session, g.author, c.repo, c.key FROM review_guides g
              JOIN review_sessions s ON s.id = g.session LEFT JOIN comparisons c ON c.id = s.key",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for (session, author, repo) in guides {
-        let to = new_name(&author, &repo);
+    for (session, author, repo, key) in guides {
+        let to = new_name(&author, &repo, &key);
         if !clients.contains(&author) || to == author {
             continue;
         }
@@ -530,6 +543,19 @@ pub(crate) fn merge_connection_readers(conn: &Connection) -> rusqlite::Result<()
         conn.execute("DELETE FROM review_guides WHERE session = ?1 AND author = ?2", params![session, author])?;
     }
     Ok(())
+}
+
+/// The name of the folder that holds all `paths` (their deepest common folder; for one path, the
+/// one it is in). None at the root.
+fn paths_folder<'a>(paths: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut common: Option<std::path::PathBuf> = None;
+    for p in paths.map(std::path::Path::new) {
+        common = Some(match common {
+            None => p.parent()?.to_path_buf(),
+            Some(c) => c.ancestors().find(|a| p.starts_with(a))?.to_path_buf(),
+        });
+    }
+    Some(common?.file_name()?.to_string_lossy().into_owned())
 }
 
 /// The client's name of a reader of one connection (`claude-code (3f2a9c1b)`).
@@ -569,11 +595,14 @@ mod tests {
         assert_eq!(s.review_readers(sess.id).unwrap(), ["claude-code (fastdiff)", "rev-bot (strict)"]);
         let l = s.review_lines(sess.id, "claude-code (fastdiff)").unwrap();
         assert!((l[&1].credit - 0.5).abs() < 1e-6 && (l[&1].seconds - 3.0).abs() < 1e-6 && l[&2].read);
-        assert_eq!(s.review_readers(other.id).unwrap(), ["claude-code"], "no repository: the client's name");
+        assert_eq!(s.review_readers(other.id).unwrap(), ["claude-code"], "neither a repository nor folders: the client's name");
         let authors: Vec<String> = s.review_guides(sess.id).unwrap().into_iter().map(|g| g.0).collect();
         assert_eq!(authors.len(), 2);
         assert!(authors.contains(&"claude-code (fastdiff)".to_string()) && authors.contains(&"rev-bot".to_string()));
         assert_eq!(crate::project_name(std::path::Path::new("/w/fastdiff.git")), "fastdiff");
+        assert_eq!(paths_folder(["/w/notes/a", "/w/notes/b"].into_iter()).as_deref(), Some("notes"));
+        assert_eq!(paths_folder(["/w/notes/x.rs", "/w/notes/sub/y.rs"].into_iter()).as_deref(), Some("notes"));
+        assert_eq!(paths_folder(["/a", "/b"].into_iter()), None);
         assert_eq!(crate::project_name(std::path::Path::new("/w/notes")), "notes");
     }
 

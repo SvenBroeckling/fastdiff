@@ -684,3 +684,48 @@ fn legacy_sessions_written_later_are_adopted() {
     assert_eq!(s.review_sessions().unwrap().len(), 3, "main..HEAD can't be mapped and stays for the old fastdiff");
     assert_eq!(s.review_summaries().unwrap().len(), 2, "but is not listed");
 }
+
+/// A schema 4 database: readers of single agent connections merge into one per agent and
+/// project when it opens, and so do those an older fastdiff writes later.
+#[test]
+fn connection_readers_merge_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("annotations.db");
+    let s = Store::open(&db).unwrap();
+    let git = ComparisonKey::Git { common: "/w/fastdiff/.git".into(), revs: "main..x".into(), worktree: None };
+    let folders = ComparisonKey::Paths(vec!["/w/notes/a".into(), "/w/notes/b".into()]);
+    let (g, f) = (s.review_session(&git, "main..x").unwrap().id, s.review_session(&folders, "a b").unwrap().id);
+    drop(s);
+    let old_readers = |sessions: &[(i64, &str, u64)], version: Option<i64>| {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        for (session, reader, hash) in sessions {
+            c.execute(
+                "INSERT INTO review_lines (session, reader, hash, credit, read, seconds, first, last) VALUES (?1, ?2, ?3, 1, 1, 2, 0, 0)",
+                rusqlite::params![session, reader, *hash as i64],
+            )
+            .unwrap();
+        }
+        if let Some(v) = version {
+            c.pragma_update(None, "user_version", v).unwrap();
+        }
+    };
+    old_readers(&[(g, "claude-code (3f2a9c1b)", 1), (g, "claude-code (77aa0b12)", 2), (f, "claude-code (3f2a9c1b)", 1), (g, "you", 1)], Some(4));
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute("INSERT INTO review_guides (session, author, body, updated) VALUES (?1, 'claude-code', '{}', 0)", [g]).unwrap();
+    }
+    let s = Store::open(&db).unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, SCHEMA_VERSION);
+    assert_eq!(s.review_readers(g).unwrap(), ["claude-code (fastdiff)", "you"]);
+    assert_eq!(s.review_lines(g, "claude-code (fastdiff)").unwrap().len(), 2);
+    assert_eq!(s.review_readers(f).unwrap(), ["claude-code (notes)"], "outside git: the folder of the compared paths");
+    assert_eq!(s.review_guides(g).unwrap()[0].0, "claude-code (fastdiff)", "the client's guide moves along");
+    drop(s);
+    // An older fastdiff writes another one on the migrated database.
+    old_readers(&[(g, "claude-code (0b0b0b0b)", 3)], None);
+    let s = Store::open(&db).unwrap();
+    assert_eq!(s.review_readers(g).unwrap(), ["claude-code (fastdiff)", "you"]);
+    assert_eq!(s.review_lines(g, "claude-code (fastdiff)").unwrap().len(), 3);
+}

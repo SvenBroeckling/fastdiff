@@ -297,8 +297,8 @@ impl Store {
 }
 
 /// Brings the schema up to [`SCHEMA_VERSION`]. A newer schema is left alone.
-/// Version 4 deletes every note from older versions (they had no comparison). Version 5 merges
-/// the agent readers of single connections into one per agent and project.
+/// Version 4 deletes every note from older versions (they had no comparison). From version 5,
+/// every open merges the agent readers of single connections into one per agent and project.
 fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -340,7 +340,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     } else {
         crate::comparisons::adopt_legacy_sessions(&tx, false)?;
     }
-    if version < 5 {
+    // Every open: a fastdiff from before schema 5 that still runs writes such readers.
+    if version <= SCHEMA_VERSION {
         crate::review::merge_connection_readers(&tx)?;
     }
     if version < SCHEMA_VERSION {
