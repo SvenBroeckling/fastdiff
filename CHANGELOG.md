@@ -2,6 +2,15 @@
 
 All notable changes to fastdiff. The downloads are on the release pages of [Forgejo](https://lorebase.eu/sven/fastdiff/releases) and GitHub.
 
+## Unreleased
+
+### Agents (MCP)
+- fastdiff no longer opens a window just because an agent connected. `fastdiff --mcp` starts `fastdiff --serve` when no fastdiff is running, a process without a window. A window opens when an agent shows something (`show_diff`, `show_file`, `goto`, `show_tour`) or calls the new tool `open_window`. Until then agents can diff, annotate and read the review, and `get_view` says that no window is open. The process ends a minute after its last window and its last agent are gone.
+- Each project has its own window: the git repository the agent runs in (all its worktrees count as one), or its folder outside git. Agents of one project share the window, as before.
+- `fastdiff a b` goes to the running fastdiff, which shows the comparison in the window of its project or a new one. The command waits until you close that tab, so `git difftool` works as before.
+- When the fastdiff an agent talks to ends, its `fastdiff --mcp` connects to the next one (or starts it) and goes on. Requests that were waiting at that moment get an error. A fastdiff that finds the socket taken takes it over once its owner ends.
+- `fastdiff --mcp` and the command line connect only to a socket that belongs to your user. Without `XDG_RUNTIME_DIR` the socket is in the shared temp folder, where another user could otherwise place one first.
+
 ## 0.3.2 (2026-12-06)
 
 ### Tours

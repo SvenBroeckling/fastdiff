@@ -149,6 +149,25 @@ pub fn project_key(dir: &Path) -> PathBuf {
     canonical(&common)
 }
 
+/// The folder whose project a comparison from the command line belongs to: `-C`, else the
+/// folder of the first compared path inside a git repository (`git difftool` puts one side in a
+/// temp folder), else of the first one on disk, else `cwd`.
+pub fn project_dir(args: &Args, cwd: &Path) -> PathBuf {
+    if let Some(repo) = &args.repo {
+        return cwd.join(repo);
+    }
+    let dirs: Vec<PathBuf> = args
+        .paths
+        .iter()
+        .filter(|p| p.as_str() != "/dev/null")
+        .map(|p| cwd.join(p))
+        .filter(|p| p.exists())
+        .map(|p| if p.is_dir() { p } else { p.parent().map_or(p.clone(), Path::to_path_buf) })
+        .collect();
+    let in_git = dirs.iter().find(|d| fastdiff_git::Repo::discover(d).is_ok());
+    in_git.or(dirs.first()).cloned().unwrap_or_else(|| cwd.to_path_buf())
+}
+
 /// [`project_key`], remembered per folder.
 fn project_of(dir: &Path, cx: &mut App) -> PathBuf {
     if let Some(p) = cx.try_global::<Mcp>().and_then(|m| m.projects.get(dir)) {
@@ -398,7 +417,7 @@ fn open_handed_over(request: OpenRequest, cx: &mut App) {
         }
     };
     let origin = (!matches!(req, Request::Start)).then(|| cli::origin_in(&args, &cwd));
-    let project = project_of(args.repo.as_deref().unwrap_or(&cwd), cx);
+    let project = project_of(&project_dir(&args, &cwd), cx);
     let shown = match window_for(Some(&project), cx) {
         Some((handle, ws)) => handle
             .update(cx, |_, window, cx| {
@@ -1558,6 +1577,12 @@ mod tests {
         assert_eq!(project_key(&repo), project_key(&worktree));
         assert_ne!(project_key(&repo), project_key(&other));
         assert_eq!(project_key(&folder), folder.canonicalize().unwrap());
+        // From the command line: the compared files decide, a file in git first.
+        let args = |paths: &[&Path]| Args { paths: paths.iter().map(|p| p.display().to_string()).collect(), ..Default::default() };
+        assert_eq!(project_dir(&args(&[&folder.join("f.txt"), &other.join("f.txt")]), &dir), other);
+        assert_eq!(project_dir(&args(&[&folder.join("f.txt"), &folder.join("f.txt")]), &dir), folder);
+        assert_eq!(project_dir(&Args { paths: vec!["main..side".into()], ..Default::default() }, &repo), repo);
+        assert_eq!(project_dir(&Args { repo: Some("other".into()), ..Default::default() }, &dir), other);
     }
 
     /// Without a window the tools that need none work; the others open the window of the

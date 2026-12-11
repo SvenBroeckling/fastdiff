@@ -54,9 +54,12 @@ impl LocalEndpoint {
         &self.path
     }
 
-    /// Connects to a server listening on this endpoint.
+    /// Connects to a server listening on this endpoint. Only to a socket of
+    /// this user: one of another user (who could create it first in a shared
+    /// temp dir) gives [`io::ErrorKind::PermissionDenied`].
     #[cfg(unix)]
     pub(crate) fn connect(&self) -> io::Result<Stream> {
+        check_owner(&self.path, getuid())?;
         Stream::connect(&self.path)
     }
 
@@ -83,10 +86,33 @@ pub fn default_local_endpoint() -> LocalEndpoint {
 }
 
 #[cfg(unix)]
-fn platform_default() -> LocalEndpoint {
-    unsafe extern "C" {
-        safe fn getuid() -> u32;
+unsafe extern "C" {
+    safe fn getuid() -> u32;
+}
+
+/// Whether `path` is a socket owned by user `uid`: else PermissionDenied.
+/// A path that does not exist gives NotFound, as connecting would.
+#[cfg(unix)]
+fn check_owner(path: &Path, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a socket", path.display()),
+        ));
     }
+    if meta.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} belongs to user {}, not to this user ({uid})", path.display(), meta.uid()),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn platform_default() -> LocalEndpoint {
     match env::var_os("XDG_RUNTIME_DIR") {
         Some(dir) if !dir.is_empty() => {
             LocalEndpoint::new(Path::new(&dir).join("fastdiff-mcp.sock"))
@@ -122,8 +148,11 @@ fn bind(endpoint: &LocalEndpoint) -> io::Result<(Listener, FileMark)> {
     let listener = match Listener::bind(path) {
         Ok(listener) => listener,
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
-            if endpoint.connect().is_ok() {
-                return Err(in_use(path));
+            match endpoint.connect() {
+                Ok(_) => return Err(in_use(path)),
+                // Another user's socket, or no socket at all: not ours to remove.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e),
+                Err(_) => {}
             }
             // A socket file left behind by a process that is gone.
             fs::remove_file(path)?;
@@ -777,6 +806,36 @@ mod tests {
         serve_connection(server, &session, PATIENT).unwrap();
         let r = replies(agent);
         assert_eq!(r[0]["error"]["code"], codes::METHOD_NOT_FOUND, "{r:?}");
+    }
+
+    /// Only a socket of this user counts: another user's, a file or a
+    /// symlink to a socket do not, and binding leaves them alone.
+    #[cfg(unix)]
+    #[test]
+    fn only_own_sockets() {
+        let dir = std::env::temp_dir().join(format!("fdmcp-owner-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("own.sock");
+        let _listener = Listener::bind(&socket).unwrap();
+        let me = getuid();
+        assert!(check_owner(&socket, me).is_ok());
+        let foreign = check_owner(&socket, me.wrapping_add(1)).unwrap_err();
+        assert_eq!(foreign.kind(), io::ErrorKind::PermissionDenied);
+        assert!(foreign.to_string().contains("belongs to user"), "{foreign}");
+        let file = dir.join("file.sock");
+        fs::write(&file, "").unwrap();
+        assert_eq!(check_owner(&file, me).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        assert_eq!(check_owner(&link, me).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(check_owner(&dir.join("none.sock"), me).unwrap_err().kind(), io::ErrorKind::NotFound);
+        // A file in the way: the server does not start and the file stays.
+        let (session, _calls, _ended) = session();
+        let err = LocalServer::start(LocalEndpoint::new(&file), session).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(file.is_file());
+        assert!(LocalEndpoint::new(&link).connect().is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

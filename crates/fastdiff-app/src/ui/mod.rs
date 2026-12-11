@@ -107,8 +107,8 @@ fn launch(first: Option<(Request, Option<Origin>, Args)>) {
             return;
         }
         if let Some((request, origin, args)) = first {
-            let dir = args.repo.clone().or_else(|| std::env::current_dir().ok());
-            let project = dir.map(|d| crate::mcp::project_key(&d));
+            let cwd = std::env::current_dir().ok();
+            let project = cwd.map(|cwd| crate::mcp::project_key(&crate::mcp::project_dir(&args, &cwd)));
             match open_window(request, origin, args, cx) {
                 Ok((handle, ws)) => crate::mcp::register_workspace(handle, ws.downgrade(), project, cx),
                 Err(e) => {

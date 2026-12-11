@@ -98,7 +98,8 @@ diff, annotate and read the review without one. Closing a window does not end th
 sessions, and a fastdiff without a window ends a minute after its last agent disconnected.
 
 `fastdiff a b` on the command line also goes to the running fastdiff, which shows the comparison
-in the window of its project or a new one. The command waits until you close that tab, so `git
+in the window of its project (that of the compared files, else of the folder you are in) or a
+new one. The command waits until you close that tab, so `git
 difftool` works as before. If the fastdiff that has the socket ends while agents are connected,
 their `fastdiff --mcp` connects to the next one (or starts it) on its own.
 
@@ -111,6 +112,9 @@ claude mcp add --transport http fastdiff http://127.0.0.1:7457/mcp
 
 The HTTP server has no login and no token: anyone who can reach the address can use it, so keep
 it on a loopback address.
+
+HTTP clients have no connection fastdiff can watch, so they don't keep a fastdiff without a
+window running. Use HTTP with a fastdiff you started yourself.
 
 | Tool | What it does |
 |---|---|
