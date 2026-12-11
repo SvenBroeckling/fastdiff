@@ -418,7 +418,8 @@ pub fn open_list(workspace: WeakEntity<Workspace>, current: Option<(ComparisonKe
         let (scope, author, topic) = (d.scope, d.author.clone(), d.topic.clone());
         let current_label = d.current.as_ref().map(|(_, l)| l.clone());
         let (authors, topics) = (d.values(|a| Some(&a.author)), d.values(|a| a.topic.as_ref()));
-        let (count, marked) = (d.shown.len(), d.marked.len());
+        // Marks hidden by a filter don't count: the commands leave those notes alone.
+        let (count, marked) = (d.shown.len(), d.shown.iter().filter(|&&i| d.marked.contains(&d.all[i].id)).count());
         let targets = d.targets();
         let reopen = !targets.is_empty() && targets.iter().all(|a| a.resolved);
         let set = |list: &Entity<ListState<NotesDelegate>>, f: Box<dyn Fn(&mut NotesDelegate)>| {

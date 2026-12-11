@@ -681,5 +681,6 @@ fn legacy_sessions_written_later_are_adopted() {
     assert_eq!(hashes, [1, 2], "the old session's coverage moved in");
     let other = ComparisonKey::Git { common: "/r/.git".into(), revs: "main..other".into(), worktree: None };
     assert!(s.find_review_session(&other).unwrap().is_some(), "a new comparison gets the old session");
-    assert_eq!(s.review_sessions().unwrap().len(), 2, "main..HEAD can't be mapped and is gone");
+    assert_eq!(s.review_sessions().unwrap().len(), 3, "main..HEAD can't be mapped and stays for the old fastdiff");
+    assert_eq!(s.review_summaries().unwrap().len(), 2, "but is not listed");
 }

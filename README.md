@@ -206,9 +206,9 @@ Author and Topic narrow the list down. Alt+M marks a note and Alt+A marks all li
 Resolve (Alt+S) and Delete (Alt+D) act on the marked notes or the selected one.
 Alt+N / Alt+Shift+N go from note to note, F2 / Shift+F2 from issue to issue (from item to item
 when there are no issues), and a click on an icon or Alt+Enter (vim: `g.`) opens the notes of
-the line, where they can be resolved or deleted. The annotation commands are in the Review menu,
-with Clear Notes of This Comparison…, Clear Resolved Notes… and Clear Agent Notes…, which say
-what they delete and ask first.
+the line, where they can be resolved or deleted. The annotation commands are in Review ›
+Annotations, with Clear Notes of This Comparison…, Clear Resolved Notes… and Clear Agent
+Notes…, which say what they delete and ask first.
 
 ### Review mode
 

@@ -307,14 +307,16 @@ pub(crate) fn migrate_v4(tx: &Transaction) -> rusqlite::Result<()> {
         CREATE INDEX annotations_path ON annotations(path);
         CREATE INDEX annotations_topic ON annotations(topic);",
     )?;
-    adopt_legacy_sessions(tx)
+    adopt_legacy_sessions(tx, true)
 }
 
 /// Review sessions keyed by the comparison as typed (schema 3, or an older fastdiff still
 /// running on this database) move to their comparison id. When the comparison has a session
 /// already, or two old keys meet in one, coverage, confirmations, flags and guides go into the
-/// newest session and the others are deleted. Sessions whose key can't be mapped are deleted.
-pub(crate) fn adopt_legacy_sessions(conn: &Connection) -> rusqlite::Result<()> {
+/// newest session and the others are deleted. Sessions whose key can't be mapped are deleted
+/// with `drop_unmappable` (the migration), else left alone: an older fastdiff may still work
+/// on them, and [`Store::review_summaries`] does not list them.
+pub(crate) fn adopt_legacy_sessions(conn: &Connection, drop_unmappable: bool) -> rusqlite::Result<()> {
     let sessions: Vec<(i64, String, String, i64, i64)> = conn
         .prepare(
             "SELECT id, key, label, created, updated FROM review_sessions
@@ -324,7 +326,9 @@ pub(crate) fn adopt_legacy_sessions(conn: &Connection) -> rusqlite::Result<()> {
         .collect::<rusqlite::Result<_>>()?;
     for (id, key, label, created, updated) in sessions {
         let Some(k) = legacy_key(&key) else {
-            crate::review::delete_session(conn, id)?;
+            if drop_unmappable {
+                crate::review::delete_session(conn, id)?;
+            }
             continue;
         };
         let cid = register(conn, &k.to_string(), &label, k.repo(), created, updated)?.id;
