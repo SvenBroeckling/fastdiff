@@ -127,11 +127,19 @@ fn normalized(p: PathBuf) -> PathBuf {
 pub fn comparison_key(origin: Option<&Origin>, fallback: &str) -> (ComparisonKey, String) {
     let Some(o) = origin else { return (ComparisonKey::View(fallback.to_string()), fallback.to_string()) };
     let label = o.describe();
-    if let Some(dir) = &o.repo
+    // `fastdiff <folder>` inside a repository: its uncommitted changes, as without arguments.
+    let folder = match (&o.repo, &o.paths[..]) {
+        (None, [one]) if Path::new(one).is_dir() => Some(PathBuf::from(one)),
+        _ => None,
+    };
+    let repo_dir = o.repo.as_ref().or(folder.as_ref());
+    if let Some(dir) = repo_dir
         && let Ok(repo) = fastdiff_git::Repo::discover(dir)
+        && (folder.is_none() || repo.workdir().is_some())
     {
         let head = head_of(&repo);
-        if let Some((revs, on_worktree)) = git_revs(&o.paths, o.cached, Some(&head)) {
+        let revs: &[String] = if folder.is_some() { &[] } else { &o.paths };
+        if let Some((revs, on_worktree)) = git_revs(revs, o.cached, Some(&head)) {
             let worktree = repo.workdir().filter(|_| on_worktree).map(|w| Worktree { path: normalized(w), head });
             return (ComparisonKey::Git { common: normalized(common_dir(&repo)), revs, worktree }, label);
         }
@@ -694,6 +702,25 @@ impl Review {
         self.reload_state(cx);
     }
 
+    /// What [`Review::reset_counters`] would delete: lines you read, confirmed units, flags, and
+    /// the other readers. None without a stored session.
+    pub fn counters(&self, cx: &App) -> Option<(usize, usize, usize, Vec<String>)> {
+        let (store, s) = (Self::store(cx)?, self.session.as_ref()?);
+        let read = store.review_lines(s.id, YOU).unwrap_or_default().values().filter(|l| l.read).count();
+        let readers = store.review_readers(s.id).unwrap_or_default().into_iter().filter(|r| r != YOU).collect();
+        Some((read, store.confirmed_units(s.id).unwrap_or_default().len(), store.review_flags(s.id).unwrap_or_default().len(), readers))
+    }
+
+    /// Forget what everyone has read, the confirmations and the flags. Rounds, guides,
+    /// pinboards and review mode stay.
+    pub fn reset_counters(&mut self, cx: &mut Context<Self>) {
+        self.pending.clear();
+        if let (Some(store), Some(s)) = (Self::store(cx), &self.session) {
+            let _ = store.reset_review(s.id);
+        }
+        self.reload_state(cx);
+    }
+
     /// Delete everything stored for this comparison and leave review mode.
     pub fn discard(&mut self, cx: &mut Context<Self>) {
         self.pending.clear();
@@ -852,6 +879,10 @@ mod tests {
         let detached = key(&[], Some(&wt)).to_string();
         let tail = detached.rsplit('@').next().unwrap();
         assert!(tail.len() == 40 && tail.chars().all(|c| c.is_ascii_hexdigit()), "{detached}");
+
+        let folder = wt.join("sub");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(key(&[folder.to_str().unwrap()], None), key(&[], Some(&wt)), "a folder is the uncommitted changes");
 
         let p = key(&["/tmp/a", "/tmp/./b"], None);
         assert_eq!(p.to_string(), "paths:/tmp/a|/tmp/b");

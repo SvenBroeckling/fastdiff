@@ -353,11 +353,17 @@ impl TreeView {
     fn refresh_note_counts(&mut self, cx: &mut Context<Self>) {
         self.note_counts.clear();
         let Some(store) = super::annotations::store(cx).filter(|_| state::settings(cx).show_annotations) else { return };
+        // Only this comparison's notes; none before a note or review was made in it.
+        let key = self.review.read(cx).key.clone();
+        let Some(id) = store.find_comparison(&key).ok().flatten().map(|c| c.id) else {
+            self.update_column_stats();
+            return;
+        };
         let mut roots = self.note_roots().into_iter().flatten().collect::<Vec<_>>();
         roots.dedup();
         for root in roots {
             let Ok(root) = fastdiff_annotations::normalize_path(&root) else { continue };
-            for (path, n) in store.counts_under(&root).unwrap_or_default() {
+            for (path, n) in store.counts_under_in(&id, &root).unwrap_or_default() {
                 if let Ok(rel) = path.strip_prefix(&root) {
                     *self.note_counts.entry(rel.to_string_lossy().replace('\\', "/")).or_default() += n;
                 }

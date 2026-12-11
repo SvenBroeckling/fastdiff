@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use fastdiff_review::tracker::Speed;
-use gpui::{App, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window, div, px};
+use gpui::{App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px};
 use gpui_component::{
     ActiveTheme as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -284,7 +284,7 @@ impl Workspace {
 
     pub fn review_action(&mut self, what: ReviewAction, window: &mut Window, cx: &mut Context<Self>) {
         self.with_review(window, cx, |r, window, cx| {
-            if !r.read(cx).mode() && !matches!(what, ReviewAction::Coverage) {
+            if !r.read(cx).mode() && !matches!(what, ReviewAction::Coverage | ReviewAction::Reset) {
                 window.push_notification("Review mode is off for this comparison (Review › Review Mode, Ctrl+Shift+R).", cx);
                 return;
             }
@@ -303,6 +303,7 @@ impl Workspace {
                     window.push_notification("The rest is marked as read.", cx);
                 }
                 ReviewAction::Clear => confirm_clear(r, window, cx),
+                ReviewAction::Reset => confirm_reset(r, window, cx),
                 ReviewAction::Discard => confirm_discard(r, window, cx),
                 ReviewAction::Speed(s) => {
                     r.update(cx, |r, cx| r.set_speed(s, cx));
@@ -319,6 +320,7 @@ pub enum ReviewAction {
     FinishRound,
     MarkRestRead,
     Clear,
+    Reset,
     Discard,
     Speed(Speed),
 }
@@ -355,6 +357,126 @@ pub fn confirm_clear(review: Entity<Review>, window: &mut Window, cx: &mut App) 
             ))
             .on_ok(move |_, _, cx| {
                 r.update(cx, |r, cx| r.clear_coverage(cx));
+                true
+            })
+    });
+}
+
+/// Review › Reset Review Counters…: what everyone read, the confirmations and the flags, after a
+/// dialog that lists what goes.
+pub fn confirm_reset(review: Entity<Review>, window: &mut Window, cx: &mut App) {
+    let label = review.read(cx).label.clone();
+    let Some((read, confirmed, flags, readers)) = review.read(cx).counters(cx) else {
+        window.push_notification(format!("Nothing is stored for {label} yet."), cx);
+        return;
+    };
+    let mut goes = vec![
+        plural(read, "line you read", "lines you read"),
+        plural(confirmed, "confirmed unit", "confirmed units"),
+        plural(flags, "flag", "flags"),
+    ];
+    if !readers.is_empty() {
+        goes.push(format!("the {} other readers: {}", readers.len(), readers.join(", ")));
+    }
+    window.open_alert_dialog(cx, move |d, _, _| {
+        let r = review.clone();
+        d.confirm()
+            .title("Reset the review counters?")
+            .description(format!(
+                "Resets the review of {label}. It deletes {}. Rounds, guides, pinboards, notes and review mode stay. This cannot be undone.",
+                goes.join(", ")
+            ))
+            .on_ok(move |_, _, cx| {
+                r.update(cx, |r, cx| r.reset_counters(cx));
+                true
+            })
+    });
+}
+
+fn plural(n: usize, one: &str, more: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { more })
+}
+
+/// "today", "3 days ago": how long ago `secs` (Unix seconds) was.
+fn ago(secs: i64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    match (now - secs).max(0) / 86_400 {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        d @ 2..=13 => format!("{d} days ago"),
+        d @ 14..=59 => format!("{} weeks ago", d / 7),
+        d => format!("{} months ago", d / 30),
+    }
+}
+
+/// Review › Reviews…: the stored reviews, the most recently used first, each with Discard.
+pub fn open_reviews(window: &mut Window, cx: &mut App) {
+    let Some(store) = super::annotations::store(cx) else {
+        window.push_notification("The annotation database is not available.", cx);
+        return;
+    };
+    let rows = store.review_summaries().unwrap_or_default();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let theme = cx.theme().clone();
+        let list = rows.iter().map(|r| {
+            let (session, label) = (r.session.id, r.label.clone());
+            let mut facts = vec![
+                format!("used {}", ago(r.last_used)),
+                format!("{} line{} read by you", r.read_by_you, if r.read_by_you == 1 { "" } else { "s" }),
+                format!("{} confirmed", r.confirmed),
+                format!("{} flagged", r.flags),
+            ];
+            if r.session.mode {
+                facts.insert(0, "review mode on".into());
+            }
+            if !r.readers.is_empty() {
+                facts.push(format!("read by {}", r.readers.join(", ")));
+            }
+            h_flex()
+                .gap_3()
+                .py_1()
+                .items_center()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().truncate().child(label.clone()))
+                        .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(format!("{} · {}", r.session.comparison, facts.join(" · ")))),
+                )
+                .child(Button::new(("discard", session as usize)).label("Discard…").xsmall().ghost().on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    confirm_discard_stored(session, label.clone(), window, cx);
+                }))
+        });
+        let body = if rows.is_empty() {
+            div().text_sm().text_color(theme.muted_foreground).child("No reviews stored yet. Review mode, agents reading a comparison and pinboards store one.").into_any_element()
+        } else {
+            div().id("reviews").max_h(px(460.0)).overflow_y_scroll().child(v_flex().gap_1().children(list)).into_any_element()
+        };
+        dialog.title(format!("Reviews  ·  {}", rows.len())).w(px(760.0)).child(body)
+    });
+}
+
+/// Discard a stored review from the list (through its live review, if a tab shows it).
+fn confirm_discard_stored(session: i64, label: String, window: &mut Window, cx: &mut App) {
+    window.open_alert_dialog(cx, move |d, _, _| {
+        let label2 = label.clone();
+        d.confirm()
+            .title("Discard the review?")
+            .description(format!(
+                "Deletes everything stored for the review of {label}: coverage, confirmations, flags, rounds, guides and pinboards. Annotations stay. This cannot be undone."
+            ))
+            .on_ok(move |_, window, cx| {
+                let live = super::review::all(cx).into_iter().find(|r| r.read(cx).session.as_ref().is_some_and(|s| s.id == session));
+                match (live, super::annotations::store(cx)) {
+                    (Some(r), _) => r.update(cx, |r, cx| r.discard(cx)),
+                    (None, Some(store)) => {
+                        let _ = store.discard_review(session);
+                    }
+                    (None, None) => {}
+                }
+                window.push_notification(format!("Discarded the review of {label2}."), cx);
+                open_reviews(window, cx);
                 true
             })
     });

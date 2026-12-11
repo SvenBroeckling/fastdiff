@@ -105,6 +105,23 @@ pub struct Session {
     pub updated: i64,
 }
 
+/// A stored review for lists ([`Store::review_summaries`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+    pub session: Session,
+    /// The comparison's label.
+    pub label: String,
+    /// Unix seconds: when the comparison or the review was last used.
+    pub last_used: i64,
+    /// Lines you have read.
+    pub read_by_you: usize,
+    /// Units you confirmed.
+    pub confirmed: usize,
+    pub flags: usize,
+    /// The other readers (agents), sorted.
+    pub readers: Vec<String>,
+}
+
 /// What a reader has of one line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LineState {
@@ -265,6 +282,47 @@ impl Store {
         Ok(())
     }
 
+    /// Reset the counters: what every reader (agents too) has read, the confirmations and the
+    /// flags. Rounds, guides, pinboards and review mode stay.
+    pub fn reset_review(&self, session: i64) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for t in ["review_lines", "review_units", "review_flags"] {
+            tx.execute(&format!("DELETE FROM {t} WHERE session = ?1"), [session])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What is stored for each review, the most recently used first. Sessions without a known
+    /// comparison (an older fastdiff may still write them) are left out.
+    pub fn review_summaries(&self) -> Result<Vec<Summary>> {
+        let conn = self.conn();
+        let mut st = conn.prepare(
+            "SELECT s.id, s.key, s.label, s.mode, s.speed, s.created, s.updated, c.label, max(c.last_used, s.updated),
+                (SELECT count(*) FROM review_lines l WHERE l.session = s.id AND l.reader = ?1 AND l.read),
+                (SELECT count(*) FROM review_units u WHERE u.session = s.id),
+                (SELECT count(*) FROM review_flags f WHERE f.session = s.id),
+                (SELECT group_concat(reader, char(10)) FROM (SELECT DISTINCT reader FROM review_lines l
+                    WHERE l.session = s.id AND l.reader <> ?1 ORDER BY reader))
+             FROM review_sessions s JOIN comparisons c ON c.id = s.key
+             ORDER BY 9 DESC, s.id DESC",
+        )?;
+        let rows = st.query_map([YOU], |r| {
+            let readers: Option<String> = r.get(12)?;
+            Ok(Summary {
+                session: session_row(r)?,
+                label: r.get(7)?,
+                last_used: r.get(8)?,
+                read_by_you: r.get::<_, i64>(9)? as usize,
+                confirmed: r.get::<_, i64>(10)? as usize,
+                flags: r.get::<_, i64>(11)? as usize,
+                readers: readers.map(|s| s.split('\n').map(str::to_string).collect()).unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Delete the whole session: coverage, flags, rounds, guides, pinboards.
     pub fn discard_review(&self, session: i64) -> Result<()> {
         Ok(delete_session(&self.conn(), session)?)
@@ -406,7 +464,21 @@ pub(crate) fn delete_session(conn: &Connection, session: i64) -> rusqlite::Resul
     Ok(())
 }
 
-fn session_of(conn: &Connection, comparison: &str) -> rusqlite::Result<Option<Session>> {
+/// Copy what `from` has into `into` (coverage, confirmations, flags, guides); what `into` has
+/// already stays. Rounds and pinboards are not copied.
+pub(crate) fn merge_session(conn: &Connection, from: i64, into: i64) -> rusqlite::Result<()> {
+    conn.execute_batch(&format!(
+        "INSERT OR IGNORE INTO review_lines (session, reader, hash, credit, read, seconds, first, last)
+           SELECT {into}, reader, hash, credit, read, seconds, first, last FROM review_lines WHERE session = {from};
+         INSERT OR IGNORE INTO review_units (session, hash, at) SELECT {into}, hash, at FROM review_units WHERE session = {from};
+         INSERT OR IGNORE INTO review_flags (session, hash, kind, path, side, line, at)
+           SELECT {into}, hash, kind, path, side, line, at FROM review_flags WHERE session = {from};
+         INSERT OR IGNORE INTO review_guides (session, author, body, updated)
+           SELECT {into}, author, body, updated FROM review_guides WHERE session = {from};"
+    ))
+}
+
+pub(crate) fn session_of(conn: &Connection, comparison: &str) -> rusqlite::Result<Option<Session>> {
     conn.query_row("SELECT id, key, label, mode, speed, created, updated FROM review_sessions WHERE key = ?1", [comparison], session_row)
         .optional()
 }
@@ -442,6 +514,39 @@ mod tests {
         // Same key, same session.
         assert_eq!(s.review_session(&key, "main..x").unwrap().id, sess.id);
         assert_eq!(s.review_session_of(&sess.comparison).unwrap().unwrap().id, sess.id);
+    }
+
+    #[test]
+    fn reset_and_summaries() {
+        let s = Store::open_in_memory().unwrap();
+        let k = ComparisonKey::View("main..x".into());
+        let id = s.review_session(&k, "main..x").unwrap().id;
+        let empty = s.review_session(&ComparisonKey::View("other".into()), "other").unwrap();
+        let c = |hash| Credit { hash, credit: 1.0, cost: 1.0, seconds: 0.5 };
+        s.add_review_credit(id, YOU, &[c(1), c(2)]).unwrap();
+        s.add_review_credit(id, "claude (ab12)", &[c(1)]).unwrap();
+        s.add_review_credit(id, "codex", &[c(3)]).unwrap();
+        s.set_unit_confirmed(id, 9, true).unwrap();
+        let f = Flag { hash: 7, kind: "?".into(), path: "a.rs".into(), side: "new".into(), line: 3, at: 0 };
+        s.set_review_flag(id, &f, true).unwrap();
+        s.snapshot_review(id, true, "{}", &[1]).unwrap();
+        s.set_review_guide(id, "claude", "{}").unwrap();
+        let all = s.review_summaries().unwrap();
+        assert_eq!(all.len(), 2);
+        let sum = all.iter().find(|x| x.session.id == id).unwrap();
+        assert_eq!((sum.label.as_str(), sum.read_by_you, sum.confirmed, sum.flags), ("main..x", 2, 1, 1));
+        assert_eq!(sum.readers, ["claude (ab12)", "codex"]);
+        let other = all.iter().find(|x| x.session.id == empty.id).unwrap();
+        assert!(other.readers.is_empty() && other.read_by_you == 0);
+        // Legacy sessions (no known comparison) are left out.
+        s.conn().execute("INSERT INTO review_sessions (key, label, created, updated) VALUES ('git:/r|main', 'x', 0, 0)", []).unwrap();
+        assert_eq!(s.review_summaries().unwrap().len(), 2);
+
+        s.reset_review(id).unwrap();
+        assert!(s.review_readers(id).unwrap().is_empty(), "agents too");
+        assert!(s.confirmed_units(id).unwrap().is_empty() && s.review_flags(id).unwrap().is_empty());
+        assert_eq!(s.review_rounds(id).unwrap().len(), 1, "rounds stay");
+        assert_eq!(s.review_guides(id).unwrap().len(), 1, "guides stay");
     }
 
     #[test]

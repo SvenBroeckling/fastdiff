@@ -186,7 +186,9 @@ Annotations are notes on lines, from agents and from you: Ctrl+Shift+M on a line
 selection, a click on an empty cell of the gutter's icon lane (a faint + shows there), or a
 right click on the gutter or the text, whose menu adds a note, question, explanation, issue or
 suggestion. In the dialog the buttons or Alt+1…5 change the kind before you save. They live in one SQLite database, `~/.local/share/fastdiff/annotations.db`
-(Windows: `%APPDATA%\fastdiff\`), keyed by the file's path on disk. SQLite because several
+(Windows: `%APPDATA%\fastdiff\`). A note belongs to the comparison it was made in: one made in
+`main..feature` shows only there, and one made in the uncommitted changes of a worktree belongs to
+the branch checked out there. SQLite because several
 fastdiff windows and agents write at the same time; it handles that with WAL and locking, and a
 plain JSON file would not. Each note keeps the text of its line, so it finds the line again after
 edits above it.
@@ -198,10 +200,15 @@ They show without getting in the way:
 - the full notes of the cursor line in a strip below the comparison;
 - a ◆ with the count after the file name in the file list, and ticks in the overview strip.
 
-Ctrl+Shift+A lists all notes (type to filter; Enter goes there, Ctrl+Enter opens a new tab),
+Ctrl+Shift+A lists the notes of the active comparison (type to filter; Enter goes there,
+Ctrl+Enter opens a new tab). All Comparisons (Alt+C) shows the notes of every comparison, and
+Author and Topic narrow the list down. Alt+M marks a note and Alt+A marks all listed ones, and
+Resolve (Alt+S) and Delete (Alt+D) act on the marked notes or the selected one.
 Alt+N / Alt+Shift+N go from note to note, F2 / Shift+F2 from issue to issue (from item to item
 when there are no issues), and a click on an icon or Alt+Enter (vim: `g.`) opens the notes of
-the line, where they can be resolved or deleted.
+the line, where they can be resolved or deleted. The annotation commands are in the Review menu,
+with Clear Notes of This Comparison…, Clear Resolved Notes… and Clear Agent Notes…, which say
+what they delete and ask first.
 
 ### Review mode
 
@@ -234,10 +241,15 @@ again with the numbers.
   flags a line as unclear and `!` as a concern (vim: `m?`, `m!`).
 
 The state is stored per comparison in the annotations database, so `main..feature` opened
-tomorrow, from the command line or by an agent, continues where you left off. Review › Finish
+tomorrow, from the command line or by an agent, continues where you left off. A comparison with
+the working tree (the uncommitted changes, `fastdiff <folder>`, or a revision against the working
+tree) belongs to the branch checked out there, so after switching branches it starts a review of
+its own. Review › Finish
 Round takes a snapshot, and "Since Last Round" later shows only what changed after it.
 Mark Rest as Read, Clear Coverage… (forgets what you read and confirmed; flags, rounds and notes
-stay) and Discard Review… (removes the whole review) are in the same menu.
+stay), Reset Review Counters… (also forgets the flags and what agents read) and Discard Review…
+(removes the whole review) are in the same menu. Review › Reviews… lists the stored reviews with
+when they were last used and what they hold, and discards the ones you no longer need.
 
 **What you see.**
 

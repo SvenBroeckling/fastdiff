@@ -1482,6 +1482,18 @@ impl FileDiffView {
         same.then_some(if pane == 0 { Side::Old } else { Side::New })
     }
 
+    /// The comparison this view shows (key and label): its notes belong to it. In a file list,
+    /// the list's comparison (its review's).
+    pub fn comparison(&self, cx: &App) -> (fastdiff_annotations::ComparisonKey, String) {
+        if let Some(r) = &self.review {
+            let r = r.read(cx);
+            return (r.key.clone(), r.label.clone());
+        }
+        let origin = self.bookmark_key.as_ref().map(|(o, _)| o.clone());
+        let fallback = self.specs.iter().map(FileSpec::label).collect::<Vec<_>>().join(" ↔ ");
+        super::review::comparison_key(origin.as_ref(), &fallback)
+    }
+
     /// Read the notes on this view's files again (after a change or a reload).
     fn refresh_notes(&mut self, cx: &mut Context<Self>) {
         self.notes_dirty = false;
@@ -1491,7 +1503,9 @@ impl FileDiffView {
         if let (Some(store), Some(model)) = (store, self.model.clone()) {
             let paths = self.note_paths();
             let refs: Vec<&std::path::Path> = paths.iter().flatten().map(PathBuf::as_path).collect();
-            let found = if refs.is_empty() { Vec::new() } else { store.for_paths(&refs).unwrap_or_default() };
+            // Only this comparison's notes; none before a note or review was made in it.
+            let id = if refs.is_empty() { None } else { store.find_comparison(&self.comparison(cx).0).ok().flatten() };
+            let found = id.map(|c| store.for_paths_in(&c.id, &refs).unwrap_or_default()).unwrap_or_default();
             for a in found.into_iter().filter(|a| !a.resolved) {
                 for (pane, p) in paths.iter().enumerate() {
                     if p.as_ref() != Some(&a.path) {
@@ -1775,10 +1789,8 @@ impl FileDiffView {
             .filter(|(p, _, l0, l1)| *p == pane && *l0 <= last && first <= *l1)
             .map(|(_, a, _, _)| a.clone())
             .collect();
-        let origin = self.bookmark_key.as_ref().map(|(o, _)| o.clone());
-        let fallback = self.specs.iter().map(FileSpec::label).collect::<Vec<_>>().join(" ↔ ");
         let target = super::annotations::Target {
-            comparison: super::review::comparison_key(origin.as_ref(), &fallback),
+            comparison: self.comparison(cx),
             path,
             side: Self::note_side(&paths, pane),
             line: first + 1,
