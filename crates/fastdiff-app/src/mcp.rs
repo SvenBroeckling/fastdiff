@@ -1002,7 +1002,8 @@ impl Caller {
     /// The authors whose notes are the caller's own: its `author` argument alone, else its
     /// identity and the names earlier versions gave its notes, the client's name and
     /// (before agents were named after their project) `client (label)` with the session's label
-    /// or the name of its folder.
+    /// or the name of its folder. The earlier names count only in the comparison the call works
+    /// on ([`is_own`]).
     fn own_names(&self, args: &Value, cx: &App) -> Vec<String> {
         let me = self.author(args, cx);
         if s(args, "author").is_some_and(|a| a == me) {
@@ -1193,13 +1194,20 @@ fn args_of_key(key: &ComparisonKey) -> Option<(Args, PathBuf)> {
     }
 }
 
+/// Whether note `a` is the caller's own. `mine`: the caller's names ([`Caller::own_names`]),
+/// its current one first. The names of earlier versions count only in comparison `here` (the
+/// one the call works on), so an old, shared name like the client's alone doesn't reach other
+/// projects' notes.
+fn is_own(a: &Annotation, mine: &[String], here: Option<&str>) -> bool {
+    a.author == mine[0] || (here == Some(a.comparison.as_str()) && mine[1..].contains(&a.author))
+}
+
 /// Whether the caller may change or delete note `a`: never one by the user, one by another
-/// agent only with `force`. `mine`: the caller's names ([`Caller::own_names`]), its current one
-/// first.
-fn may_change(a: &Annotation, mine: &[String], force: bool) -> Result<(), String> {
+/// agent only with `force`. `mine` and `here` as for [`is_own`].
+fn may_change(a: &Annotation, mine: &[String], here: Option<&str>, force: bool) -> Result<(), String> {
     if a.author.trim().eq_ignore_ascii_case(YOU) {
         Err(format!("annotation {} is by the user; agents don't change or delete the user's notes", a.id))
-    } else if !mine.contains(&a.author) && !force {
+    } else if !is_own(a, mine, here) && !force {
         Err(format!("annotation {} is by {}, not by you ({}); pass force: true to change another agent's note", a.id, a.author, mine[0]))
     } else {
         Ok(())
@@ -1768,7 +1776,8 @@ fn annotation_call(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> A
         "update_annotation" => {
             let id = args.get("id").and_then(Value::as_i64).ok_or("id is required")?;
             let note = store.get(id).map_err(err)?.ok_or_else(|| format!("no annotation {id}"))?;
-            may_change(&note, &mine, force)?;
+            let here = note_comparison(args, caller, &cwd, false, cx).ok().flatten();
+            may_change(&note, &mine, here.as_deref(), force)?;
             let change = Change {
                 body: s(args, "body"),
                 kind: kind(args)?,
@@ -1789,7 +1798,7 @@ fn annotation_call(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> A
                     for id in ids.iter().filter_map(Value::as_i64) {
                         notes.extend(store.get(id).map_err(err)?);
                     }
-                    (notes, None)
+                    (notes, note_comparison(args, caller, &cwd, false, cx).ok().flatten())
                 }
                 None => {
                     let comparison = note_comparison(args, caller, &cwd, true, cx)?;
@@ -1810,7 +1819,7 @@ fn annotation_call(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> A
             };
             let (mut deleted, mut users, mut others) = (0, 0, 0);
             for note in &notes {
-                match may_change(note, &mine, force) {
+                match may_change(note, &mine, comparison.as_deref(), force) {
                     Ok(()) => deleted += usize::from(store.delete(note.id).map_err(err)?),
                     Err(_) if note.author.trim().eq_ignore_ascii_case(YOU) => users += 1,
                     Err(_) => others += 1,
@@ -2022,6 +2031,18 @@ mod tests {
         assert!(r.as_str().unwrap().starts_with("Deleted 1 annotation. Left 1 by the user"), "{r}");
         assert!(r.as_str().unwrap().contains("Left 1 by other agents (you are alpha (proj))"), "{r}");
         assert!(store.get(theirs).unwrap().is_some() && store.get(users).unwrap().is_some());
+
+        // A note under an old name (the client's alone) is alpha's own in the comparison it
+        // works on, not elsewhere, also by id.
+        let old = |comparison: &str| store.add(NewAnnotation { comparison: comparison.into(), path: dir.join("b/x.rs"), line: 1, body: "old".into(), author: "alpha".into(), ..Default::default() }).unwrap().id;
+        let (old_here, old_there) = (old(&ab), old(&ac));
+        ok(cx, &alpha, "update_annotation", json!({ "id": old_here, "body": "old, still mine" }));
+        let e = call(cx, &alpha, "update_annotation", json!({ "id": old_there, "body": "x" })).unwrap_err();
+        assert!(e.contains("not by you (alpha (proj))"), "{e}");
+        ok(cx, &alpha, "update_annotation", json!({ "id": old_there, "comparison": ac, "body": "named, so mine" }));
+        let r = ok(cx, &alpha, "delete_annotations", json!({ "ids": [old_here, old_there] }));
+        assert!(r.as_str().unwrap().starts_with("Deleted 1 annotation. Left 1 by other agents"), "{r}");
+        store.delete(old_there).unwrap();
 
         // clear: the caller's own notes of one comparison.
         ok(cx, &alpha, "add_annotations", json!({ "topic": "u", "notes": [{ "file": "b/x.rs", "line": 1, "body": "four" }] }));
