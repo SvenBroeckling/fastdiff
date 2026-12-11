@@ -138,7 +138,9 @@ something also return the agent's session id (`s-` and six characters). An agent
 its client's name and project, `claude-code (fastdiff)` for example, unless it passes its own
 `author`. The project is the git repository the agent runs in (all its worktrees count as one),
 else its folder. The review counts its reading under the same name, in every session and after
-a reconnect. A `label` only changes what its tabs show.
+a reconnect. A `label` only changes what its tabs show. An agent's tab carries a label with its
+project or `label`, and its tooltip names the client and the session id. The tab bar stays in
+sight for an agent's tab even when it is the only one.
 
 An agent often reads for minutes before it shows anything. Meanwhile it calls `set_status`, and
 a strip at the top of the window says "claude-code is working: Preparing a tour of
@@ -180,8 +182,9 @@ process of your user, and any of them can call the tools.
 An agent can turn its notes into a tour: `add_annotations` with a `topic` and `tour: true`
 numbers the notes in the order given, `show_tour` starts it. A card flies in on the right with
 the current note, Back and Next; each step moves the comparison to its line, in whatever file it
-is. Alt+. and Alt+, step, Esc closes the card, View › Tours… starts any tour again. Tours are
-optional: notes without steps stay plain notes. The `explain` and `tour` prompts use them.
+is. Alt+. and Alt+, step, Esc closes the card, View › Tours › Tours… starts any tour again.
+Tours are optional: notes without steps stay plain notes. The `explain` and `tour` prompts use
+them.
 
 A tour belongs to the tab it shows. When you switch to another tab, or another session brings
 its tab forward, the card goes away, and it comes back at the same step when you return to the

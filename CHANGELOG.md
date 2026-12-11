@@ -14,6 +14,11 @@ All notable changes to fastdiff. The downloads are on the release pages of [Forg
 - Agents count as one reader in a review across their sessions: their client's name and project (`claude-code (fastdiff)`, the git repository they run in, else their folder), no longer a new reader for every connection. The same name is the default author of their notes, and a session `label` doesn't change it. Tools that change something return the session id (`s-` and six characters). `diff` names the comparison id in a line before the patch.
 - Existing reviews merge the readers of single agent connections (`claude-code (3f2a9c1b)`) into one per agent and project, and their guides with them, so "Read by" lists get shorter. This happens each time fastdiff opens its database, so it also catches what an older fastdiff still running writes. Outside git, the project is the folder holding the compared paths. In the comparison an agent works on, notes it made under its client's name alone count as its own.
 - `fastdiff --mcp` and the command line connect only to a socket that belongs to your user. Without `XDG_RUNTIME_DIR` the socket is in the shared temp folder, where another user could otherwise place one first.
+- An agent's tab shows the session id in the tooltip of its label, and the status strip shows it after the label. An agent's tab keeps the tab bar even when it is the only tab, so the label stays in sight.
+
+### Window
+- The View menu no longer scrolls. Ignore (whitespace, line endings, case, blank lines), File List (tree or flat, expand, collapse, identical files), Tours and Zoom are submenus now, and the command palette lists their commands there. The keys stay the same.
+- The Bookmarks menu lists up to 17 bookmarks, so it doesn't scroll either. Bookmarks › Manage Bookmarks… has all of them.
 
 ### Annotations
 - A note belongs to the comparison it was made in and shows only there: a note made in `main..a` no longer shows in `main..b`. A note made in the uncommitted changes of a worktree belongs to the branch checked out there. The update deletes every existing note once, because the old notes have no comparison. Restart running fastdiff windows after updating: an older fastdiff that is still running can't add notes to the updated database.

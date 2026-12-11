@@ -7,7 +7,9 @@ use gpui_component::GlobalState;
 use super::actions::*;
 use super::state;
 
-const MENU_BOOKMARKS: usize = 20;
+/// Bookmarks listed in the menu: with Add, Manage and the separator, the menu stays at 20
+/// entries and does not scroll.
+pub(crate) const MENU_BOOKMARKS: usize = 17;
 
 pub fn build(cx: &App) -> Vec<Menu> {
     let s = state::settings(cx);
@@ -79,30 +81,39 @@ pub fn build(cx: &App) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Vim Mode", ToggleVim).checked(vim),
         ]),
+        // At most 20 entries per menu, separators included: a longer menu scrolls.
         Menu::new("View").items([
             MenuItem::action("Command Palette…", CommandPalette),
-            MenuItem::action("Tours…", ShowTours),
-            MenuItem::action("Next Tour Step", NextTourStep),
-            MenuItem::action("Previous Tour Step", PrevTourStep),
-            MenuItem::action("Close Tour", CloseTour),
             MenuItem::separator(),
             MenuItem::action("Next Change", NextChange),
             MenuItem::action("Previous Change", PrevChange),
             MenuItem::action("Next Changed File", NextFile),
             MenuItem::action("Previous Changed File", PrevFile),
+            MenuItem::action("Next Tab", NextTab),
+            MenuItem::action("Previous Tab", PrevTab),
             MenuItem::separator(),
             MenuItem::action("Side by Side / Inline", ToggleInline),
             MenuItem::action("Fold Unchanged Regions", ToggleFold),
             MenuItem::action("Wrap Long Lines", ToggleWrap).checked(wrap),
-            MenuItem::action("Cycle Whitespace Handling", CycleWhitespace),
-            MenuItem::action("Ignore Line Endings", ToggleIgnoreEol),
-            MenuItem::action("Ignore Case", ToggleIgnoreCase),
-            MenuItem::action("Ignore Blank Lines", ToggleIgnoreBlank),
+            MenuItem::submenu(Menu::new("Ignore").items([
+                MenuItem::action("Cycle Whitespace Handling", CycleWhitespace),
+                MenuItem::action("Ignore Line Endings", ToggleIgnoreEol),
+                MenuItem::action("Ignore Case", ToggleIgnoreCase),
+                MenuItem::action("Ignore Blank Lines", ToggleIgnoreBlank),
+            ])),
             MenuItem::separator(),
-            MenuItem::action("Tree / Flat List", ToggleFlat),
-            MenuItem::action("Expand All Folders", ExpandAll),
-            MenuItem::action("Collapse All Folders", CollapseAll),
-            MenuItem::action("Show Identical Files", ToggleShowSame),
+            MenuItem::submenu(Menu::new("File List").items([
+                MenuItem::action("Tree / Flat List", ToggleFlat),
+                MenuItem::action("Expand All Folders", ExpandAll),
+                MenuItem::action("Collapse All Folders", CollapseAll),
+                MenuItem::action("Show Identical Files", ToggleShowSame),
+            ])),
+            MenuItem::submenu(Menu::new("Tours").items([
+                MenuItem::action("Tours…", ShowTours),
+                MenuItem::action("Next Tour Step", NextTourStep),
+                MenuItem::action("Previous Tour Step", PrevTourStep),
+                MenuItem::action("Close Tour", CloseTour),
+            ])),
             MenuItem::separator(),
             MenuItem::submenu(Menu::new("Theme").items([
                 MenuItem::action("Follow System", ThemeSystem).checked(mode == crate::config::ThemeMode::System),
@@ -110,13 +121,11 @@ pub fn build(cx: &App) -> Vec<Menu> {
                 MenuItem::action("Dark", ThemeDark).checked(mode == crate::config::ThemeMode::Dark),
             ])),
             MenuItem::action("Translucent Window (Blur)", ToggleBlur).checked(blur),
-            MenuItem::separator(),
-            MenuItem::action("Zoom In", ZoomIn),
-            MenuItem::action("Zoom Out", ZoomOut),
-            MenuItem::action("Reset Zoom", ZoomReset),
-            MenuItem::separator(),
-            MenuItem::action("Next Tab", NextTab),
-            MenuItem::action("Previous Tab", PrevTab),
+            MenuItem::submenu(Menu::new("Zoom").items([
+                MenuItem::action("Zoom In", ZoomIn),
+                MenuItem::action("Zoom Out", ZoomOut),
+                MenuItem::action("Reset Zoom", ZoomReset),
+            ])),
         ]),
         Menu::new("Review").items([
             MenuItem::action("Review Mode", ToggleReviewMode).checked(review_mode),
@@ -126,7 +135,6 @@ pub fn build(cx: &App) -> Vec<Menu> {
             MenuItem::action("Coverage…", ReviewCoverage),
             MenuItem::action("How Review Works…", ReviewHelp),
             MenuItem::separator(),
-            // At most 20 entries, separators included: a longer menu scrolls.
             MenuItem::submenu(Menu::new("Navigate").items([
                 MenuItem::action("Next Unread", NextUnread),
                 MenuItem::action("Previous Unread", PrevUnread),

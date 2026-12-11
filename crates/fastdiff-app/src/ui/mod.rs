@@ -408,6 +408,7 @@ impl Workspace {
                 "overview" => Box::new(ShowOverview),
                 "reviews" => Box::new(ShowReviews),
                 "review-menu" => Box::new(OpenMenu(3)),
+                "view-menu" => Box::new(OpenMenu(2)),
                 _ => Box::new(About),
             };
             cx.defer_in(window, move |_, window, cx| {
@@ -1763,7 +1764,8 @@ impl Render for Workspace {
         let main = v_flex()
             .size_full()
             .relative()
-            .when(self.tabs.len() > 1 && !focus, |el| el.child(self.render_tabs(cx)))
+            // One tab needs no tab bar, unless it is an agent's: its label says whose it is.
+            .when((self.tabs.len() > 1 || self.tab_label(0).is_some()) && !focus, |el| el.child(self.render_tabs(cx)))
             .when(focus, |el| {
                 el.child(
                     h_flex()
@@ -2660,11 +2662,13 @@ mod ui_tests {
 
     /// gpui-component scrolls a popup menu with more than 20 entries (separators count).
     #[gpui::test]
-    fn the_review_menu_fits_without_scrolling(cx: &mut TestAppContext) {
+    fn the_menus_fit_without_scrolling(cx: &mut TestAppContext) {
         test_app(cx, |_| {});
-        let menus = cx.update(|cx| menus::build(cx));
-        let review = menus.iter().find(|m| m.name.as_ref() == "Review").unwrap();
-        assert!(review.items.len() <= 20, "{} entries", review.items.len());
+        for m in cx.update(|cx| menus::build(cx)) {
+            assert!(m.items.len() <= 20, "{}: {} entries", m.name, m.items.len());
+        }
+        // Bookmarks grow with the list: Add, Manage, a separator and the bookmarks.
+        const { assert!(3 + menus::MENU_BOOKMARKS <= 20) };
     }
 
     #[gpui::test]
@@ -2918,6 +2922,22 @@ mod ui_tests {
         let view = call(cx, b, "get_view", serde_json::json!({}));
         assert_eq!(view["tabs"][1]["foreign"], true, "{view}");
         call(cx, None, "delete_annotations", serde_json::json!({ "topic": "clients-test" }));
+    }
+
+    /// One tab needs no tab bar, unless it is an agent's: its label says whose it is.
+    #[gpui::test]
+    fn an_agents_only_tab_keeps_the_tab_bar(cx: &mut TestAppContext) {
+        let files = [("x.rs", "a\n", "b\n")];
+        let (ws, cx, dir) = tree_workspace(cx, "only-tab", &files, false);
+        assert!(cx.debug_bounds("tab:0").is_none(), "the user's only tab: no tab bar");
+        let args = serde_json::json!({ "paths": ["a", "b"] });
+        let r = std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool_for("show_diff", &args, "s1", Some(&dir), cx));
+        assert!(matches!(r, Ok(fastdiff_mcp::ToolResult::Ok(_))), "{r:?}");
+        cx.run_until_parked();
+        cx.update(|window, cx| ws.update(cx, |w, cx| w.close(0, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| ws.read(cx).tabs.iter().map(|t| t.owner.clone()).collect::<Vec<_>>()), [Some("s1".to_string())]);
+        assert!(cx.debug_bounds("tab-label:0").is_some(), "the agent's only tab shows its label");
     }
 
     /// A session's tabs carry its label, its folder is the default cwd, and after a reconnect
