@@ -100,6 +100,12 @@ pub fn short_session(id: &str) -> String {
     format!("s-{}", id.chars().take(6).collect::<String>())
 }
 
+/// Whether a status key is a session id (hex digits, as the MCP server makes them), not a
+/// client's name: only those get an id shown.
+fn is_session_id(key: &str) -> bool {
+    key.len() >= 16 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Whether the agent `key` has a status (its tabs show a dot then).
 pub fn has(key: &str, cx: &App) -> bool {
     cx.try_global::<Statuses>().is_some_and(|s| s.list().iter().any(|s| s.key == key))
@@ -182,7 +188,7 @@ impl Workspace {
             // A calm pulse: the dot dims every other second.
             let dim = t.as_secs() % 2 == 1;
             let key = s.key.clone();
-            let session = self.client_session(&s.key).or_else(|| (s.key != s.agent && s.key != "agent").then(|| short_session(&s.key)));
+            let session = self.client_session(&s.key).or_else(|| is_session_id(&s.key).then(|| short_session(&s.key)));
             let about = [s.label.clone(), session].into_iter().flatten().collect::<Vec<_>>().join(", ");
             h_flex()
                 .gap_2()
@@ -259,5 +265,8 @@ mod tests {
         assert_eq!(elapsed(Duration::from_secs(42)), "42 s");
         assert_eq!(elapsed(Duration::from_secs(185)), "3:05");
         assert_eq!(elapsed(Duration::from_secs(3729)), "1:02:09");
+        // A status of a client without a session shows no made-up id.
+        assert!(is_session_id("3f2a9c1b77aa0b12c3d4e5f6a7b8c9d0"));
+        assert!(!is_session_id("claude-code") && !is_session_id("cafe"));
     }
 }

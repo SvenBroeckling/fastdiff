@@ -135,8 +135,10 @@ The tools that work on a comparison return its id, and the annotation and review
 as `comparison`. Without one they use the comparison named by `paths`, else the one in the
 agent's tab in front, else the uncommitted changes of its folder. The tools that change
 something also return the agent's session id (`s-` and six characters). An agent's notes carry
-its client's name and session label, `claude-code (fastdiff)` for example, unless it passes its
-own `author`, and the review counts its reading under the same name in every session.
+its client's name and project, `claude-code (fastdiff)` for example, unless it passes its own
+`author`. The project is the git repository the agent runs in (all its worktrees count as one),
+else its folder. The review counts its reading under the same name, in every session and after
+a reconnect. A `label` only changes what its tabs show.
 
 An agent often reads for minutes before it shows anything. Meanwhile it calls `set_status`, and
 a strip at the top of the window says "claude-code is working: Preparing a tour of
@@ -327,7 +329,7 @@ Agents see and prepare the review over MCP:
 | `get_review` | coverage per reader, unread and partly read units, the lines you flagged (location only), the guide's chapters with their coverage, findings, units changed since your last finished round |
 | `get_review_report` | the Markdown report, as above |
 | `set_review_guide` | the agent's intent, chapters in reading order (files and lines) and the changes to expect; answers with the hunks no chapter covers and the expected changes it can't find |
-| `diff` | counts as reading for the agent: every file it returns in full is read by that agent (named by `reader`, else client name and session label) |
+| `diff` | counts as reading for the agent: every file it returns in full is read by that agent (named by `reader`, else client name and project) |
 | `get_view` | also says whether review mode is on and the coverage of the active comparison |
 
 Agent coverage is kept apart from yours: agents can't mark anything as read, confirmed or flagged

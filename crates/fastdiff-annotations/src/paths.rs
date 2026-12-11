@@ -23,6 +23,19 @@ pub fn normalize_path(path: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// The name of a project as agents are named after it (`claude-code (fastdiff)`): the folder
+/// of a repository whose shared git directory `project` is (`fastdiff/.git`, a bare
+/// `fastdiff.git`), else the name of the folder `project`.
+pub fn project_name(project: &Path) -> String {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    let found = match name(project) {
+        Some(n) if n == ".git" => project.parent().and_then(name),
+        Some(n) => Some(n.strip_suffix(".git").filter(|s| !s.is_empty()).map_or(n.clone(), str::to_string)),
+        None => None,
+    };
+    found.unwrap_or_else(|| project.display().to_string())
+}
+
 /// Where the annotation database lives: `$FASTDIFF_DATA_DIR/annotations.db`
 /// if that variable is set, else `<data dir>/fastdiff/annotations.db`.
 pub fn default_path() -> PathBuf {

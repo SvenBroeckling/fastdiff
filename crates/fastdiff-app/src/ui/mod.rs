@@ -874,9 +874,9 @@ impl Workspace {
                     }
                     // The comparison's id, which the annotation and review tools take.
                     if let (Some(r), Some(store)) = (self.tab_review(i, cx), annotations::store(cx))
-                        && let Ok(c) = store.comparison(&r.read(cx).key, &r.read(cx).label)
+                        && let Some(id) = crate::mcp::known_comparison_id(&store, &r.read(cx).key, &r.read(cx).label)
                     {
-                        v["comparison"] = c.id.into();
+                        v["comparison"] = id.into();
                     }
                     v
                 } else {

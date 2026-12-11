@@ -65,7 +65,9 @@ numbers of the old file), `kind` (explanation, issue, suggestion, question, note
 - One point per note, on the line it is about. The first sentence is shown inline next to the \
 line, so make it the gist; details can follow. Plain text, a few sentences, no headings.
 - Set `topic` to name the task (\"review of feature-x\"). Your notes carry your name: your \
-client's name and session label, or the `author` you pass. Before a new round on the same \
+client's name and project (`claude-code (fastdiff)`, the repository you work in, else your \
+folder), or the `author` you pass. It stays the same with another `label`, after a reconnect and \
+in your next session. Before a new round on the same \
 topic, remove your old notes with `clear_annotations` and the topic, so no stale notes stay \
 behind.
 - You change and delete only your own notes (those by the author you act as). `force: true` \
@@ -98,7 +100,7 @@ at functions) are still unread, and where the user flagged something as unclear 
 worrying (`!`). Use it when the user asks about \"the rest\", \"what I marked\" or \"what I \
 haven't looked at\". The flags carry no text; ask the user in chat if you need to know more.
 - Your own coverage comes from `diff`: every file it returns in full counts as read by you, \
-under your client's name and session label, the same in every session. A diff cut off by \
+under your client's name and project, the same in every session. A diff cut off by \
 `max_bytes` does not count for the files it left out; ask for fewer files instead. Pass \
 `reader` (your name) to count under another name.
 - `set_review_guide` prepares a change for review: the intent in two or three sentences, the \
@@ -123,7 +125,8 @@ pub const DIFF: &str = "Compute a diff as text. `paths` like the fastdiff comman
 folders, git revisions (`HEAD~3`, `main feature`, `main...feature`), or none for the uncommitted \
 changes of the repository at `cwd`. Returns a unified diff, or with `stat` the changed files. \
 Every file returned in full counts as read by you in the comparison's review (`reader` names \
-you; default: your client's name and session label). Ends with the comparison id.";
+you; default: your client's name and project). The first line names the comparison id; \
+`git apply` skips it.";
 
 pub const SHOW_DIFF: &str = "Open a comparison in the fastdiff window and bring it forward (same \
 `paths` as `diff`). `files` shows only these files or folders of a folder or git comparison \

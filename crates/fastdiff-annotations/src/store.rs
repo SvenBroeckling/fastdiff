@@ -11,7 +11,7 @@ use crate::paths::{path_key, under_range};
 use crate::{Annotation, Change, Error, Filter, NewAnnotation, Result};
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const COLUMNS: &str =
     "id, path, side, line, end_line, anchor, body, kind, author, topic, created, updated, resolved, step, comparison";
@@ -297,7 +297,8 @@ impl Store {
 }
 
 /// Brings the schema up to [`SCHEMA_VERSION`]. A newer schema is left alone.
-/// Version 4 deletes every note from older versions (they had no comparison).
+/// Version 4 deletes every note from older versions (they had no comparison). Version 5 merges
+/// the agent readers of single connections into one per agent and project.
 fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -338,6 +339,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         crate::comparisons::migrate_v4(&tx)?;
     } else {
         crate::comparisons::adopt_legacy_sessions(&tx, false)?;
+    }
+    if version < 5 {
+        crate::review::merge_connection_readers(&tx)?;
     }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

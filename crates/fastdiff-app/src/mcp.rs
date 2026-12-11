@@ -967,22 +967,29 @@ impl Caller {
 impl Caller {
     /// The session id as agents and the user see it: `s-` and its first 6 characters.
     fn short_session(&self) -> Option<String> {
-        self.session.as_ref().map(|id| format!("s-{}", id.chars().take(6).collect::<String>()))
+        self.session.as_deref().map(crate::ui::agent_status::short_session)
     }
 
-    /// The session's label: the one it gave, else the name of its working directory.
-    fn label(&self, cx: &App) -> Option<String> {
-        let given = self.owner().and_then(|o| cx.try_global::<Mcp>()?.labels.get(&o).cloned());
-        given.or_else(|| self.default_cwd()?.file_name().map(|n| n.to_string_lossy().into_owned()))
+    /// The client's name, "agent" without one; never the user's.
+    fn client_name(&self) -> &str {
+        self.client.as_deref().map(str::trim).filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(YOU)).unwrap_or("agent")
     }
 
-    /// Who the agent is across its sessions: its client's name and its label
+    /// The name of the agent's project: the repository its working directory is in (all its
+    /// worktrees count as one), else that folder. The project of its window, too.
+    fn project_name(&self, cx: &App) -> Option<String> {
+        let dir = self.default_cwd()?;
+        let project = cx.try_global::<Mcp>().and_then(|m| m.projects.get(&dir).cloned()).unwrap_or_else(|| project_key(&dir));
+        Some(fastdiff_annotations::project_name(&project))
+    }
+
+    /// Who the agent is across its sessions and connections: its client's name and its project
     /// (`claude-code (fastdiff)`). Its reader name in reviews and the default author of its
-    /// notes, never the user's.
+    /// notes, never the user's. A session label doesn't change it: that is for display only.
     fn identity(&self, cx: &App) -> String {
-        let client = self.client.as_deref().map(str::trim).filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(YOU)).unwrap_or("agent");
-        match self.label(cx) {
-            Some(label) => format!("{client} ({label})"),
+        let client = self.client_name();
+        match self.project_name(cx) {
+            Some(project) => format!("{client} ({project})"),
             None => client.to_string(),
         }
     }
@@ -990,6 +997,28 @@ impl Caller {
     /// The author the call acts as: its `author` argument (never the user), else its identity.
     fn author(&self, args: &Value, cx: &App) -> String {
         s(args, "author").filter(|a| !a.trim().eq_ignore_ascii_case(YOU)).unwrap_or_else(|| self.identity(cx))
+    }
+
+    /// The authors whose notes are the caller's own: its `author` argument alone, else its
+    /// identity and the names earlier versions gave its notes, the client's name and
+    /// (before agents were named after their project) `client (label)` with the session's label
+    /// or the name of its folder.
+    fn own_names(&self, args: &Value, cx: &App) -> Vec<String> {
+        let me = self.author(args, cx);
+        if s(args, "author").is_some_and(|a| a == me) {
+            return vec![me];
+        }
+        let client = self.client_name();
+        let given = self.owner().and_then(|o| cx.try_global::<Mcp>()?.labels.get(&o).cloned());
+        let folder = self.default_cwd().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let mut names = vec![me, client.to_string()];
+        for label in [given, folder].into_iter().flatten() {
+            let name = format!("{client} ({label})");
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
     }
 }
 
@@ -1049,9 +1078,18 @@ fn tab_comparison(caller: &Caller, project: Option<&Path>, cx: &mut App) -> Opti
     .flatten()
 }
 
-/// The stored id of a comparison, registered if new.
+/// The stored id of a comparison, registered if new. Its last use is now.
 fn comparison_id(store: &Store, key: &ComparisonKey, label: &str) -> Result<String, String> {
     store.comparison(key, label).map(|c| c.id).map_err(|e| e.to_string())
+}
+
+/// The id of a comparison an agent only looks at: read, and registered only if new, so a look
+/// doesn't count as a use.
+pub(crate) fn known_comparison_id(store: &Store, key: &ComparisonKey, label: &str) -> Option<String> {
+    match store.find_comparison(key) {
+        Ok(Some(c)) => Some(c.id),
+        _ => store.comparison(key, label).ok().map(|c| c.id),
+    }
 }
 
 /// The comparison an annotation tool works on: `comparison` (an id; `"all"` with `all`: every
@@ -1108,7 +1146,7 @@ fn parse_key(stored: &str) -> Option<ComparisonKey> {
         let revs = parts.next()?.to_string();
         let worktree = match parts.next() {
             Some(wt) => {
-                let (path, head) = wt.strip_prefix("wt:")?.rsplit_once('@')?;
+                let (path, head) = split_worktree(wt.strip_prefix("wt:")?)?;
                 Some(Worktree { path: PathBuf::from(path), head: head.to_string() })
             }
             None => None,
@@ -1119,6 +1157,15 @@ fn parse_key(stored: &str) -> Option<ComparisonKey> {
         return Some(ComparisonKey::Paths(rest.split('|').map(PathBuf::from).collect()));
     }
     stored.strip_prefix("view:").map(|v| ComparisonKey::View(v.to_string()))
+}
+
+/// `<path>@<branch>` of a worktree, where both may hold an `@`: at the last `@` before which
+/// is a folder (the worktree), else at the first one (branch names have an `@` more often than
+/// folders).
+fn split_worktree(wt: &str) -> Option<(&str, &str)> {
+    let at: Vec<usize> = wt.match_indices('@').map(|(i, _)| i).collect();
+    let i = at.iter().rev().find(|&&i| Path::new(&wt[..i]).is_dir()).or(at.first()).copied()?;
+    Some((&wt[..i], &wt[i + 1..]))
 }
 
 /// The command line that compares `key` again, with the folder it is taken from. None for a
@@ -1146,13 +1193,14 @@ fn args_of_key(key: &ComparisonKey) -> Option<(Args, PathBuf)> {
     }
 }
 
-/// Whether the caller (as `me`) may change or delete note `a`: never one by the user, one by
-/// another agent only with `force`.
-fn may_change(a: &Annotation, me: &str, force: bool) -> Result<(), String> {
+/// Whether the caller may change or delete note `a`: never one by the user, one by another
+/// agent only with `force`. `mine`: the caller's names ([`Caller::own_names`]), its current one
+/// first.
+fn may_change(a: &Annotation, mine: &[String], force: bool) -> Result<(), String> {
     if a.author.trim().eq_ignore_ascii_case(YOU) {
         Err(format!("annotation {} is by the user; agents don't change or delete the user's notes", a.id))
-    } else if a.author != me && !force {
-        Err(format!("annotation {} is by {}, not by you ({me}); pass force: true to change another agent's note", a.id, a.author))
+    } else if !mine.contains(&a.author) && !force {
+        Err(format!("annotation {} is by {}, not by you ({}); pass force: true to change another agent's note", a.id, a.author, mine[0]))
     } else {
         Ok(())
     }
@@ -1308,7 +1356,7 @@ fn call_tool_inner(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> A
         Some(Ok(r)) => {
             let comparison = match name {
                 "get_view" => None,
-                _ => tab_comparison(caller, project.as_deref(), cx).and_then(|(key, label)| annotations::store(cx).and_then(|st| comparison_id(&st, &key, &label).ok())),
+                _ => tab_comparison(caller, project.as_deref(), cx).and_then(|(key, label)| annotations::store(cx).and_then(|st| known_comparison_id(&st, &key, &label))),
             };
             Ok((r, comparison))
         }
@@ -1510,8 +1558,12 @@ fn review_tool(name: &str, args: &Value, target: &(Args, PathBuf), store: Option
         {
             log::warn!("review coverage for {}: {e:#}", who.reader);
         }
-        let id = store.and_then(|store| comparison_id(store, &key, &label).ok());
-        return Ok((ToolResult::Ok(text), id));
+        // The id in a line before the patch, which `git apply` skips; none after it.
+        let text = match store.and_then(|store| comparison_id(store, &key, &label).ok()) {
+            Some(id) => format!("(comparison {id})\n{text}"),
+            None => text,
+        };
+        return Ok((ToolResult::Ok(text), None));
     }
     let cmp = Comparison::resolve(cargs, &cwd, Default::default()).map_err(err)?;
     let id = store.and_then(|store| comparison_id(store, &cmp.key, &cmp.label).ok());
@@ -1533,7 +1585,8 @@ fn review_tool(name: &str, args: &Value, target: &(Args, PathBuf), store: Option
         }
         _ => return Err(format!("unknown tool {name}")),
     };
-    Ok((result, id))
+    // The report goes into pull requests as it is: no id line in it (`get_review` has the id).
+    Ok((result, id.filter(|_| name != "get_review_report")))
 }
 
 /// The guide of a `set_review_guide` call, with its files as paths in the comparison.
@@ -1628,6 +1681,7 @@ fn annotation_call(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> A
     let err = |e: fastdiff_annotations::Error| e.to_string();
     let force = b(args, "force");
     let me = caller.author(args, cx);
+    let mine = caller.own_names(args, cx);
     let result = match name {
         "add_annotations" => {
             let notes = args.get("notes").and_then(Value::as_array).ok_or("notes is required")?;
@@ -1714,7 +1768,7 @@ fn annotation_call(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> A
         "update_annotation" => {
             let id = args.get("id").and_then(Value::as_i64).ok_or("id is required")?;
             let note = store.get(id).map_err(err)?.ok_or_else(|| format!("no annotation {id}"))?;
-            may_change(&note, &me, force)?;
+            may_change(&note, &mine, force)?;
             let change = Change {
                 body: s(args, "body"),
                 kind: kind(args)?,
@@ -1756,7 +1810,7 @@ fn annotation_call(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> A
             };
             let (mut deleted, mut users, mut others) = (0, 0, 0);
             for note in &notes {
-                match may_change(note, &me, force) {
+                match may_change(note, &mine, force) {
                     Ok(()) => deleted += usize::from(store.delete(note.id).map_err(err)?),
                     Err(_) if note.author.trim().eq_ignore_ascii_case(YOU) => users += 1,
                     Err(_) => others += 1,
@@ -1773,14 +1827,17 @@ fn annotation_call(name: &str, args: &Value, caller: &Caller, cx: &mut App) -> A
         }
         "clear_annotations" => {
             let comparison = note_comparison(args, caller, &cwd, false, cx)?.ok_or("no comparison")?;
-            let filter = Filter {
-                comparison: Some(comparison.clone()),
-                author: Some(me.clone()),
-                topic: s(args, "topic"),
-                include_resolved: true,
-                ..Default::default()
-            };
-            let n = store.delete_where(&filter).map_err(err)?;
+            let mut n = 0;
+            for author in &mine {
+                let filter = Filter {
+                    comparison: Some(comparison.clone()),
+                    author: Some(author.clone()),
+                    topic: s(args, "topic"),
+                    include_resolved: true,
+                    ..Default::default()
+                };
+                n += store.delete_where(&filter).map_err(err)?;
+            }
             let topic = s(args, "topic").map(|t| format!(" of topic {t}")).unwrap_or_default();
             (ToolResult::Ok(format!("Deleted {n} of your annotations{topic} (author {me}).")), Some(comparison))
         }
@@ -1838,26 +1895,33 @@ mod tests {
         assert!(!t.contains('{'), "{t}");
     }
 
-    /// Agents read and write under their client's name and session label, never as the user.
+    /// Agents read and write under their client's name and project, never as the user. A
+    /// label is for display: it changes neither, and neither does a new connection.
     #[gpui::test]
     fn who_reads(cx: &mut gpui::TestAppContext) {
         crate::ui::test_app(cx, |_| {});
         let dir = TestDir::new("fastdiff-mcp-who-");
-        std::fs::create_dir_all(dir.join("proj")).unwrap();
-        let caller = Caller { client: Some("claude-code".into()), session: Some("3f2a9c1b77aa".into()), cwd: Some(dir.join("proj")) };
+        let [repo, worktree, _, folder] = projects(&dir);
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        let at = |cwd: &Path, session: &str| Caller { client: Some("claude-code".into()), session: Some(session.into()), cwd: Some(cwd.to_path_buf()) };
+        let caller = at(&repo.join("sub"), "3f2a9c1b77aa");
         cx.update(|cx| {
             let w = Who::of(&json!({}), &caller, cx);
-            assert_eq!((w.reader.as_str(), w.author.as_str()), ("claude-code (proj)", "claude-code (proj)"));
+            assert_eq!((w.reader.as_str(), w.author.as_str()), ("claude-code (repo)", "claude-code (repo)"), "the repository, not the folder");
             let w = Who::of(&json!({ "reader": "You", "author": "you" }), &caller, cx);
-            assert_eq!((w.reader.as_str(), w.author.as_str()), ("claude-code (proj)", "claude-code (proj)"), "agents can't act as the user");
+            assert_eq!((w.reader.as_str(), w.author.as_str()), ("claude-code (repo)", "claude-code (repo)"), "agents can't act as the user");
             let w = Who::of(&json!({ "reader": "rev-bot" }), &Caller::default(), cx);
             assert_eq!((w.reader.as_str(), w.author.as_str()), ("rev-bot", "agent"));
-            // A label the session gave wins over its folder.
+            assert_eq!(at(&worktree, "77aa").identity(cx), "claude-code (repo)", "a worktree is the same project");
+            assert_eq!(at(&folder, "77aa").identity(cx), "claude-code (folder)");
+            // A label doesn't change who the agent is; notes under the label it had count as its own.
             caller.register(&json!({ "label": "  docs " }), "set_status", cx);
-            assert_eq!(caller.identity(cx), "claude-code (docs)");
+            assert_eq!(caller.identity(cx), "claude-code (repo)");
+            assert_eq!(caller.own_names(&json!({}), cx), ["claude-code (repo)", "claude-code", "claude-code (docs)", "claude-code (sub)"]);
+            assert_eq!(caller.own_names(&json!({ "author": "rev-bot" }), cx), ["rev-bot"]);
             assert_eq!(caller.short_session().as_deref(), Some("s-3f2a9c"));
             connection_ended("3f2a9c1b77aa", cx);
-            assert_eq!(caller.identity(cx), "claude-code (proj)");
+            assert_eq!(caller.identity(cx), "claude-code (repo)");
         });
     }
 
@@ -1874,7 +1938,12 @@ mod tests {
             worktree: Some(Worktree { path: "/r-wt".into(), head: "side".into() }),
         };
         let paths = ComparisonKey::Paths(vec!["/x/a".into(), "/x/b".into()]);
-        for key in [&git, &wt, &paths, &ComparisonKey::View("clip".into())] {
+        // An `@` in a branch name, and in the worktree's folder (found on disk).
+        let tmp = TestDir::new("fastdiff-mcp-at-");
+        std::fs::create_dir_all(tmp.join("wt@2")).unwrap();
+        let at_branch = ComparisonKey::Git { common: "/r/.git".into(), revs: "uncommitted".into(), worktree: Some(Worktree { path: "/r-wt".into(), head: "me@fix".into() }) };
+        let at_both = ComparisonKey::Git { common: "/r/.git".into(), revs: "main".into(), worktree: Some(Worktree { path: tmp.join("wt@2"), head: "me@fix".into() }) };
+        for key in [&git, &wt, &paths, &ComparisonKey::View("clip".into()), &at_branch, &at_both] {
             assert_eq!(parse_key(&key.to_string()).as_ref(), Some(key));
         }
         let (args, cwd) = args_of_key(&git).unwrap();
@@ -1968,7 +2037,13 @@ mod tests {
         let r = ok(cx, &alpha, "get_review", json!({}));
         assert_eq!(r["comparison"], ab.as_str(), "the tab in front by default");
         let d = ok(cx, &beta, "diff", json!({ "comparison": ac }));
-        assert!(d.as_str().unwrap().ends_with(&format!("(comparison {ac})")), "{d}");
+        assert!(d.as_str().unwrap().starts_with(&format!("(comparison {ac})\n")) && d.as_str().unwrap().ends_with("+c\n"), "the id before the patch: {d}");
+
+        // Looking writes nothing: a use would set the label (and the last use) again.
+        let key = parse_key(&store.comparison_by_id(&ab).unwrap().unwrap().key).unwrap();
+        store.comparison(&key, "renamed").unwrap();
+        assert_eq!(ok(cx, &alpha, "get_view", json!({}))["tabs"][0]["comparison"], ab.as_str());
+        assert_eq!(store.comparison_by_id(&ab).unwrap().unwrap().label, "renamed");
     }
 
     /// A workspace in a test window, for tools that need one.
