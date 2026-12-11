@@ -253,12 +253,13 @@ The state is stored per comparison in the annotations database, so `main..featur
 tomorrow, from the command line or by an agent, continues where you left off. A comparison with
 the working tree (the uncommitted changes, `fastdiff <folder>`, or a revision against the working
 tree) belongs to the branch checked out there, so after switching branches it starts a review of
-its own. Review › Finish
+its own. An open tab notices the switch when the window gets the focus back. Review › Finish
 Round takes a snapshot, and "Since Last Round" later shows only what changed after it.
-Mark Rest as Read, Clear Coverage… (forgets what you read and confirmed; flags, rounds and notes
-stay), Reset Review Counters… (also forgets the flags and what agents read) and Discard Review…
-(removes the whole review) are in the same menu. Review › Reviews… lists the stored reviews with
-when they were last used and what they hold, and discards the ones you no longer need.
+Review › Stored Review has Mark Rest as Read, Clear Coverage… (forgets what you read and
+confirmed; flags, rounds and notes stay), Reset Review Counters… (also forgets the flags and what
+agents read), Discard Review… (removes the whole review) and Reviews…, which lists the stored
+reviews with when they were last used and what they hold, and discards the ones you no longer
+need.
 
 **What you see.**
 
@@ -278,24 +279,27 @@ when they were last used and what they hold, and discards the ones you no longer
 - Buffers stack excerpts of many files into one view, with real line numbers. Reading a buffer
   counts for the files. Review › Open Buffer has Unread, Flagged, Findings, Since Last Round,
   Pinboard (`p` pins a unit), Symbol at Cursor and Callers of Symbol at Cursor (with unchanged code
-  that uses the name). Ctrl+Shift+F searches the changed lines. Enter (vim: `g f`) opens the
-  file at the line, and F5 builds the buffer again.
+  that uses the name). Ctrl+Shift+F (Review › Navigate › Search Changes…) searches the changed
+  lines. Enter (vim: `g f`) opens the file at the line, and F5 builds the buffer again.
 - Review › Reading Order sets the order of the Unread buffer: tree, dependencies (callees before
   callers), groups, an agent's chapters, tests first or last, risk.
 - Next / previous unread: Alt+U / Alt+Shift+U (vim: `]u` / `[u`); flagged: `]f` / `[f`.
+  Review › Navigate has these, Search Changes… and Trail…, and Review › Mark has confirming,
+  flagging and pinning.
 - Review › Show limits the file list to files with unread lines, with flags, or changed since the
   last round.
 - Focus mode (Ctrl+Alt+F) hides the file list and the toolbars. Space confirms the unit and
   goes to the next unread line.
-- Alt+F12 peeks at a definition without leaving the line, and Review › Trail… lists where the
-  definitions led. Review › Which Commit Changed This Line? names the commit of a git range
-  that brought the cursor line. Edit › Compare Selection with Clipboard compares two snippets.
+- Alt+F12 peeks at a definition without leaving the line, and Review › Navigate › Trail… lists
+  where the definitions led. Review › Which Commit Changed This Line? names the commit of a git
+  range that brought the cursor line. Edit › Compare Selection with Clipboard compares two
+  snippets.
 - Findings found without an LLM: weakened tests (removed asserts, changed expected values,
   deleted or skipped tests), swallowed errors, placeholders like `todo!()`, new code the change
   never uses, near-duplicates of existing code, names removed but still used, changed
   signatures, new dependencies, CI and permission changes, new `unsafe`, external commands, SQL
   built from strings, and edits that break the pattern of an otherwise systematic change.
-- Review › Save Report… and Copy Report as Markdown write the report described below.
+- Review › Report › Save Report… and Copy Report as Markdown write the report described below.
 
 ### Review from the command line and from agents
 

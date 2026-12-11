@@ -342,6 +342,12 @@ impl Workspace {
             }
             if window.is_window_active() {
                 annotations::poll(cx);
+                // A branch switch outside changes the comparison of a file tab outside a list.
+                for t in &this.tabs {
+                    if let TabView::File(f) = &t.view {
+                        f.update(cx, |f, cx| f.recheck_comparison(cx));
+                    }
+                }
             }
         });
         let state_sub = cx.observe_global::<state::AppState>(|this, cx| this.sync_menus(cx));
@@ -792,6 +798,14 @@ impl Workspace {
             self.ended.remove(&k);
             self.clients.remove(&k);
         }
+    }
+
+    /// The short session id of client `key` (`s-` and 6 characters), shown in the tooltip of its
+    /// tabs and with its status. None when the window doesn't know it or it has no session (its
+    /// key is its name).
+    pub(crate) fn client_session(&self, key: &str) -> Option<String> {
+        let c = self.clients.get(key)?;
+        (c.name.as_deref() != Some(key) && key != "agent").then(|| agent_status::short_session(key))
     }
 
     /// The label of client `key`, shown on its tabs and with its status.
@@ -1613,7 +1627,17 @@ impl Workspace {
                     // An agent's tab: its session's label, with a dot while it works.
                     .children(self.tab_label(i).map(|label| {
                         let working = tab.owner.as_deref().is_some_and(|o| agent_status::has(o, cx));
+                        let owner = tab.owner.as_deref().and_then(|o| self.clients.get(o));
+                        let mut tip = match owner.and_then(|c| c.name.clone()) {
+                            Some(n) => format!("Opened by {n} ({label})"),
+                            None => format!("Opened by an agent ({label})"),
+                        };
+                        if let Some(s) = tab.owner.as_deref().and_then(|o| self.client_session(o)) {
+                            tip.push_str(&format!(", session {s}"));
+                        }
                         h_flex()
+                            .id(("tab-label", i))
+                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                             .debug_selector(|| format!("tab-label:{i}"))
                             .flex_none()
                             .max_w(px(140.0))
@@ -2592,6 +2616,52 @@ mod ui_tests {
         let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.to_path_buf()), include_resolved: true, ..Default::default() });
     }
 
+    /// A branch switch outside fastdiff: the file tab works its comparison out again when the
+    /// window gets the focus back.
+    #[gpui::test]
+    fn a_file_tab_follows_the_branch(cx: &mut TestAppContext) {
+        let dir = TestDir::new("fastdiff-ws-test-branch-");
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&dir).output().unwrap().status.success());
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "one"]);
+        git(&["branch", "other"]);
+        std::fs::write(dir.join("a.txt"), "b\n").unwrap();
+        test_app(cx, |_| {});
+        let origin = Origin { paths: Vec::new(), repo: Some(dir.to_path_buf()), cached: false };
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let s2 = slot.clone();
+        let files = vec![FileSpec::Path(dir.join("a.txt")), FileSpec::Path(dir.join("a.txt"))];
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(Request::Files { files, labels: Vec::new() }, Some(origin), Args::default(), window, cx));
+            *s2.borrow_mut() = Some(ws.clone());
+            Root::new(ws, window, cx)
+        });
+        let ws: Entity<Workspace> = slot.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let f = file_view(&ws, cx);
+        let key = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| f.read(cx).comparison(cx).0.to_string());
+        assert!(key(cx).ends_with("@main"), "{}", key(cx));
+        git(&["checkout", "-q", "other"]);
+        assert!(key(cx).ends_with("@main"), "kept until the window gets the focus back");
+        let review = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| f.read(cx).review().map(|r| r.read(cx).key.to_string()));
+        assert!(review(cx).is_some_and(|k| k.ends_with("@main")), "the tab's own review: {:?}", review(cx));
+        cx.update(|_, cx| f.update(cx, |f, cx| f.recheck_comparison(cx)));
+        cx.run_until_parked();
+        assert!(key(cx).ends_with("@other"), "{}", key(cx));
+        assert!(review(cx).is_some_and(|k| k.ends_with("@other")), "and its review: {:?}", review(cx));
+    }
+
+    /// gpui-component scrolls a popup menu with more than 20 entries (separators count).
+    #[gpui::test]
+    fn the_review_menu_fits_without_scrolling(cx: &mut TestAppContext) {
+        test_app(cx, |_| {});
+        let menus = cx.update(|cx| menus::build(cx));
+        let review = menus.iter().find(|m| m.name.as_ref() == "Review").unwrap();
+        assert!(review.items.len() <= 20, "{} entries", review.items.len());
+    }
+
     #[gpui::test]
     fn gutter_icon_lane(cx: &mut TestAppContext) {
         let files = [("g.rs", "a\nb\nc\nd\ne\n", "a\nB\nc\nd\nE\n")];
@@ -2883,6 +2953,7 @@ mod ui_tests {
         assert_eq!(label(cx, 1).as_deref(), Some("release"));
         let status = cx.update(|_, cx| cx.global::<agent_status::Statuses>().list().iter().find(|s| s.key == "s1").and_then(|s| s.label.clone()));
         assert_eq!(status.as_deref(), Some("release"));
+        assert_eq!(cx.update(|_, cx| ws.read(cx).client_session("s1")).as_deref(), Some("s-s1"), "with its session");
         call(cx, "s1", Some(&dir), "set_status", serde_json::json!({ "done": true })).unwrap();
 
         // Labels are one line without control characters, at most 32 characters; an empty one

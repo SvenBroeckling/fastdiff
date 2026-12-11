@@ -107,7 +107,7 @@ pub struct TreeView {
     /// Go to definition across files: (path, pane and line) to go back / forward to.
     jumps_back: Vec<(String, Option<(usize, u32)>)>,
     jumps_fwd: Vec<(String, Option<(usize, u32)>)>,
-    /// Every place go to definition and the review lists led to, oldest first (Review › Trail).
+    /// Every place go to definition and the review lists led to, oldest first (Review › Navigate › Trail).
     pub trail: Vec<(String, usize, u32)>,
     flat: bool,
     show_same: bool,

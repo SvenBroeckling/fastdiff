@@ -420,6 +420,8 @@ pub struct FileDiffView {
     comparison_cache: Option<(ComparisonInput, (fastdiff_annotations::ComparisonKey, String))>,
     comparison_for: Option<ComparisonInput>,
     _comparison_task: Option<gpui::Task<()>>,
+    /// The review is the view's own (made from that key), not its file list's or buffer's.
+    own_review: bool,
     /// Line to show once the files are loaded.
     pending_line: Option<(usize, u32)>,
     /// Soft wrap as the settings ask for it, and the layout for the current width.
@@ -524,6 +526,7 @@ impl FileDiffView {
             comparison_cache: None,
             comparison_for: None,
             _comparison_task: None,
+            own_review: false,
             pending_line: None,
             wrap_on: state::settings(cx).wrap_lines,
             wrap: None,
@@ -894,6 +897,7 @@ impl FileDiffView {
     // --- Review -----------------------------------------------------------------------------
 
     pub fn set_review(&mut self, review: Entity<super::review::Review>, cx: &mut Context<Self>) {
+        self.own_review = false;
         self._review_sub = Some(cx.observe(&review, |_, _, cx| cx.notify()));
         self.review = Some(review);
         self.review_for = 0;
@@ -1246,10 +1250,16 @@ impl FileDiffView {
             return;
         }
         if self.review.is_none() {
-            let origin = self.bookmark_key.as_ref().map(|(o, _)| o.clone());
-            let fallback = self.specs.iter().map(FileSpec::label).collect::<Vec<_>>().join(" ↔ ");
-            let r = super::review::get(origin.as_ref(), &fallback, cx);
+            // The comparison key asks git: it is worked out in the background, and the review
+            // comes once it is there.
+            let input = self.comparison_input();
+            let Some((key, label)) = self.comparison_cache.as_ref().filter(|(i, _)| *i == input).map(|(_, k)| k.clone()) else {
+                self.update_comparison(false, cx);
+                return;
+            };
+            let r = super::review::get_for(key, label, cx);
             self.set_review(r, cx);
+            self.own_review = true;
         }
         let Some(review) = self.review.clone() else { return };
         if self.file_path.is_none() && !review.read(cx).has_source() {
@@ -1503,7 +1513,7 @@ impl FileDiffView {
     /// The comparison this view shows (key and label), if known without asking git: in a file
     /// list the list's (its review's), else the one worked out in the background.
     fn known_comparison(&self, cx: &App) -> Option<(fastdiff_annotations::ComparisonKey, String)> {
-        if let Some(r) = &self.review {
+        if let Some(r) = self.review.as_ref().filter(|_| !self.own_review) {
             let r = r.read(cx);
             return Some((r.key.clone(), r.label.clone()));
         }
@@ -1520,11 +1530,17 @@ impl FileDiffView {
         })
     }
 
+    /// The branch may have changed (the window got the focus back): work the comparison key out
+    /// again, and read the notes again if it changed. Nothing to do in a file list.
+    pub fn recheck_comparison(&mut self, cx: &mut Context<Self>) {
+        self.update_comparison(true, cx);
+    }
+
     /// Work out the comparison key in the background when the view has no file list, the key
     /// is not known for the current origin yet, or `again` (a reload: the branch may have
     /// changed). The notes are read again when the key changes.
     fn update_comparison(&mut self, again: bool, cx: &mut Context<Self>) {
-        if self.review.is_some() {
+        if self.review.is_some() && !self.own_review {
             return;
         }
         let input = self.comparison_input();
@@ -1539,6 +1555,14 @@ impl FileDiffView {
             let _ = this.update(cx, |v, cx| {
                 v.comparison_for = None;
                 let changed = v.comparison_cache.as_ref().is_none_or(|(i, k)| *i != input || *k != key);
+                // After a branch switch the view's own review is another comparison's: the next
+                // render takes the new one.
+                if v.own_review && v.review.as_ref().is_some_and(|r| r.read(cx).key != key.0) {
+                    v.review = None;
+                    v._review_sub = None;
+                    v.own_review = false;
+                    v.review_for = 0;
+                }
                 v.comparison_cache = Some((input, key));
                 if changed {
                     v.notes_dirty = true;
