@@ -2076,14 +2076,20 @@ mod ui_tests {
             Root::new(ws, window, cx)
         });
         let ws: Entity<Workspace> = slot.borrow_mut().take().unwrap();
+        scanned(&ws, cx);
+        (ws, cx, dir)
+    }
+
+    /// Let the scan of the active tab's comparison finish, and its view catch up.
+    fn scanned(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
         let tree = cx.update(|_, cx| ws.read(cx).active_tree().unwrap());
         cx.update(|_, cx| tree.update(cx, |t, _| t.wait_for_scan()));
-        // The scan ran on threads of its own. What follows it (select the first change, draw
-        // again) is up to the view's poll, which runs on a timer that only the test clock
-        // moves: without this the tests go on with a stale frame and nothing selected.
+        // The scan ran on threads of its own. What follows it (select the first change or the
+        // file to reveal, draw again) is up to the view's poll, which runs on a timer that only
+        // the test clock moves: without this the tests go on with a stale frame and nothing
+        // selected.
         cx.executor().advance_clock(std::time::Duration::from_millis(100));
         cx.run_until_parked();
-        (ws, cx, dir)
     }
 
     /// (tab titles, active tab, whether the navigator has the focus)
@@ -2833,6 +2839,7 @@ mod ui_tests {
 
         // A opens its comparison and starts a tour in it.
         call(cx, a, "show_diff", mine.clone());
+        scanned(&ws, cx);
         assert_eq!(here(cx).0, owner("conn-a"));
         call(cx, a, "add_annotations", serde_json::json!({ "cwd": dir.join("b"), "topic": "clients-test", "tour": true, "notes": [
             { "file": "x.rs", "line": 2, "body": "First." }, { "file": "y.rs", "line": 2, "body": "Second." }] }));
@@ -2842,6 +2849,7 @@ mod ui_tests {
 
         // B shows other folders: its tab comes forward, A's tour pauses in A's tab.
         call(cx, b, "show_diff", serde_json::json!({ "cwd": &*other, "paths": ["c", "d"] }));
+        scanned(&ws, cx);
         assert_eq!(here(cx), (owner("conn-b"), 3, None, Some("z.rs".into())));
         assert!(!card(cx), "the card of A's tour stays off B's tab");
 
@@ -3143,7 +3151,8 @@ mod ui_tests {
         });
         let r = call(cx, serde_json::json!({ "bookmark": "goto test" })).unwrap();
         assert!(matches!(&r, fastdiff_mcp::ToolResult::Ok(t) if t.starts_with("Showing bookmark Goto test mark")), "{r:?}");
-        cx.run_until_parked();
+        // The bookmark's comparison opened in a new tab: its file shows once the scan found it.
+        scanned(&ws, cx);
         let (tabs, file, line) = here(cx);
         assert_eq!((tabs, file.as_deref(), line), (2, Some("y.rs"), Some(1)));
         cx.update(|_, cx| state::update_bookmarks(cx, |v| v.retain(|b| b.id != 4242)));
@@ -3230,6 +3239,7 @@ mod ui_tests {
         let args = serde_json::json!({ "paths": [a, b], "files": ["y.rs"], "file": "y.rs", "line": 1 });
         let r = call(cx, "show_diff", args.clone());
         assert!(r.starts_with("Showing"), "{r}");
+        scanned(&ws, cx);
         assert_eq!(state(&ws, cx).0.len(), 2);
         cx.update(|window, cx| ws.update(cx, |w, cx| w.select_tab(0, window, cx)));
         call(cx, "show_diff", args);
