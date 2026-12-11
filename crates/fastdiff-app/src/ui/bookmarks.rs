@@ -104,7 +104,8 @@ pub fn open_manage(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &m
     window.open_dialog(cx, move |dialog, _, cx| {
         let theme = cx.theme();
         let list = state::bookmarks(cx).to_vec();
-        let mut body = v_flex().gap_2().max_h(px(560.0)).overflow_y_hidden();
+        // The dialog body scrolls: a list of its own with a fixed height would clip the rows.
+        let mut body = v_flex().gap_2();
         if list.is_empty() {
             body = body.child(
                 div()
