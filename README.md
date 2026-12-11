@@ -121,13 +121,22 @@ window running. Use HTTP with a fastdiff you started yourself.
 | `diff` | a unified diff as text, or with `stat` the changed files with line counts; `paths` as on the command line, `files` for a subset |
 | `show_diff` | opens a comparison in the window, optionally limited to `files`, with the cursor on a `file` and `line` |
 | `show_file` | shows one file at a line (in a git repository with its changes against HEAD) |
-| `get_view` | what the user looks at: tabs, file, cursor line, selection, the running tour, the bookmarks |
+| `get_view` | what the user looks at: tabs (with their comparison ids), file, cursor line, selection, the running tour, the bookmarks, the agent's session id |
 | `open_window` | opens the window of the agent's project, or brings it to the front |
 | `goto` | moves the view to a file and line, an annotation (by id) or a bookmark (by name) |
 | `show_tour` | starts the tour of a topic, optionally at a step |
 | `add_annotations` | notes on lines, with kind (explanation, issue, suggestion, question, note), topic and author; `tour: true` makes them the steps of a tour |
-| `list_annotations`, `update_annotation`, `delete_annotations` | read, change, resolve and remove notes |
+| `list_annotations`, `update_annotation`, `delete_annotations` | read, change, resolve and remove notes; an agent changes only its own notes, another agent's with `force`, yours never |
+| `clear_annotations` | removes all of the agent's notes of a comparison, or of one topic, before a new round |
 | `set_status` | says what the agent is working on; the window shows it until the agent shows its result |
+
+Notes and reviews belong to a comparison, and each comparison has a short id such as `c-1a2b3c`.
+The tools that work on a comparison return its id, and the annotation and review tools take it
+as `comparison`. Without one they use the comparison named by `paths`, else the one in the
+agent's tab in front, else the uncommitted changes of its folder. The tools that change
+something also return the agent's session id (`s-` and six characters). An agent's notes carry
+its client's name and session label, `claude-code (fastdiff)` for example, unless it passes its
+own `author`, and the review counts its reading under the same name in every session.
 
 An agent often reads for minutes before it shows anything. Meanwhile it calls `set_status`, and
 a strip at the top of the window says "claude-code is working: Preparing a tour of
@@ -314,7 +323,7 @@ Agents see and prepare the review over MCP:
 | `get_review` | coverage per reader, unread and partly read units, the lines you flagged (location only), the guide's chapters with their coverage, findings, units changed since your last finished round |
 | `get_review_report` | the Markdown report, as above |
 | `set_review_guide` | the agent's intent, chapters in reading order (files and lines) and the changes to expect; answers with the hunks no chapter covers and the expected changes it can't find |
-| `diff` | counts as reading for the agent: every file it returns in full is read by that agent (named by `reader`, else client name and session) |
+| `diff` | counts as reading for the agent: every file it returns in full is read by that agent (named by `reader`, else client name and session label) |
 | `get_view` | also says whether review mode is on and the coverage of the active comparison |
 
 Agent coverage is kept apart from yours: agents can't mark anything as read, confirmed or flagged

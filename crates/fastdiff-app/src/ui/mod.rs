@@ -858,6 +858,12 @@ impl Workspace {
                     if let Some(label) = self.tab_label(i) {
                         v["label"] = label.into();
                     }
+                    // The comparison's id, which the annotation and review tools take.
+                    if let (Some(r), Some(store)) = (self.tab_review(i, cx), annotations::store(cx))
+                        && let Ok(c) = store.comparison(&r.read(cx).key, &r.read(cx).label)
+                    {
+                        v["comparison"] = c.id.into();
+                    }
                     v
                 } else {
                     serde_json::json!({ "title": "another session", "active": i == self.active, "foreign": true })
@@ -2476,7 +2482,8 @@ mod ui_tests {
     #[gpui::test]
     fn annotations_on_lines_and_in_the_list(cx: &mut TestAppContext) {
         let files = [("x.rs", "a\nb\nc\nd\n", "a\nB\nc\nd\n"), ("y.rs", "1\n", "2\n")];
-        let (ws, cx, dir) = tree_workspace(cx, "notes", &files, true);
+        // With an origin, so the comparison is this test's own: the test clears all its notes.
+        let (ws, cx, dir) = tree_workspace_from(cx, "notes", &files, true, true);
         let x = fastdiff_annotations::normalize_path(&dir.join("b/x.rs")).unwrap();
         let store = cx.update(|_, cx| annotations::store(cx).unwrap());
         let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.to_path_buf()), include_resolved: true, ..Default::default() });
@@ -2683,7 +2690,7 @@ mod ui_tests {
             { "file": "x.rs", "line": 3, "body": "And this." }] }))
         .unwrap();
         let r = call(cx, "show_tour", serde_json::json!({ "topic": "tour-test" })).unwrap();
-        assert!(matches!(&r, fastdiff_mcp::ToolResult::Ok(t) if t == "Showing step 1 of 3 of the tour tour-test."));
+        assert!(matches!(&r, fastdiff_mcp::ToolResult::Ok(t) if t.starts_with("Showing step 1 of 3 of the tour tour-test.")));
         let here = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
             cx.update(|_, cx| {
@@ -3163,13 +3170,13 @@ mod ui_tests {
             "notes": [{ "file": "y.rs", "line": 1, "body": "Two now.", "kind": "issue" }] }));
         assert!(r.contains("ids"), "{r}");
         let f = file_view(&ws, cx);
-        // Until S4, add_annotations stores notes under the uncommitted changes of cwd, not this
-        // tab's comparison, so the tab shows no mark. S4 makes the active tab's comparison the
-        // default and expects vec![(1, 0)] here again.
-        assert_eq!(cx.update(|_, cx| f.read(cx).note_lines()), Vec::<(usize, u32)>::new());
+        // Without `comparison` or `paths`, the notes go to the comparison of the tab in front.
+        assert_eq!(cx.update(|_, cx| f.read(cx).note_lines()), vec![(1, 0)]);
+        let badge = cx.update(|_, cx| ws.read(cx).active_tree().map(|t| t.read(cx).note_count("y.rs")));
+        assert_eq!(badge, Some(Some(1)), "the navigator counts it too");
         assert!(std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool("delete_annotations", &serde_json::json!({}), cx)).is_err());
         let r = call(cx, "delete_annotations", serde_json::json!({ "topic": "mcp-test" }));
-        assert_eq!(r, "Deleted 1 annotation.");
+        assert!(r.starts_with("Deleted 1 annotation.\n(comparison c-"), "{r}");
         assert!(cx.update(|_, cx| f.read(cx).note_lines()).is_empty());
         // Show all again.
         let bar = cx.debug_bounds("show-hidden-files").unwrap().center();
