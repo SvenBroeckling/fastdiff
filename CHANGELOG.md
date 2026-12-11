@@ -18,9 +18,10 @@ All notable changes to fastdiff. The downloads are on the release pages of [Forg
 - The annotation commands moved from the Edit menu to the submenu Review › Annotations, and the command palette lists them there. Their keys stay the same.
 
 ### Review mode
-- A review of a comparison with the working tree (the uncommitted changes, `fastdiff <folder>`, or a revision against the working tree) belongs to the branch checked out there. After switching branches, opening the comparison starts a review of its own.
-- Review › Reset Review Counters… forgets what everyone read, agents included, and the confirmations and flags, after a dialog that lists what goes. Rounds, guides, pinboards and notes stay.
-- Review › Reviews… lists the stored reviews with when they were last used, what you read, confirmed and flagged, and who else read them. Discard… removes one.
+- A review of a comparison with the working tree (the uncommitted changes, `fastdiff <folder>`, or a revision against the working tree) belongs to the branch checked out there. After switching branches, opening the comparison starts a review of its own. A file tab that is already open follows the switch when the window gets the focus back.
+- Review › Stored Review › Reset Review Counters… forgets what everyone read, agents included, and the confirmations and flags, after a dialog that lists what goes. Rounds, guides, pinboards and notes stay.
+- The Review menu no longer scrolls. Navigate (next and previous unread or flagged, Search Changes…, Trail…), Mark (confirm, flag, pin), Report and Stored Review (Mark Rest as Read, Clear Coverage…, Reset Review Counters…, Discard Review…, Reviews…) are submenus now, and the command palette lists their commands there. The keys stay the same.
+- Review › Stored Review › Reviews… lists the stored reviews with when they were last used, what you read, confirmed and flagged, and who else read them. Discard… removes one.
 
 ## 0.3.2 (2026-12-06)
 

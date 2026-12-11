@@ -94,6 +94,12 @@ fn one_line(message: &str) -> String {
     cut
 }
 
+/// A session id as agents and the user see it: `s-` and its first 6 characters (the MCP tools
+/// return the same).
+pub fn short_session(id: &str) -> String {
+    format!("s-{}", id.chars().take(6).collect::<String>())
+}
+
 /// Whether the agent `key` has a status (its tabs show a dot then).
 pub fn has(key: &str, cx: &App) -> bool {
     cx.try_global::<Statuses>().is_some_and(|s| s.list().iter().any(|s| s.key == key))
@@ -176,13 +182,16 @@ impl Workspace {
             // A calm pulse: the dot dims every other second.
             let dim = t.as_secs() % 2 == 1;
             let key = s.key.clone();
+            let session = self.client_session(&s.key).or_else(|| (s.key != s.agent && s.key != "agent").then(|| short_session(&s.key)));
+            let about = [s.label.clone(), session].into_iter().flatten().collect::<Vec<_>>().join(", ");
             h_flex()
                 .gap_2()
                 .min_w_0()
                 .child(div().flex_none().size(px(8.0)).rounded_full().bg(theme.primary.opacity(if dim { 0.35 } else { 1.0 })))
-                .child(div().flex_none().text_color(theme.foreground).child(match &s.label {
-                    Some(l) => format!("{} ({l}) is working", s.agent),
-                    None => format!("{} is working", s.agent),
+                .child(div().flex_none().text_color(theme.foreground).child(if about.is_empty() {
+                    format!("{} is working", s.agent)
+                } else {
+                    format!("{} ({about}) is working", s.agent)
                 }))
                 .when(!s.message.is_empty(), |el| el.child(div().flex_1().min_w_0().truncate().child(s.message.clone())))
                 .when(s.message.is_empty(), |el| el.child(div().flex_1()))

@@ -160,6 +160,14 @@ pub fn get(origin: Option<&Origin>, fallback: &str, cx: &mut App) -> Entity<Revi
         cx.set_global(Registry::default());
     }
     let (key, label) = comparison_key(origin, fallback);
+    get_for(key, label, cx)
+}
+
+/// The review of the comparison `key` (see [`get`]), for a key already worked out.
+pub fn get_for(key: ComparisonKey, label: String, cx: &mut App) -> Entity<Review> {
+    if !cx.has_global::<Registry>() {
+        cx.set_global(Registry::default());
+    }
     let name = key.to_string();
     if let Some(r) = cx.global::<Registry>().0.get(&name).and_then(WeakEntity::upgrade) {
         return r;

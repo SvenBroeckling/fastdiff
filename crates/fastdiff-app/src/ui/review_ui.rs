@@ -91,9 +91,9 @@ impl Workspace {
         });
     }
 
-    /// Review › Save Report… / Copy Report as Markdown: the same report as
+    /// Review › Report › Save Report… / Copy Report as Markdown: the same report as
     /// `fastdiff --review-report`, from the stored state (pending credit is written first).
-    /// Review › Save Report…: the options (remembered), then the file name.
+    /// Review › Report › Save Report…: the options (remembered), then the file name.
     pub fn save_report_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tree().is_none() {
             window.push_notification("The report covers folder and git comparisons.", cx);
@@ -221,8 +221,8 @@ impl Workspace {
         self.sync_review_menu(cx);
     }
 
-    /// Review › Trail: where go to definition and the review lists led, to go back to any of
-    /// it or keep it as a pinboard.
+    /// Review › Navigate › Trail: where go to definition and the review lists led, to go back to
+    /// any of it or keep it as a pinboard.
     pub fn show_trail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tree) = self.active_tree() else {
             window.push_notification("The trail belongs to folder and git comparisons.", cx);
@@ -362,8 +362,8 @@ pub fn confirm_clear(review: Entity<Review>, window: &mut Window, cx: &mut App) 
     });
 }
 
-/// Review › Reset Review Counters…: what everyone read, the confirmations and the flags, after a
-/// dialog that lists what goes.
+/// Review › Stored Review › Reset Review Counters…: what everyone read, the confirmations and
+/// the flags, after a dialog that lists what goes.
 pub fn confirm_reset(review: Entity<Review>, window: &mut Window, cx: &mut App) {
     let label = review.read(cx).label.clone();
     let Some((read, confirmed, flags, readers)) = review.read(cx).counters(cx) else {
@@ -409,7 +409,8 @@ fn ago(secs: i64) -> String {
     }
 }
 
-/// Review › Reviews…: the stored reviews, the most recently used first, each with Discard.
+/// Review › Stored Review › Reviews…: the stored reviews, the most recently used first, each
+/// with Discard.
 pub fn open_reviews(window: &mut Window, cx: &mut App) {
     let Some(store) = super::annotations::store(cx) else {
         window.push_notification("The annotation database is not available.", cx);

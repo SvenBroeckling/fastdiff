@@ -124,15 +124,24 @@ pub fn build(cx: &App) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Overview", ShowOverview),
             MenuItem::action("Coverage…", ReviewCoverage),
-            MenuItem::action("Next Unread", NextUnread),
-            MenuItem::action("Previous Unread", PrevUnread),
-            MenuItem::action("Next Flagged", NextFlagged),
-            MenuItem::action("Previous Flagged", PrevFlagged),
-            MenuItem::action("Confirm Unit", ConfirmUnit),
-            MenuItem::action("Flag as Unclear", FlagUnclear),
-            MenuItem::action("Flag as Concern", FlagConcern),
-            MenuItem::action("Pin to Pinboard", PinUnit),
+            MenuItem::action("How Review Works…", ReviewHelp),
             MenuItem::separator(),
+            // At most 20 entries, separators included: a longer menu scrolls.
+            MenuItem::submenu(Menu::new("Navigate").items([
+                MenuItem::action("Next Unread", NextUnread),
+                MenuItem::action("Previous Unread", PrevUnread),
+                MenuItem::action("Next Flagged", NextFlagged),
+                MenuItem::action("Previous Flagged", PrevFlagged),
+                MenuItem::separator(),
+                MenuItem::action("Search Changes…", SearchChanges),
+                MenuItem::action("Trail…", ShowTrail),
+            ])),
+            MenuItem::submenu(Menu::new("Mark").items([
+                MenuItem::action("Confirm Unit", ConfirmUnit),
+                MenuItem::action("Flag as Unclear", FlagUnclear),
+                MenuItem::action("Flag as Concern", FlagConcern),
+                MenuItem::action("Pin to Pinboard", PinUnit),
+            ])),
             MenuItem::submenu(Menu::new("Open Buffer").items([
                 MenuItem::action("Unread", OpenUnreadBuffer),
                 MenuItem::action("Flagged", OpenFlaggedBuffer),
@@ -142,8 +151,6 @@ pub fn build(cx: &App) -> Vec<Menu> {
                 MenuItem::action("Symbol at Cursor", OpenSymbolBuffer),
                 MenuItem::action("Callers of Symbol at Cursor", OpenCallersBuffer),
             ])),
-            MenuItem::action("Search Changes…", SearchChanges),
-            MenuItem::action("Trail…", ShowTrail),
             // Notes on lines, kept per comparison.
             MenuItem::submenu(Menu::new("Annotations").items([
                 MenuItem::action("Annotate Line…", AddAnnotation),
@@ -157,12 +164,8 @@ pub fn build(cx: &App) -> Vec<Menu> {
                 MenuItem::action("Clear Resolved Notes…", ClearResolvedNotes),
                 MenuItem::action("Clear Agent Notes…", ClearAgentNotes),
             ])),
-            MenuItem::Separator,
-            MenuItem::action("Save Report…", SaveReviewReport),
-            MenuItem::action("Copy Report as Markdown", CopyReviewReport),
-            MenuItem::submenu(Menu::new("Reading Order").items(fastdiff_review::order::Order::ALL.iter().enumerate().map(|(i, o)| {
-                MenuItem::action(o.label(), SetReadingOrder(i)).checked(super::review::reading_order(cx) == *o)
-            }))),
+            MenuItem::action("Which Commit Changed This Line?", WhichCommit),
+            MenuItem::separator(),
             MenuItem::submenu(Menu::new("Show").items([
                 MenuItem::action("Unread Only", ShowOnly(0)),
                 MenuItem::action("Flagged Only", ShowOnly(1)),
@@ -170,22 +173,29 @@ pub fn build(cx: &App) -> Vec<Menu> {
                 MenuItem::Separator,
                 MenuItem::action("Dim Read Lines", ToggleDimRead).checked(s.review_dim_read),
             ])),
-            MenuItem::action("Which Commit Changed This Line?", WhichCommit),
-            MenuItem::separator(),
-            MenuItem::action("Finish Round", FinishRound),
-            MenuItem::separator(),
-            MenuItem::action("Mark Rest as Read", MarkRestRead),
-            MenuItem::action("Clear Coverage…", ClearCoverage),
-            MenuItem::action("Reset Review Counters…", ResetReviewCounters),
-            MenuItem::action("Discard Review…", DiscardReview),
-            MenuItem::action("Reviews…", ShowReviews),
+            MenuItem::submenu(Menu::new("Reading Order").items(fastdiff_review::order::Order::ALL.iter().enumerate().map(|(i, o)| {
+                MenuItem::action(o.label(), SetReadingOrder(i)).checked(super::review::reading_order(cx) == *o)
+            }))),
             MenuItem::submenu(Menu::new("Reading Speed").items([
                 MenuItem::action("Skim (about 6 lines/s)", SpeedSkim),
                 MenuItem::action("Normal (about 2 lines/s)", SpeedNormal),
                 MenuItem::action("Careful (about 0.3 lines/s)", SpeedCareful),
             ])),
             MenuItem::separator(),
-            MenuItem::action("How Review Works…", ReviewHelp),
+            MenuItem::action("Finish Round", FinishRound),
+            MenuItem::submenu(Menu::new("Report").items([
+                MenuItem::action("Save Report…", SaveReviewReport),
+                MenuItem::action("Copy Report as Markdown", CopyReviewReport),
+            ])),
+            // What is stored of the review, and the other stored reviews.
+            MenuItem::submenu(Menu::new("Stored Review").items([
+                MenuItem::action("Mark Rest as Read", MarkRestRead),
+                MenuItem::action("Clear Coverage…", ClearCoverage),
+                MenuItem::action("Reset Review Counters…", ResetReviewCounters),
+                MenuItem::action("Discard Review…", DiscardReview),
+                MenuItem::separator(),
+                MenuItem::action("Reviews…", ShowReviews),
+            ])),
         ]),
         Menu::new("Bookmarks").items(bookmark_items),
         Menu::new("Help").items([
