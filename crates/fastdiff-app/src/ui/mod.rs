@@ -100,6 +100,11 @@ fn launch(first: Option<(Request, Option<Origin>, Args)>) {
         menus::install(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         let serve = first.is_none();
+        if serve {
+            // gpui ends the app with its last window on Linux and Windows. `--serve` outlives its
+            // windows while agents are connected, see `mcp::keep_alive`.
+            cx.set_quit_mode(gpui::QuitMode::Explicit);
+        }
         if serve && !crate::mcp::serves_local(cx) {
             // Another fastdiff has the endpoint, or the stdio setting is off.
             log::warn!("fastdiff --serve: {}", crate::mcp::status(cx));
