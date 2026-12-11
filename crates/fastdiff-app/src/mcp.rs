@@ -925,7 +925,7 @@ fn review_tool(name: &str, args: &Value, store: Option<&Store>, who: &Who, clien
         let (text, read) = textdiff::diff_read(&q).map_err(err)?;
         // What the agent was given counts as read by it, in the comparison's review.
         if let Some(store) = store.filter(|_| !read.is_empty()) {
-            let (key, label) = crate::ui::review::key_for(Some(&cli::origin_in(&q.args(), &cwd)), "");
+            let (key, label) = crate::ui::review::comparison_key(Some(&cli::origin_in(&q.args(), &cwd)), "");
             if let Err(e) = headless_review::credit_reader(store, &key, &label, &read, &q.options(), &who.reader) {
                 log::warn!("review coverage for {}: {e:#}", who.reader);
             }
@@ -1068,6 +1068,9 @@ fn annotation_call(name: &str, args: &Value, client_cwd: Option<&Path>, cx: &mut
                 }
                 _ => 1,
             };
+            // Until the tool takes a comparison: the uncommitted changes where the agent works.
+            let (key, label) = crate::ui::review::comparison_key(Some(&cli::origin_in(&Args::default(), &cwd)), "");
+            let comparison = store.comparison(&key, &label).map_err(err)?.id;
             let mut ids = Vec::new();
             for n in notes {
                 let file = s(n, "file").ok_or("every note needs a file")?;
@@ -1085,6 +1088,7 @@ fn annotation_call(name: &str, args: &Value, client_cwd: Option<&Path>, cx: &mut
                 };
                 let a = store
                     .add(NewAnnotation {
+                        comparison: comparison.clone(),
                         path,
                         side,
                         line,

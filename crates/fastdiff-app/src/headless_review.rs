@@ -1,8 +1,9 @@
 //! Review without a window: `--review-status`, `--review-report` and the MCP review tools
 //! (`get_review`, `get_review_report`, `set_review_guide`, agent coverage from `diff`).
 //!
-//! A comparison is named like on the command line and resolved to the same session key as in
-//! the app ([`key_for`]); the analysis runs here, the state comes from the annotation database.
+//! A comparison is named like on the command line and resolved to the same comparison key as
+//! in the app ([`comparison_key`]); the analysis runs here, the state comes from the annotation
+//! database.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -10,7 +11,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
-use fastdiff_annotations::Store;
+use fastdiff_annotations::{ComparisonKey, Store};
 use fastdiff_annotations::review::{LineState, Session, YOU};
 use fastdiff_core::{DiffOptions, TextFile, WhitespaceMode};
 use fastdiff_review::guide::Guide;
@@ -21,12 +22,12 @@ use serde_json::{Value, json};
 
 use crate::cli::{self, Args};
 use crate::input::{FileSpec, Request};
-use crate::ui::review::{Job, analyze_jobs, key_for};
+use crate::ui::review::{Job, analyze_jobs, comparison_key};
 
 /// A two-way comparison, resolved for review.
 pub struct Comparison {
-    /// The review session key, as the app builds it.
-    pub key: String,
+    /// The comparison's key, as the app builds it.
+    pub key: ComparisonKey,
     /// The comparison as typed (`main..feature (repo)`).
     pub label: String,
     /// What it resolved to (`main ↔ feature (abc1234)`, the folders).
@@ -100,7 +101,7 @@ impl Comparison {
                 (jobs, resolved, spec.repo.clone())
             }
         };
-        let (key, label) = key_for(Some(&origin), &resolved);
+        let (key, label) = comparison_key(Some(&origin), &resolved);
         Ok(Comparison { key, label, resolved, jobs, opts, repo })
     }
 
@@ -163,7 +164,7 @@ pub struct Stored {
     pub guides: Vec<(String, Guide)>,
 }
 
-pub fn stored(store: Option<&Store>, key: &str) -> Stored {
+pub fn stored(store: Option<&Store>, key: &ComparisonKey) -> Stored {
     let Some((store, s)) = store.and_then(|st| Some((st, st.find_review_session(key).ok()??))) else {
         return Stored { session: None, state: None, guides: Vec::new() };
     };
@@ -186,9 +187,9 @@ pub fn stored(store: Option<&Store>, key: &str) -> Stored {
     Stored { session: Some(s), state: Some(state), guides }
 }
 
-/// The annotations on the changed files of the comparison.
+/// The comparison's annotations on its changed files.
 pub fn notes(store: Option<&Store>, cmp: &Comparison, a: &Analysis) -> Vec<Note> {
-    let Some(store) = store else { return Vec::new() };
+    let Some((store, id)) = store.and_then(|st| Some((st, st.find_comparison(&cmp.key).ok()??.id))) else { return Vec::new() };
     let jobs: HashMap<&str, &Job> = cmp.jobs.iter().map(|j| (j.path.as_str(), j)).collect();
     // Path on disk → (path in the comparison, side it came from).
     let mut on_disk: HashMap<PathBuf, (String, Side)> = HashMap::new();
@@ -204,7 +205,7 @@ pub fn notes(store: Option<&Store>, cmp: &Comparison, a: &Analysis) -> Vec<Note>
     }
     let paths: Vec<&Path> = on_disk.keys().map(PathBuf::as_path).collect();
     let mut out: Vec<Note> = store
-        .for_paths(&paths)
+        .for_paths_in(&id, &paths)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|n| {
@@ -323,7 +324,7 @@ pub fn run(args: &Args) -> anyhow::Result<()> {
 /// Give `reader` (an agent) full credit for every changed line of `jobs`: the files a `diff`
 /// call returned in full. Creates the session if there is none; review mode stays as it is.
 /// Returns the number of lines credited.
-pub fn credit_reader(store: &Store, key: &str, label: &str, jobs: &[Job], opts: &DiffOptions, reader: &str) -> anyhow::Result<usize> {
+pub fn credit_reader(store: &Store, key: &ComparisonKey, label: &str, jobs: &[Job], opts: &DiffOptions, reader: &str) -> anyhow::Result<usize> {
     if jobs.is_empty() || reader == YOU {
         return Ok(0);
     }
@@ -491,7 +492,8 @@ mod tests {
         }
         let args = Args { paths: vec!["l".into(), "r".into()], ..Default::default() };
         let cmp = Comparison::resolve(&args, &dir, DiffOptions::default()).unwrap();
-        assert!(cmp.key.starts_with("paths:") && cmp.key.ends_with("/r"), "{}", cmp.key);
+        let key = cmp.key.to_string();
+        assert!(key.starts_with("paths:") && key.ends_with("/r"), "{key}");
         assert_eq!(cmp.jobs.iter().map(|j| j.path.as_str()).collect::<Vec<_>>(), ["x.rs"]);
         let a = cmp.analyze();
         assert_eq!(report::status_line(&a, None), "not reviewed: 2 changed lines in 1 file");
@@ -506,18 +508,23 @@ mod tests {
         assert_eq!(v["coverage"][1]["reader"], "claude (1234)");
         assert_eq!(v["coverage"][1]["read_percent"], 100);
         assert_eq!(v["unread"][0]["file"], "x.rs");
-        // A note by the user on the new side shows in the report.
-        store
-            .add(fastdiff_annotations::NewAnnotation {
-                path: dir.join("r/x.rs"),
-                line: 2,
-                body: "Why 2?".into(),
-                author: YOU.into(),
-                ..Default::default()
-            })
-            .unwrap();
+        // A note by the user on the new side shows in the report, one in another comparison
+        // does not.
+        let other = store.comparison(&ComparisonKey::View("other".into()), "other").unwrap().id;
+        let note = |comparison: String, body: &str| fastdiff_annotations::NewAnnotation {
+            comparison,
+            path: dir.join("r/x.rs"),
+            line: 2,
+            body: body.into(),
+            author: YOU.into(),
+            ..Default::default()
+        };
+        store.add(note(other, "Elsewhere")).unwrap();
+        let id = store.find_comparison(&cmp.key).unwrap().expect("credit_reader registered it").id;
+        store.add(note(id, "Why 2?")).unwrap();
         let md = report_markdown(&cmp, &a, Some(&store), Options { excerpts: true, ..Default::default() });
         assert!(md.contains("- Read by claude (1234): 100 %"), "{md}");
+        assert!(!md.contains("Elsewhere"), "{md}");
         assert!(md.contains("### Your notes\n\n- `x.rs:2` (note): Why 2?\n\n  ```diff\n  -    1\n  +    2\n  ```"), "{md}");
         assert!(md.contains("No human has read these units:\n\n- `x.rs:2`"), "{md}");
     }

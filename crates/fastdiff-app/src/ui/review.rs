@@ -3,15 +3,17 @@
 //! `fastdiff-review`), what the reader has read, confirmed and flagged (in the annotation
 //! database, `review_*` tables), and turns the file views' visible lines into credit.
 //!
-//! Without review mode nothing is tracked and nothing is written. The session key is the
-//! comparison as typed, not its commit ids: see [`key_for`].
+//! Without review mode nothing is tracked and nothing is written. The session belongs to the
+//! comparison, not to its commit ids: see [`comparison_key`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fastdiff_annotations::comparisons::git_revs;
 use fastdiff_annotations::review::{Credit, Flag, LineState, Session, YOU};
+use fastdiff_annotations::{ComparisonKey, Worktree};
 use fastdiff_core::{DiffOptions, TextFile, diff_texts};
 use fastdiff_review::tracker::Speed;
 use fastdiff_review::{Analysis, FileInput, FileReview, Item, Side};
@@ -103,35 +105,45 @@ fn common_dir(repo: &fastdiff_git::Repo) -> PathBuf {
     }
 }
 
-/// The session key and label of a comparison. Git: the repository (shared by its worktrees)
-/// and the comparison as typed (`main..feature`); when the working tree is a side (the
-/// uncommitted changes, or one revision against it), that worktree too. Folders and files:
+/// What the repository has checked out: the branch, or the full commit id when detached.
+fn head_of(repo: &fastdiff_git::Repo) -> String {
+    let name = repo.head_name();
+    match repo.commit_info("HEAD") {
+        // `head_name` gives the short id when detached.
+        Ok(c) if c.short_id == name => c.id,
+        _ => name,
+    }
+}
+
+fn normalized(p: PathBuf) -> PathBuf {
+    fastdiff_annotations::normalize_path(&p).unwrap_or(p)
+}
+
+/// The key and label of a comparison. Git: the repository (shared by its worktrees) and the
+/// revisions, with `HEAD` resolved to the checked-out branch (see
+/// [`fastdiff_annotations::comparisons::git_revs`]); when the working tree or the index is a
+/// side, that worktree and its branch too, so the review follows the branch. Folders and files:
 /// their paths. `fallback` names comparisons without an origin.
-pub fn key_for(origin: Option<&Origin>, fallback: &str) -> (String, String) {
-    let Some(o) = origin else { return (format!("view:{fallback}"), fallback.to_string()) };
+pub fn comparison_key(origin: Option<&Origin>, fallback: &str) -> (ComparisonKey, String) {
+    let Some(o) = origin else { return (ComparisonKey::View(fallback.to_string()), fallback.to_string()) };
     let label = o.describe();
     if let Some(dir) = &o.repo
         && let Ok(repo) = fastdiff_git::Repo::discover(dir)
     {
-        let common = common_dir(&repo);
-        let common = fastdiff_annotations::normalize_path(&common).unwrap_or(common);
-        let revs = o.paths.join(" ");
-        let worktree = o.cached || o.paths.len() < 2 && !revs.contains("..");
-        let wt = if worktree {
-            repo.workdir().map(|w| format!("{}|", fastdiff_annotations::normalize_path(&w).unwrap_or(w).display())).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let cached = if o.cached { " --cached" } else { "" };
-        let shown = if revs.is_empty() { "uncommitted".to_string() } else { revs };
-        return (format!("git:{}|{wt}{shown}{cached}", common.display()), label);
+        let head = head_of(&repo);
+        if let Some((revs, on_worktree)) = git_revs(&o.paths, o.cached, Some(&head)) {
+            let worktree = repo.workdir().filter(|_| on_worktree).map(|w| Worktree { path: normalized(w), head });
+            return (ComparisonKey::Git { common: normalized(common_dir(&repo)), revs, worktree }, label);
+        }
     }
-    let paths: Vec<String> = o
-        .paths
-        .iter()
-        .map(|p| fastdiff_annotations::normalize_path(Path::new(p)).map(|p| p.display().to_string()).unwrap_or_else(|_| p.clone()))
-        .collect();
-    (format!("paths:{}", paths.join("|")), label)
+    let mut paths: Vec<PathBuf> = o.paths.iter().map(|p| normalized(PathBuf::from(p))).collect();
+    if paths.is_empty()
+        && let Some(dir) = &o.repo
+    {
+        // "Uncommitted changes" of a folder that is no git repository.
+        paths.push(normalized(dir.clone()));
+    }
+    (ComparisonKey::Paths(paths), label)
 }
 
 /// The review of a comparison (one per key, shared by all views of it).
@@ -139,12 +151,13 @@ pub fn get(origin: Option<&Origin>, fallback: &str, cx: &mut App) -> Entity<Revi
     if !cx.has_global::<Registry>() {
         cx.set_global(Registry::default());
     }
-    let (key, label) = key_for(origin, fallback);
-    if let Some(r) = cx.global::<Registry>().0.get(&key).and_then(WeakEntity::upgrade) {
+    let (key, label) = comparison_key(origin, fallback);
+    let name = key.to_string();
+    if let Some(r) = cx.global::<Registry>().0.get(&name).and_then(WeakEntity::upgrade) {
         return r;
     }
-    let r = cx.new(|cx| Review::new(key.clone(), label, cx));
-    cx.update_global::<Registry, _>(|reg, _| reg.0.insert(key, r.downgrade()));
+    let r = cx.new(|cx| Review::new(key, label, cx));
+    cx.update_global::<Registry, _>(|reg, _| reg.0.insert(name, r.downgrade()));
     r
 }
 
@@ -250,7 +263,7 @@ pub enum UnitState {
 }
 
 pub struct Review {
-    pub key: String,
+    pub key: ComparisonKey,
     pub label: String,
     /// The stored session; None until review mode was turned on once.
     pub session: Option<Session>,
@@ -282,7 +295,7 @@ pub struct Review {
 const PINBOARD: &str = "Pinboard";
 
 impl Review {
-    fn new(key: String, label: String, cx: &mut Context<Self>) -> Self {
+    fn new(key: ComparisonKey, label: String, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             key,
             label,
@@ -780,19 +793,69 @@ pub fn analyze_jobs(jobs: &[Job], opts: &DiffOptions) -> Analysis {
 mod tests {
     use super::*;
 
+    /// `git` without user or system config, with a fixed identity.
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Ann")
+            .env("GIT_AUTHOR_EMAIL", "ann@example.com")
+            .env("GIT_COMMITTER_NAME", "Ann")
+            .env("GIT_COMMITTER_EMAIL", "ann@example.com")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn o(paths: &[&str], repo: Option<&Path>) -> Origin {
+        Origin { paths: paths.iter().map(|s| s.to_string()).collect(), repo: repo.map(Path::to_path_buf), cached: false }
+    }
+
+    fn key(paths: &[&str], repo: Option<&Path>) -> ComparisonKey {
+        comparison_key(Some(&o(paths, repo)), "").0
+    }
+
     #[test]
     fn keys() {
-        let o = |paths: &[&str], repo: Option<&str>| Origin { paths: paths.iter().map(|s| s.to_string()).collect(), repo: repo.map(PathBuf::from), cached: false };
-        let here = env!("CARGO_MANIFEST_DIR");
-        let (a, _) = key_for(Some(&o(&["main..preview"], Some(here))), "");
-        let (b, _) = key_for(Some(&o(&["preview..main"], Some(here))), "");
-        assert_ne!(a, b, "the direction is part of the comparison");
-        assert!(a.starts_with("git:") && a.ends_with("|main..preview"), "{a}");
-        let (u, _) = key_for(Some(&o(&[], Some(here))), "");
-        assert!(u.ends_with("|uncommitted"), "{u}");
-        let (d, _) = key_for(Some(&o(&["/tmp/a", "/tmp/b"], None)), "");
-        assert_eq!(d, "paths:/tmp/a|/tmp/b");
-        assert_eq!(key_for(None, "x").0, "view:x");
+        let d = crate::test_util::TestDir::new("fastdiff-keys-");
+        let main = d.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("a.txt"), "a\n").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-q", "-m", "one"]);
+        git(&main, &["branch", "feat"]);
+        git(&main, &["branch", "other"]);
+        git(&main, &["worktree", "add", "-q", "../wt", "feat"]);
+        let wt = d.join("wt");
+
+        let a = key(&["main..feat"], Some(&main));
+        assert_eq!(a, key(&["main..feat"], Some(&wt)), "main..feat from two folders of one repository");
+        assert_eq!(a, key(&["main", "feat"], Some(&main)), "two revisions are a range");
+        assert_eq!(a, key(&["main.."], Some(&wt)), "HEAD is the branch checked out there");
+        assert_ne!(a, key(&["feat..main"], Some(&main)), "the direction is part of the comparison");
+        assert!(a.to_string().starts_with("git:") && a.to_string().ends_with("/main/.git|main..feat"), "{a}");
+
+        let on_feat = key(&[], Some(&wt));
+        assert_eq!(on_feat, key(&[], Some(&wt.join("."))), "the same branch in the same worktree");
+        assert!(on_feat.to_string().ends_with("/wt@feat"), "{on_feat}");
+        assert_ne!(on_feat, key(&[], Some(&main)), "another worktree");
+        git(&wt, &["checkout", "-q", "other"]);
+        let on_other = key(&[], Some(&wt));
+        assert_ne!(on_feat, on_other, "the review follows the checked-out branch");
+        git(&wt, &["checkout", "-q", "--detach"]);
+        let detached = key(&[], Some(&wt)).to_string();
+        let tail = detached.rsplit('@').next().unwrap();
+        assert!(tail.len() == 40 && tail.chars().all(|c| c.is_ascii_hexdigit()), "{detached}");
+
+        let p = key(&["/tmp/a", "/tmp/./b"], None);
+        assert_eq!(p.to_string(), "paths:/tmp/a|/tmp/b");
+        assert_eq!(comparison_key(None, "x").0.to_string(), "view:x");
     }
 
     #[test]

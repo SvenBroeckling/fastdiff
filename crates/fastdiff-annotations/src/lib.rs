@@ -3,7 +3,9 @@
 //! Annotations live in one SQLite database that several fastdiff processes
 //! share (WAL mode, busy timeout). [`Store`] reads and writes them,
 //! [`locate`] finds an annotation's line again after the file changed.
+//! Every note belongs to a comparison ([`comparisons`]) and shows only there.
 
+pub mod comparisons;
 mod locate;
 mod paths;
 pub mod review;
@@ -15,6 +17,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+pub use comparisons::{Comparison, ComparisonKey, Worktree};
 pub use locate::{Located, locate};
 pub use paths::{default_path, normalize_path};
 pub use store::{SCHEMA_VERSION, Store};
@@ -132,6 +135,8 @@ impl FromStr for Side {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Annotation {
     pub id: i64,
+    /// Id of the comparison the note was made in ([`Comparison`]).
+    pub comparison: String,
     /// Absolute, normalized path.
     pub path: PathBuf,
     /// `None`: shown on whichever side shows this path.
@@ -167,6 +172,8 @@ impl Annotation {
 /// Input for [`Store::add`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewAnnotation {
+    /// Id of a stored comparison ([`Store::comparison`]); required.
+    pub comparison: String,
     /// Made absolute and normalized by the store.
     pub path: PathBuf,
     pub side: Option<Side>,
@@ -204,6 +211,8 @@ pub struct Change {
 /// All set fields must match.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Filter {
+    /// Notes of this comparison (id).
+    pub comparison: Option<String>,
     /// Exactly this file.
     pub path: Option<PathBuf>,
     /// Files below this directory (whole path components only).
@@ -212,6 +221,9 @@ pub struct Filter {
     pub author: Option<String>,
     /// Without this only unresolved notes match.
     pub include_resolved: bool,
+    /// Only resolved notes match (overrides `include_resolved`).
+    #[serde(default)]
+    pub only_resolved: bool,
     /// Case-insensitive substring of the body.
     pub text: Option<String>,
     pub limit: Option<usize>,

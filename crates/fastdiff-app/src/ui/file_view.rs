@@ -1775,7 +1775,10 @@ impl FileDiffView {
             .filter(|(p, _, l0, l1)| *p == pane && *l0 <= last && first <= *l1)
             .map(|(_, a, _, _)| a.clone())
             .collect();
+        let origin = self.bookmark_key.as_ref().map(|(o, _)| o.clone());
+        let fallback = self.specs.iter().map(FileSpec::label).collect::<Vec<_>>().join(" ↔ ");
         let target = super::annotations::Target {
+            comparison: super::review::comparison_key(origin.as_ref(), &fallback),
             path,
             side: Self::note_side(&paths, pane),
             line: first + 1,
