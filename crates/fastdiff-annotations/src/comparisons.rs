@@ -307,26 +307,39 @@ pub(crate) fn migrate_v4(tx: &Transaction) -> rusqlite::Result<()> {
         CREATE INDEX annotations_path ON annotations(path);
         CREATE INDEX annotations_topic ON annotations(topic);",
     )?;
-    // Review sessions: from the comparison as typed to the comparison id. The newest session
-    // wins when two old keys meet in one comparison.
-    let sessions: Vec<(i64, String, String, i64, i64)> = tx
-        .prepare("SELECT id, key, label, created, updated FROM review_sessions ORDER BY updated DESC, id DESC")?
+    adopt_legacy_sessions(tx, true)
+}
+
+/// Review sessions keyed by the comparison as typed (schema 3, or an older fastdiff still
+/// running on this database) move to their comparison id. When the comparison has a session
+/// already, or two old keys meet in one, coverage, confirmations, flags and guides go into the
+/// newest session and the others are deleted. Sessions whose key can't be mapped are deleted
+/// with `drop_unmappable` (the migration), else left alone: an older fastdiff may still work
+/// on them, and [`Store::review_summaries`] does not list them.
+pub(crate) fn adopt_legacy_sessions(conn: &Connection, drop_unmappable: bool) -> rusqlite::Result<()> {
+    let sessions: Vec<(i64, String, String, i64, i64)> = conn
+        .prepare(
+            "SELECT id, key, label, created, updated FROM review_sessions
+             WHERE key NOT IN (SELECT id FROM comparisons) ORDER BY updated DESC, id DESC",
+        )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut kept = std::collections::HashSet::new();
     for (id, key, label, created, updated) in sessions {
-        let target = match legacy_key(&key) {
-            Some(k) => Some(register(tx, &k.to_string(), &label, k.repo(), created, updated)?.id),
-            None => None,
-        };
-        match target {
-            Some(cid) if kept.insert(cid.clone()) => {
-                tx.execute(
-                    "UPDATE review_sessions SET key = ?2 WHERE id = ?1",
-                    params![id, cid],
-                )?;
+        let Some(k) = legacy_key(&key) else {
+            if drop_unmappable {
+                crate::review::delete_session(conn, id)?;
             }
-            _ => crate::review::delete_session(tx, id)?,
+            continue;
+        };
+        let cid = register(conn, &k.to_string(), &label, k.repo(), created, updated)?.id;
+        match crate::review::session_of(conn, &cid)? {
+            Some(into) => {
+                crate::review::merge_session(conn, id, into.id)?;
+                crate::review::delete_session(conn, id)?;
+            }
+            None => {
+                conn.execute("UPDATE review_sessions SET key = ?2 WHERE id = ?1", params![id, cid])?;
+            }
         }
     }
     Ok(())

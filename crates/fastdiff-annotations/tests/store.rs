@@ -653,3 +653,34 @@ fn version_3_databases_lose_notes_and_rekey_sessions() {
     assert_eq!(v, SCHEMA_VERSION);
     assert_eq!(s.comparisons().unwrap().len(), 3);
 }
+
+/// An older fastdiff still running on a migrated database writes sessions under old keys:
+/// the next open moves them to their comparison, into the session the comparison has.
+#[test]
+fn legacy_sessions_written_later_are_adopted() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("annotations.db");
+    let s = Store::open(&db).unwrap();
+    let range = ComparisonKey::Git { common: "/r/.git".into(), revs: "main..feat".into(), worktree: None };
+    let current = s.review_session(&range, "main..feat").unwrap();
+    s.add_review_credit(current.id, YOU, &[fastdiff_annotations::review::Credit { hash: 1, credit: 1.0, cost: 1.0, seconds: 1.0 }]).unwrap();
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        for (key, hash) in [("git:/r/.git|main..feat", 2), ("git:/r/.git|main..other", 3), ("git:/r/.git|main..HEAD", 4)] {
+            c.execute("INSERT INTO review_sessions (key, label, created, updated) VALUES (?1, 'old', 0, 5)", [key]).unwrap();
+            let id = c.last_insert_rowid();
+            c.execute("INSERT INTO review_lines (session, reader, hash, read, first, last) VALUES (?1, 'you', ?2, 1, 0, 0)", [id, hash]).unwrap();
+        }
+    }
+    drop(s);
+    let s = Store::open(&db).unwrap();
+    let merged = s.find_review_session(&range).unwrap().unwrap();
+    assert_eq!(merged.id, current.id, "the comparison keeps its session");
+    let mut hashes: Vec<u64> = s.review_lines(merged.id, YOU).unwrap().into_keys().collect();
+    hashes.sort();
+    assert_eq!(hashes, [1, 2], "the old session's coverage moved in");
+    let other = ComparisonKey::Git { common: "/r/.git".into(), revs: "main..other".into(), worktree: None };
+    assert!(s.find_review_session(&other).unwrap().is_some(), "a new comparison gets the old session");
+    assert_eq!(s.review_sessions().unwrap().len(), 3, "main..HEAD can't be mapped and stays for the old fastdiff");
+    assert_eq!(s.review_summaries().unwrap().len(), 2, "but is not listed");
+}

@@ -395,6 +395,8 @@ impl Workspace {
                 "unread" => Box::new(OpenUnreadBuffer),
                 "findings" => Box::new(OpenFindingsBuffer),
                 "overview" => Box::new(ShowOverview),
+                "reviews" => Box::new(ShowReviews),
+                "review-menu" => Box::new(OpenMenu(3)),
                 _ => Box::new(About),
             };
             cx.defer_in(window, move |_, window, cx| {
@@ -1900,8 +1902,13 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ShowAnnotations, window, cx| {
                 let dirs = this.open_dirs(cx);
-                annotations::open_list(cx.entity().downgrade(), dirs, window, cx)
+                annotations::open_list(cx.entity().downgrade(), annotations::active_comparison(this, cx), dirs, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &ClearComparisonNotes, window, cx| annotations::confirm_clear(annotations::Clear::All, annotations::active_comparison(this, cx), window, cx)))
+            .on_action(cx.listener(|this, _: &ClearResolvedNotes, window, cx| annotations::confirm_clear(annotations::Clear::Resolved, annotations::active_comparison(this, cx), window, cx)))
+            .on_action(cx.listener(|this, _: &ClearAgentNotes, window, cx| annotations::confirm_clear(annotations::Clear::Agents, annotations::active_comparison(this, cx), window, cx)))
+            .on_action(cx.listener(|this, _: &ResetReviewCounters, window, cx| this.review_action(review_ui::ReviewAction::Reset, window, cx)))
+            .on_action(cx.listener(|_, _: &ShowReviews, window, cx| review_ui::open_reviews(window, cx)))
             .on_action(cx.listener(|this, a: &OpenMenu, window, cx| {
                 this.menu_bar.update(cx, |m, cx| m.toggle(a.0, window, cx));
             }))
@@ -2286,6 +2293,21 @@ mod ui_tests {
         cx.run_until_parked();
         let (confirmed, flags) = cx.update(|_, cx| (review.read(cx).confirmed.len(), review.read(cx).flags.len()));
         assert_eq!((confirmed, flags), (0, 1));
+        // Reset Review Counters asks, then the flags and the agents' reading go too.
+        let session = cx.update(|_, cx| review.read(cx).session.as_ref().unwrap().id);
+        let store = cx.update(|_, cx| annotations::store(cx).unwrap());
+        store.mark_review_read(session, "claude (s-1a2b3c)", &[(1, 1.0)]).unwrap();
+        cx.update(|window, cx| {
+            let fh = fv.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        cx.dispatch_action(ResetReviewCounters);
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| review.read(cx).flags.len()), 0);
+        assert!(store.review_readers(session).unwrap().is_empty());
     }
 
     #[gpui::test]
@@ -2464,8 +2486,14 @@ mod ui_tests {
         let x = fastdiff_annotations::normalize_path(&dir.join("b/x.rs")).unwrap();
         let store = cx.update(|_, cx| annotations::store(cx).unwrap());
         let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.to_path_buf()), include_resolved: true, ..Default::default() });
+        // Notes belong to the comparison they were made in.
+        let here = cx.update(|_, cx| {
+            let (key, label) = annotations::active_comparison(ws.read(cx), cx).unwrap();
+            store.comparison(&key, &label).unwrap().id
+        });
+        let elsewhere = store.comparison(&fastdiff_annotations::ComparisonKey::View("elsewhere".into()), "elsewhere").unwrap().id;
         let note = |line: u32, body: &str| fastdiff_annotations::NewAnnotation {
-            comparison: store.comparison(&fastdiff_annotations::ComparisonKey::View("test".into()), "test").unwrap().id,
+            comparison: here.clone(),
             path: x.clone(),
             side: None,
             line,
@@ -2479,6 +2507,7 @@ mod ui_tests {
         };
         store.add(note(2, "Upper case now. Because.")).unwrap();
         store.add(note(4, "The end.")).unwrap();
+        store.add(fastdiff_annotations::NewAnnotation { comparison: elsewhere.clone(), ..note(3, "In another comparison.") }).unwrap();
         cx.update(|_, cx| annotations::changed(cx));
         let f = file_view(&ws, cx);
         let marks = cx.update(|_, cx| f.read(cx).note_lines());
@@ -2507,6 +2536,58 @@ mod ui_tests {
         let f = file_view(&ws, cx);
         assert_eq!(cx.update(|_, cx| f.read(cx).cursor_location().map(|c| (c.0, c.1))), Some((1, 1)));
         assert!(cx.update(|window, cx| f.focus_handle(cx).is_focused(window)), "the comparison has the focus");
+        // Review › Clear Notes of This Comparison… asks, then leaves other comparisons alone.
+        cx.dispatch_action(ClearComparisonNotes);
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)), "it asks first");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(cx.update(|_, cx| f.read(cx).note_lines()).is_empty());
+        let left = store.list(&fastdiff_annotations::Filter { under: Some(dir.to_path_buf()), include_resolved: true, ..Default::default() }).unwrap();
+        assert_eq!(left.iter().map(|a| a.comparison.as_str()).collect::<Vec<_>>(), [elsewhere.as_str()]);
+        let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.to_path_buf()), include_resolved: true, ..Default::default() });
+    }
+
+    /// A file tab outside a file list works out its comparison in the background and then shows
+    /// that comparison's notes only.
+    #[gpui::test]
+    fn a_file_tab_shows_the_notes_of_its_comparison(cx: &mut TestAppContext) {
+        let dir = TestDir::new("fastdiff-ws-test-file-tab-");
+        let (a, b) = (dir.join("a.rs"), dir.join("b.rs"));
+        std::fs::write(&a, "1\n2\n").unwrap();
+        std::fs::write(&b, "1\nTwo\n").unwrap();
+        test_app(cx, |_| {});
+        let origin = Origin { paths: vec![a.display().to_string(), b.display().to_string()], repo: None, cached: false };
+        let store = cx.update(|cx| annotations::store(cx).unwrap());
+        let (key, label) = review::comparison_key(Some(&origin), "");
+        let here = store.comparison(&key, &label).unwrap().id;
+        let elsewhere = store.comparison(&fastdiff_annotations::ComparisonKey::View("elsewhere".into()), "elsewhere").unwrap().id;
+        let note = |comparison: &str, line: u32| fastdiff_annotations::NewAnnotation {
+            comparison: comparison.into(),
+            path: fastdiff_annotations::normalize_path(&b).unwrap(),
+            line,
+            body: "x".into(),
+            author: "test".into(),
+            ..Default::default()
+        };
+        store.add(note(&here, 2)).unwrap();
+        store.add(note(&elsewhere, 1)).unwrap();
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let s2 = slot.clone();
+        let files = vec![FileSpec::Path(a.clone()), FileSpec::Path(b.clone())];
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(Request::Files { files, labels: Vec::new() }, Some(origin), Args::default(), window, cx));
+            *s2.borrow_mut() = Some(ws.clone());
+            Root::new(ws, window, cx)
+        });
+        let ws: Entity<Workspace> = slot.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let f = file_view(&ws, cx);
+        cx.update(|_, cx| f.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| f.read(cx).comparison(cx).0), key, "the same key as from the command line");
+        assert_eq!(cx.update(|_, cx| f.read(cx).note_lines()), vec![(1, 1)], "only the note of this comparison");
         let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.to_path_buf()), include_resolved: true, ..Default::default() });
     }
 
@@ -2516,10 +2597,14 @@ mod ui_tests {
         let (ws, cx, dir) = tree_workspace(cx, "gutter", &files, true);
         let path = fastdiff_annotations::normalize_path(&dir.join("b/g.rs")).unwrap();
         let store = cx.update(|_, cx| annotations::store(cx).unwrap());
+        let here = cx.update(|_, cx| {
+            let (key, label) = annotations::active_comparison(ws.read(cx), cx).unwrap();
+            store.comparison(&key, &label).unwrap().id
+        });
         let add = |line: u32, kind| {
             store
                 .add(fastdiff_annotations::NewAnnotation {
-                    comparison: store.comparison(&fastdiff_annotations::ComparisonKey::View("test".into()), "test").unwrap().id,
+                    comparison: here.clone(),
                     path: path.clone(),
                     side: None,
                     line,
@@ -3030,12 +3115,15 @@ mod ui_tests {
         let (ws, cx, _dir) = tree_workspace(cx, "palette", &files, false);
         let cmds = cx.update(|window, cx| palette::commands(window.focused(cx).as_ref(), window, cx));
         let find = |label: &str| cmds.iter().find(|c| c.label == label).map(|c| c.keys.clone());
-        assert_eq!(find("Edit › Annotations…").as_deref(), Some("Ctrl+Shift+A"), "with its keys");
+        assert_eq!(find("Review › Annotations › Annotations…").as_deref(), Some("Ctrl+Shift+A"), "with its keys");
+        assert!(find("Review › Annotations › Clear Agent Notes…").is_some());
+        assert!(find("Edit › Annotations…").is_none(), "annotations moved to Review");
+        assert!(find("Edit › Next Problem").is_some());
         assert!(find("View › Command Palette…").is_some());
         cx.simulate_keystrokes("ctrl-shift-p");
         cx.run_until_parked();
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
-        cx.simulate_input("edit annotations");
+        cx.simulate_input("annotations ctrl+shift+a");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         let title = cx.update(|window, cx| window.has_active_dialog(cx));
@@ -3081,7 +3169,10 @@ mod ui_tests {
             "notes": [{ "file": "y.rs", "line": 1, "body": "Two now.", "kind": "issue" }] }));
         assert!(r.contains("ids"), "{r}");
         let f = file_view(&ws, cx);
-        assert_eq!(cx.update(|_, cx| f.read(cx).note_lines()), vec![(1, 0)]);
+        // Until S4, add_annotations stores notes under the uncommitted changes of cwd, not this
+        // tab's comparison, so the tab shows no mark. S4 makes the active tab's comparison the
+        // default and expects vec![(1, 0)] here again.
+        assert_eq!(cx.update(|_, cx| f.read(cx).note_lines()), Vec::<(usize, u32)>::new());
         assert!(std::ops::DerefMut::deref_mut(cx).update(|cx| crate::mcp::call_tool("delete_annotations", &serde_json::json!({}), cx)).is_err());
         let r = call(cx, "delete_annotations", serde_json::json!({ "topic": "mcp-test" }));
         assert!(r.starts_with("Deleted 1 annotation.\n(comparison c-"), "{r}");

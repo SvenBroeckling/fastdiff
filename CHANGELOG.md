@@ -14,6 +14,17 @@ All notable changes to fastdiff. The downloads are on the release pages of [Forg
 - Agents count as one reader in a review across their sessions: their client's name and session label (`claude-code (fastdiff)`), no longer a new reader for every connection. The same name is the default author of their notes. Tools that change something return the session id (`s-` and six characters).
 - `fastdiff --mcp` and the command line connect only to a socket that belongs to your user. Without `XDG_RUNTIME_DIR` the socket is in the shared temp folder, where another user could otherwise place one first.
 
+### Annotations
+- A note belongs to the comparison it was made in and shows only there: a note made in `main..a` no longer shows in `main..b`. A note made in the uncommitted changes of a worktree belongs to the branch checked out there. The update deletes every existing note once, because the old notes have no comparison. Restart running fastdiff windows after updating: an older fastdiff that is still running can't add notes to the updated database.
+- The Annotations list (Ctrl+Shift+A) shows the notes of the active comparison. All Comparisons (Alt+C) shows every note, and Author and Topic narrow the list down. Alt+M marks a note, Alt+A marks all listed ones, and Resolve (Alt+S) and Delete (Alt+D) act on the marked notes or the selected one.
+- Review › Annotations › Clear Notes of This Comparison…, Clear Resolved Notes… and Clear Agent Notes… delete notes of the active comparison in one go. They list who wrote what goes and ask first.
+- The annotation commands moved from the Edit menu to the submenu Review › Annotations, and the command palette lists them there. Their keys stay the same.
+
+### Review mode
+- A review of a comparison with the working tree (the uncommitted changes, `fastdiff <folder>`, or a revision against the working tree) belongs to the branch checked out there. After switching branches, opening the comparison starts a review of its own.
+- Review › Reset Review Counters… forgets what everyone read, agents included, and the confirmations and flags, after a dialog that lists what goes. Rounds, guides, pinboards and notes stay.
+- Review › Reviews… lists the stored reviews with when they were last used, what you read, confirmed and flagged, and who else read them. Discard… removes one.
+
 ## 0.3.2 (2026-12-06)
 
 ### Tours

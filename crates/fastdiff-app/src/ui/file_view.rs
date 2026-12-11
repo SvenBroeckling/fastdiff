@@ -46,6 +46,9 @@ use crate::config::{Bookmark, Origin};
 use crate::input::FileSpec;
 use fastdiff_annotations::Kind;
 
+/// The origin and fallback label a comparison key is made from.
+type ComparisonInput = (Option<Origin>, String);
+
 const OVERVIEW_W: f32 = 14.0;
 const LINK_W: f32 = 22.0;
 /// Lines longer than this get no intra-line diff.
@@ -412,6 +415,11 @@ pub struct FileDiffView {
     _notes_sub: Option<Subscription>,
     /// The model changed: read the notes again at the next render.
     notes_dirty: bool,
+    /// Outside a file list: the comparison's key, worked out in the background (it asks git),
+    /// with the origin and fallback it belongs to. `comparison_for` is what is being worked out.
+    comparison_cache: Option<(ComparisonInput, (fastdiff_annotations::ComparisonKey, String))>,
+    comparison_for: Option<ComparisonInput>,
+    _comparison_task: Option<gpui::Task<()>>,
     /// Line to show once the files are loaded.
     pending_line: Option<(usize, u32)>,
     /// Soft wrap as the settings ask for it, and the layout for the current width.
@@ -513,6 +521,9 @@ impl FileDiffView {
             note_list: Vec::new(),
             _notes_sub: None,
             notes_dirty: true,
+            comparison_cache: None,
+            comparison_for: None,
+            _comparison_task: None,
             pending_line: None,
             wrap_on: state::settings(cx).wrap_lines,
             wrap: None,
@@ -549,6 +560,7 @@ impl FileDiffView {
 
     /// Reload files from disk/sources and recompute.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.update_comparison(true, cx);
         self.stamps = file_stamps(&self.specs);
         self.generation += 1;
         let generation = self.generation;
@@ -1482,6 +1494,60 @@ impl FileDiffView {
         same.then_some(if pane == 0 { Side::Old } else { Side::New })
     }
 
+    /// What the comparison key of a view outside a file list is made from.
+    fn comparison_input(&self) -> ComparisonInput {
+        let origin = self.bookmark_key.as_ref().map(|(o, _)| o.clone());
+        (origin, self.specs.iter().map(FileSpec::label).collect::<Vec<_>>().join(" ↔ "))
+    }
+
+    /// The comparison this view shows (key and label), if known without asking git: in a file
+    /// list the list's (its review's), else the one worked out in the background.
+    fn known_comparison(&self, cx: &App) -> Option<(fastdiff_annotations::ComparisonKey, String)> {
+        if let Some(r) = &self.review {
+            let r = r.read(cx);
+            return Some((r.key.clone(), r.label.clone()));
+        }
+        let input = self.comparison_input();
+        self.comparison_cache.as_ref().filter(|(i, _)| *i == input).map(|(_, k)| k.clone())
+    }
+
+    /// The comparison this view shows (key and label): its notes belong to it. Asks git when
+    /// the background has not answered yet (for commands, not for drawing).
+    pub fn comparison(&self, cx: &App) -> (fastdiff_annotations::ComparisonKey, String) {
+        self.known_comparison(cx).unwrap_or_else(|| {
+            let (origin, fallback) = self.comparison_input();
+            super::review::comparison_key(origin.as_ref(), &fallback)
+        })
+    }
+
+    /// Work out the comparison key in the background when the view has no file list, the key
+    /// is not known for the current origin yet, or `again` (a reload: the branch may have
+    /// changed). The notes are read again when the key changes.
+    fn update_comparison(&mut self, again: bool, cx: &mut Context<Self>) {
+        if self.review.is_some() {
+            return;
+        }
+        let input = self.comparison_input();
+        let known = self.comparison_cache.as_ref().is_some_and(|(i, _)| *i == input);
+        if (known && !again) || self.comparison_for.as_ref() == Some(&input) {
+            return;
+        }
+        self.comparison_for = Some(input.clone());
+        self._comparison_task = Some(cx.spawn(async move |this, cx| {
+            let i = input.clone();
+            let key = cx.background_spawn(async move { super::review::comparison_key(i.0.as_ref(), &i.1) }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.comparison_for = None;
+                let changed = v.comparison_cache.as_ref().is_none_or(|(i, k)| *i != input || *k != key);
+                v.comparison_cache = Some((input, key));
+                if changed {
+                    v.notes_dirty = true;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// Read the notes on this view's files again (after a change or a reload).
     fn refresh_notes(&mut self, cx: &mut Context<Self>) {
         self.notes_dirty = false;
@@ -1491,7 +1557,12 @@ impl FileDiffView {
         if let (Some(store), Some(model)) = (store, self.model.clone()) {
             let paths = self.note_paths();
             let refs: Vec<&std::path::Path> = paths.iter().flatten().map(PathBuf::as_path).collect();
-            let found = if refs.is_empty() { Vec::new() } else { store.for_paths(&refs).unwrap_or_default() };
+            // Only this comparison's notes; none before a note or review was made in it, or
+            // while the key is still being worked out.
+            self.update_comparison(false, cx);
+            let key = if refs.is_empty() { None } else { self.known_comparison(cx) };
+            let id = key.and_then(|(k, _)| store.find_comparison(&k).ok().flatten());
+            let found = id.map(|c| store.for_paths_in(&c.id, &refs).unwrap_or_default()).unwrap_or_default();
             for a in found.into_iter().filter(|a| !a.resolved) {
                 for (pane, p) in paths.iter().enumerate() {
                     if p.as_ref() != Some(&a.path) {
@@ -1775,10 +1846,8 @@ impl FileDiffView {
             .filter(|(p, _, l0, l1)| *p == pane && *l0 <= last && first <= *l1)
             .map(|(_, a, _, _)| a.clone())
             .collect();
-        let origin = self.bookmark_key.as_ref().map(|(o, _)| o.clone());
-        let fallback = self.specs.iter().map(FileSpec::label).collect::<Vec<_>>().join(" ↔ ");
         let target = super::annotations::Target {
-            comparison: super::review::comparison_key(origin.as_ref(), &fallback),
+            comparison: self.comparison(cx),
             path,
             side: Self::note_side(&paths, pane),
             line: first + 1,
