@@ -2543,6 +2543,48 @@ mod ui_tests {
         let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.to_path_buf()), include_resolved: true, ..Default::default() });
     }
 
+    /// A file tab outside a file list works out its comparison in the background and then shows
+    /// that comparison's notes only.
+    #[gpui::test]
+    fn a_file_tab_shows_the_notes_of_its_comparison(cx: &mut TestAppContext) {
+        let dir = TestDir::new("fastdiff-ws-test-file-tab-");
+        let (a, b) = (dir.join("a.rs"), dir.join("b.rs"));
+        std::fs::write(&a, "1\n2\n").unwrap();
+        std::fs::write(&b, "1\nTwo\n").unwrap();
+        test_app(cx, |_| {});
+        let origin = Origin { paths: vec![a.display().to_string(), b.display().to_string()], repo: None, cached: false };
+        let store = cx.update(|cx| annotations::store(cx).unwrap());
+        let (key, label) = review::comparison_key(Some(&origin), "");
+        let here = store.comparison(&key, &label).unwrap().id;
+        let elsewhere = store.comparison(&fastdiff_annotations::ComparisonKey::View("elsewhere".into()), "elsewhere").unwrap().id;
+        let note = |comparison: &str, line: u32| fastdiff_annotations::NewAnnotation {
+            comparison: comparison.into(),
+            path: fastdiff_annotations::normalize_path(&b).unwrap(),
+            line,
+            body: "x".into(),
+            author: "test".into(),
+            ..Default::default()
+        };
+        store.add(note(&here, 2)).unwrap();
+        store.add(note(&elsewhere, 1)).unwrap();
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let s2 = slot.clone();
+        let files = vec![FileSpec::Path(a.clone()), FileSpec::Path(b.clone())];
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::new(Request::Files { files, labels: Vec::new() }, Some(origin), Args::default(), window, cx));
+            *s2.borrow_mut() = Some(ws.clone());
+            Root::new(ws, window, cx)
+        });
+        let ws: Entity<Workspace> = slot.borrow_mut().take().unwrap();
+        cx.run_until_parked();
+        let f = file_view(&ws, cx);
+        cx.update(|_, cx| f.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| f.read(cx).comparison(cx).0), key, "the same key as from the command line");
+        assert_eq!(cx.update(|_, cx| f.read(cx).note_lines()), vec![(1, 1)], "only the note of this comparison");
+        let _ = store.delete_where(&fastdiff_annotations::Filter { under: Some(dir.to_path_buf()), include_resolved: true, ..Default::default() });
+    }
+
     #[gpui::test]
     fn gutter_icon_lane(cx: &mut TestAppContext) {
         let files = [("g.rs", "a\nb\nc\nd\ne\n", "a\nB\nc\nd\nE\n")];
@@ -3067,14 +3109,15 @@ mod ui_tests {
         let (ws, cx, _dir) = tree_workspace(cx, "palette", &files, false);
         let cmds = cx.update(|window, cx| palette::commands(window.focused(cx).as_ref(), window, cx));
         let find = |label: &str| cmds.iter().find(|c| c.label == label).map(|c| c.keys.clone());
-        assert_eq!(find("Review › Annotations…").as_deref(), Some("Ctrl+Shift+A"), "with its keys");
+        assert_eq!(find("Review › Annotations › Annotations…").as_deref(), Some("Ctrl+Shift+A"), "with its keys");
+        assert!(find("Review › Annotations › Clear Agent Notes…").is_some());
         assert!(find("Edit › Annotations…").is_none(), "annotations moved to Review");
         assert!(find("Edit › Next Problem").is_some());
         assert!(find("View › Command Palette…").is_some());
         cx.simulate_keystrokes("ctrl-shift-p");
         cx.run_until_parked();
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
-        cx.simulate_input("review annotations");
+        cx.simulate_input("annotations ctrl+shift+a");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         let title = cx.update(|window, cx| window.has_active_dialog(cx));

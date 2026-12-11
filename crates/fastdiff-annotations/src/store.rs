@@ -337,7 +337,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if version < 4 {
         crate::comparisons::migrate_v4(&tx)?;
     } else {
-        crate::comparisons::adopt_legacy_sessions(&tx)?;
+        crate::comparisons::adopt_legacy_sessions(&tx, false)?;
     }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
